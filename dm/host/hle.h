@@ -127,6 +127,7 @@ typedef struct { const char *name; sf_answer answer; } sf_service_ent;
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
 void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
@@ -145,6 +146,8 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
 void dm_audio_suspend(int on);
 void dm_audio_pause(int on);
+void dm_audio_mute_set(int on);
+int dm_audio_muted(void);
 void dm_audren_pause(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)

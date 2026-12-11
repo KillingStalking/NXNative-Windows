@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Unit tests of the Windows port's pure-Python parts: python win/tests/test_win.py
 import lzma, os, plistlib, struct, subprocess, sys, tempfile, unittest, zipfile, zlib
+from unittest import mock
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parents[1]
@@ -853,6 +854,50 @@ class Achievements(unittest.TestCase):
             src = (REPO / rel).read_text(encoding='utf-8')
             self.assertIn('achievements.tsv', src, rel)
             self.assertIn('achievements_icons', src, rel)
+
+
+class RomfsOverlayAndIcons(unittest.TestCase):
+    def test_exefs_patch_split_dirs_windows_drives(self):
+        import exefs_patch
+        with mock.patch.object(exefs_patch.os, 'name', 'nt'):
+            self.assertEqual(exefs_patch.split_dirs(r'C:\mods\a'), [r'C:\mods\a'])
+            self.assertEqual(exefs_patch.split_dirs(r'C:\mods\a:D:\mods\b'), [r'C:\mods\a', r'D:\mods\b'])
+            self.assertEqual(exefs_patch.split_dirs(r'C:/mods/a;D:/mods/b'), ['C:/mods/a', 'D:/mods/b'])
+            self.assertEqual(exefs_patch.split_dirs(''), [])
+
+    def test_mod_overlay_maps(self):
+        with tempfile.TemporaryDirectory() as d:
+            m1, m2 = Path(d) / 'mod1', Path(d) / 'mod2'
+            m1.mkdir(); m2.mkdir()
+            spec = f'{m1}:{m2}'
+            got = build_app.mod_overlay_maps(spec)
+            self.assertEqual(got, [('000', str(m1.resolve())), ('001', str(m2.resolve()))])
+            self.assertEqual(build_app.mod_overlay_maps(''), [])
+            with self.assertRaises(SystemExit):
+                build_app.mod_overlay_maps(str(Path(d) / 'does_not_exist'))
+
+    def test_make_icons_center_crops_non_square(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow not installed')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / 'wide.png'
+            app = root / 'app'; app.mkdir()
+            # 200x100 image: red left/right bars (0..50, 150..200), pure green 100x100 center square
+            im = Image.new('RGB', (200, 100), (255, 0, 0))
+            im.paste(Image.new('RGB', (100, 100), (0, 255, 0)), (50, 0))
+            im.save(src, 'PNG')
+            self.assertTrue(build_app.make_icons(src, app))
+            out = Image.open(app / 'AppIcon.png')
+            self.assertEqual(out.size, (1024, 1024))
+            # Center crop removes red side bars completely: corners and center are green
+            for xy in ((4, 4), (512, 512), (1019, 1019)):
+                r, g, b = out.getpixel(xy)
+                self.assertLess(r, 10)
+                self.assertGreater(g, 245)
+                self.assertLess(b, 10)
 
 
 if __name__ == '__main__':

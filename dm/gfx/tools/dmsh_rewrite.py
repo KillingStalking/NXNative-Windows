@@ -75,16 +75,23 @@ def bit0_mask(msl):
     out = BIT0_BODY.sub(body, msl)
     return out if out != msl else msl
 
-TG_FENCE = 'atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14g/g14s and A14-A16 g13p/g14p/g15p; verified with metalfe-32023.922.4 / metal-tt 32023.922, macOS 27.2.1), Apple's GPU backend
+# emits no hardware fence instruction for atomic_thread_fence(mem_flags::mem_threadgroup, ..., thread_scope_simdgroup) (bit-for-bit identical to no fence), so a cross-lane load
+# in a warp can read an old word stored earlier in shared memory (Ocarina of Time agl_ndsr_vr_light fa3033d05c0a41d6 on M2 Pro, GitHub issue #3945: lanes 30-31 read stale data
+# from lane 3's 7th store across dmsh_tg_fence, flickering pixels at x mod 64 = 14, 15, y mod 8 = 1: 795 -> 8-9 with mem_device added; encoder time unchanged at 5.14 ms).
+# Adding mem_flags::mem_device (in spill order so tg_spill and dmsh_meshstage._device do not duplicate it) emits the 2-byte memory fence `f5 96` on AGX1 across compute, object
+# and mesh shaders, and compiles to bit-for-bit identical machine code (zero extra instructions) on M3+/A17+ (g15s-g17s, g16p-g18p).
+TG_FENCE = 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
 TG_FENCE_FN = re.compile(r'\bvoid dmsh_tg_fence\(\)\s*\{')   # tg_fence looks for the name 'dmsh_tg_fence' before it runs this: a change of the name here is one there too
 def tg_fence(src):
     """Warp-synchronous shared memory. Ampere code relies on lockstep warps and leaves the barrier out of small scans (Unreal's GPU radix sort downsweep d032ce5090303e01
     at 0x2eb0: STS / LDS [x-4] / STS / LDS [x-8]); for one thread the load and the earlier store do not alias, so Metal moves the load above the store and reads another
     lane's old value (Orbitals: Niagara's sorted index list wrong every frame, PR #1775). The translator calls dmsh_tg_fence() before each shared memory load that some path
     reaches from a shared memory store with no barrier between (SharedMemoryFence.cs). Its body there is a memory barrier at workgroup scope, which SPIRV-Cross prints as a
-    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on threadgroup memory, which is the order a warp needs and, not being
-    an execution barrier, safe in divergent code. A kernel whose arrays spill to device memory gets the device scope too (tg_spill, after this). The text rule before it put a
-    fence after every threadgroup store: 25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
+    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on device | threadgroup memory (see the note above TG_FENCE: mem_threadgroup alone
+    emits no instruction on AGX1, GitHub issue #3945), which is the order a warp needs and, not being an execution barrier, safe in divergent code. The flag order matches
+    tg_spill and dmsh_meshstage._device so spilled arrays do not duplicate mem_device. The text rule before SharedMemoryFence.cs put a fence after every threadgroup store:
+    25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
     if 'dmsh_tg_fence' not in src: return src   # every helper match needs its name; let the pattern check its declaration
     m = TG_FENCE_FN.search(src)
     if not m: return src
@@ -389,9 +396,11 @@ HMMA_BODY = '''{
     else if (cslot) { c0 = acc[k]; c1 = acc[k + 1]; }
     else { simdgroup_load(c0, h + 384, 8, ulong2(0, 0)); simdgroup_load(c1, h + 384, 8, ulong2(0, 8)); }
     simdgroup_multiply_accumulate(f0, am[0], b0, c0); simdgroup_multiply_accumulate(f1, am[2], b0, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }   // the first block's rounding
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);   // the first block's rounding (unrolled so compute_loops does not guard it)
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
     if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
@@ -705,6 +714,66 @@ def shared_store_msl(msl):
         if u < 0: raise ValueError('dmsh_shared_store: no using namespace metal')
         u += len('using namespace metal;\n'); src = src[:u] + SHARED_ALIAS + src[u:]
     return src
+
+# A scalar global byte or half-word store lowered to a bounded storage buffer
+# becomes a read/modify/CAS on a word. Its word index is relative to the bound
+# pointer, which need only have the original store's alignment. Rebuild the
+# original byte address for both the direct binding and its sparse fallback.
+STORAGE_SUBWORD = re.compile(
+    r'(?m)^(?P<i> *)uint (?P<word>_\d+) = uint\(int\(uint\((?P<offset>\w+)\) >> uint\(2\)\)\);\n'
+    r'(?P=i)int (?P<lane>_\d+) = (?P=offset) & 3;\n'
+    r'(?P=i)int (?P<shift>_\d+) = (?P=lane) << 3;\n'
+    r'(?P=i)bool (?P<again>_\d+);\n(?P=i)do\n(?P=i)\{\n'
+    r'(?P=i)    int (?P<index>_\d+) = int\((?P=word)\);\n'
+    r'(?P=i)    bool (?P<valid>_\d+) = \(uint\((?P=index)\) (?P<lower>\+ [^;\n]+)\) < (?P<upper>[^;\n]+);\n'
+    r'(?P=i)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=valid), uint\((?P=index)\), '
+    r'(?P<meta>[^,\n]+), (?P=valid) \? (?P<buf>[^?\n]+?)\[(?P=valid) \? (?P=index) : 0\] : 0u\)\);\n'
+    r'(?P=i)    int (?P<new>_\d+) = int\(insert_bits\(as_type<uint>\((?P=old)\), uint\((?P<value>\w+)\), uint\((?P=shift)\), (?P<bits>8|16)u\)\);\n'
+    r'(?P=i)    int (?P<swapindex>_\d+) = int\((?P=word)\);\n'
+    r'(?P=i)    bool (?P<swapvalid>_\d+) = \(uint\((?P=swapindex)\) (?P=lower)\) < (?P=upper);\n'
+    r'(?P=i)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
+    r'(?P=i)    uint (?P<replacement>_\d+) = uint\((?P=new)\);\n'
+    r'(?P=i)    uint (?P<result>_\d+);\n'
+    r'(?P=i)    if \((?P=swapvalid)\)\s*\{\s*'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \('
+    r'!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)\[(?P=swapvalid) \? (?P=swapindex) : 0\], '
+    r'&(?P=seen), (?P=replacement), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
+    r'(?P=result) = (?P=seen);\s*\}\s*else\s*\{\s*'
+    r'ulong (?P<address>_\d+) = dmsh_sparse_storage_address\(uint\((?P=swapindex)\), (?P=meta)\);\s*'
+    r'uint (?P<fallback>_\d+);\s*if \((?P=address) != 0ul\)\s*\{\s*'
+    r'uint (?P<sparse_seen>_\d+);\s*do\s*\{\s*(?P=sparse_seen) = (?P=want);\s*\} while \('
+    r'!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=address)\)\), '
+    r'&(?P=sparse_seen), (?P=replacement), memory_order_relaxed, memory_order_relaxed\) && (?P=sparse_seen) == (?P=want)\);\s*'
+    r'(?P=fallback) = (?P=sparse_seen);\s*\}\s*else\s*\{\s*(?P=fallback) = 0u;\s*\}\s*(?P=result) = (?P=fallback);\s*\}\n'
+    r'(?P=i)    uint (?P<found>_\d+) = (?P=result);\n'
+    r'(?P=i)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=i)\} while \((?P=again)\);(?=\n\})')
+
+
+def storage_subword_msl(msl):
+    if 'dmsh_sparse_storage_load' not in msl or 'insert_bits' not in msl:
+        return msl
+
+    def native(m):
+        i, offset, word, address = m['i'], m['offset'], m['word'], m['address']
+        typ = 'uchar' if m['bits'] == '8' else 'dm_storage_ushort'
+        return (
+            f'{i}{{\n'
+            f'{i}    uint {word} = uint({offset}) >> 2u;\n'
+            f'{i}    ulong {address};\n'
+            f'{i}    if ({word} {m["lower"]} < {m["upper"]})\n'
+            f'{i}        {address} = reinterpret_cast<ulong>(&{m["buf"]}[0]) + uint({offset});\n'
+            f'{i}    else {{\n'
+            f'{i}        {address} = dmsh_sparse_storage_address({word}, {m["meta"]});\n'
+            f'{i}        if ({address}) {address} += uint({offset}) & 3u;\n'
+            f'{i}    }}\n'
+            f'{i}    if ({address}) *reinterpret_cast<device {typ}*>({address}) = {typ}({m["value"]});\n'
+            f'{i}}}')
+
+    out = STORAGE_SUBWORD.sub(native, msl)
+    if out != msl and 'dm_storage_ushort' in out:
+        out = out.replace('using namespace metal;\n',
+                          'using namespace metal;\ntypedef ushort __attribute__((may_alias)) dm_storage_ushort;\n', 1)
+    return out
 
 # A compute shader's local size as the kernel's [[max_total_threads_per_threadgroup]]. A Metal compute pipeline's maxTotalThreadsPerThreadgroup is not fixed at 1,024: on GPUs without
 # Dynamic Caching (the M1 and M2, applegpu_g13* / g14*, and the iPhone GPUs of their generation) it falls with the registers the kernel's code takes, 1,024 threads at up to 52 32-bit
@@ -1123,11 +1192,12 @@ static inline __attribute__((always_inline)) float4 dm_rop(float4 c, uint m)
     float4 s = m == %du ? float4(255.0f) : (m == %du ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));
     return rint(precise::clamp(c, 0.0f, 1.0f) * s) / s;   // precise: NaN goes to 0, as both store it; the product is float32's, rint rounds it to nearest even
 }
-constant bool dm_blend_off [[function_constant(%d)]];   // abi.BLEND_OFF_FC: the pipeline's blend words are both 0 (nvn_mtl.m fn_off), so nothing to fix up
+constant uint dm_bz_fc [[function_constant(%d)]];   // abi.BLEND_ZERO_FC: per-pipeline zero-weight mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.zero
+constant uint dm_rop_fc [[function_constant(%d)]];   // abi.BLEND_ROUND_FC: per-pipeline ROP rounding mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.round
 static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm_o, constant dm_blend_state& dm_s)
 {
-    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return;
-    uint m = dm_s.zero, r = dm_s.round;
+    uint m = (is_function_constant_defined(dm_bz_fc) && !(dm_bz_fc & %#xu)) ? dm_bz_fc : dm_s.zero;
+    uint r = (is_function_constant_defined(dm_rop_fc) && !(dm_rop_fc & %#xu)) ? dm_rop_fc : dm_s.round;
     if ((m | r) == 0u) return;
 %s}
 '''
@@ -1543,6 +1613,7 @@ def blend_zero(msl):
     body, k = re.subn(r'^([ \t]*)return out;$', lambda m: f'{m.group(1)}dm_blend0(out, dm_blend);\n{m.group(1)}return out;', body, flags=re.M)
     if not k or k != n: return msl, 0
     bits, rb = abi.BLEND_ZERO_BITS, abi.BLEND_ROUND_BITS
-    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
+    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16,
+                           abi.BLEND_ZERO_FC, abi.BLEND_ROUND_FC, abi.BLEND_FC_DYNAMIC, abi.BLEND_FC_DYNAMIC,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k

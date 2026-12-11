@@ -159,8 +159,25 @@ def fnv64(d: bytes) -> str:
 
 
 def split_dirs(spec: str | None) -> list[str]:
-    """Split a colon-separated DM_EXEFS_PATCHES value into non-empty folder paths."""
-    return [d for d in (spec or '').split(':') if d]
+    """Split a colon-separated (or semicolon-separated on Windows) path spec into non-empty folder paths."""
+    if not spec:
+        return []
+    if os.name != 'nt':
+        return [d for d in spec.split(':') if d]
+    out: list[str] = []
+    for chunk in spec.split(';'):
+        parts = chunk.split(':')
+        i = 0
+        while i < len(parts):
+            p = parts[i]
+            if len(p) == 1 and p.isalpha() and i + 1 < len(parts) and parts[i + 1].startswith(('\\', '/')):
+                out.append(f'{p}:{parts[i + 1]}')
+                i += 2
+            else:
+                if p:
+                    out.append(p)
+                i += 1
+    return out
 
 
 def folder_fingerprint_inputs(spec: str | None) -> tuple[list[Path], list[tuple[str, list[str]]]]:

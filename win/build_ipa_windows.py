@@ -213,7 +213,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     up.patch_files = patch_files
 
     orig_rewrite = up.rewrite
-    def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
+    def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
         env2 = dict(env)
         tmp_dir = Path(out).parent / 'tmp'
         mod_names = g.modules_in(exe_dir)
@@ -235,7 +235,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
             else:
                 env2.pop('NXW_AUTO_SDK_CUTS', None)
                 os.environ.pop('NXW_AUTO_SDK_CUTS', None)
-            return orig_rewrite(py, repo, exe_dir, out, env2, logs, g, provisional=provisional)
+            return orig_rewrite(py, repo, exe_dir, out, env2, logs, g, provisional=provisional, romfs=romfs, dlc_roms=dlc_roms)
         finally:
             if prev_mod is None: os.environ.pop('NXW_MOD_CUTS', None)
             else: os.environ['NXW_MOD_CUTS'] = prev_mod
@@ -244,8 +244,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     up.rewrite = rewrite
 
     orig_packed_romfs = up.packed_romfs
-    def packed_romfs(repo, game, app, *, trinity_overlay=None):
-        source = orig_packed_romfs(repo, game, app, trinity_overlay=trinity_overlay)
+    def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
+        source = orig_packed_romfs(repo, game, app, trinity_overlay=trinity_overlay, source=source)
         if not mods_dir:
             return source
         import mods as mods_mod

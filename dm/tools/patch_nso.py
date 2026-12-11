@@ -317,6 +317,7 @@ if '[RED] ' in unity_why: print(f'[RED] {NAME}: {unity_why}: the host cannot wri
 # the object its own allocator's vtable there (dm/host/hle_uemalloc.c), whose place and slot layout the fixups table names (UE_MALLOC_VT, UE_MALLOC_SLOT)
 import ue_malloc
 UE_CALLS, UE_VT, UE_SLOT, UE_PUBLISH, ue_why = ue_malloc.find(IMG_BYTES, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+UE_TLS_CALLS = ue_malloc.tls_virtual_calls(IMG_BYTES, TEXT_END, UE_CALLS, UE_SLOT) if UE_CALLS else ()
 for _c in UE_CALLS or ():
     check_exefs_conflict(_c, 4, f'FMallocBinned3 cut ({ue_why})')
     cuts.append((_c, bytes(IMG[_c:_c + 4]).hex(), struct.pack('<I', NOP).hex(), f'{ue_why}: the constructor call → nop, gate OBS_UE_MALLOC on it (ue_malloc.py)'))
@@ -344,6 +345,14 @@ import snowdrop_pools
 SD_SITES, sd_why = snowdrop_pools.find(IMG_BYTES, TEXT_END) if NAME == 'main' else (None, '')
 if SD_SITES is not None: print(f'{NAME}: {sd_why}')
 elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an unentitled iPhone')
+
+# ---- Monolith's 60 GB allocator wrapper (main: dm/tools/monolith_region.py finds its 4-instruction wrapper by its structure, without a build ID) ----
+# Observation gate OBS_MONOLITH_REGION goes on its 60 GB load (below), without replaying it: the host keeps the native 60 GB on Mac (128 GB Switch 2 alias)
+# and adapts to alias_room() on entitled iOS (16 GB probed alias for single-container games, 34 GB alias for XC2 SW2's two containers)
+import monolith_region
+MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.find(IMG_BYTES, TEXT_END) if NAME == 'main' else (None, 0, '')
+if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
+elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
 
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
@@ -1637,7 +1646,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_ACHIEVEMENT = 21, 22, 23, 24, 25, 26, 27, 28, 29   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_ACHIEVEMENT = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1808,10 +1817,16 @@ if SD_SITES is not None:
         check_exefs_conflict(off, 4, f'Snowdrop pool gate ({why})')
         assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
         region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
+# Monolith's 60 GB allocator wrapper (above): gate replaces mov x0,#0xf00000000 without replaying it; the host keeps 60 GB when alias_room() holds it, else sizes from alias_room()
+if MONOLITH_REGION is not None:
+    why = f'Monolith 60 GB allocator wrapper: size x0 ({MONOLITH_REGION_COUNT} container{"s" if MONOLITH_REGION_COUNT != 1 else ""}, hle_svc.c)'
+    check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
+    assert MONOLITH_REGION not in kinds and not any(lo <= MONOLITH_REGION < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
+    region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES): replay = lambda: None   # callbacks write x0/xB and w5 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
@@ -1858,6 +1873,16 @@ def stub_put(off, words, why, kind):
     old = bytes(IMG[off:off + 4 * len(words)])
     for i, w in enumerate(words): struct.pack_into('<I', IMG, off + 4 * i, w)
     cuts.append((off, old.hex(), bytes(IMG[off:off + 4 * len(words)]).hex(), why)); stat(kind)
+
+for _b, _slot in UE_TLS_CALLS:
+    stub_site(_b, ORIG_TEXT[_b:_b + 4].hex(), 'FMallocBinned3 devirtualized TLS callback')
+    use_area(_b)
+    _entry = here()
+    emit(LDRX(16, 0))
+    emit(LDRX(16, 16, _slot))
+    emit(BR(16))
+    stub_put(_b, [B(_b, _entry)], f'FMallocBinned3 devirtualized TLS callback → vtable slot {_slot} (ue_malloc.py)', 'ue_malloc_tls')
+    print(f'{NAME}: FMallocBinned3 devirtualized TLS callback at {NAME}+{_b:#x} → vtable slot {_slot} (ue_malloc.py)')
 
 # Both paths use the same period from writable data. Keep the native wait,
 # tick accounting and Present call, and leave the simulation clock independent.

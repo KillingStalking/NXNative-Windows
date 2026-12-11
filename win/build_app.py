@@ -19,6 +19,7 @@ DM = REPO / 'dm'
 IOS = DM / 'ios'
 HOST = DM / 'host'
 sys.path.insert(0, str(DM / 'tools'))
+import exefs_patch
 import romfs as rfs
 import shader_lib
 
@@ -418,7 +419,7 @@ def make_icons(src, app):
     src = Path(src)
     try:
         st = src.stat()
-        key = hashlib.sha256(f'{src.resolve()}\0{st.st_size}\0{st.st_mtime_ns}'.encode('utf-8')).hexdigest()[:16]
+        key = hashlib.sha256(f'v2-sq\0{src.resolve()}\0{st.st_size}\0{st.st_mtime_ns}'.encode('utf-8')).hexdigest()[:16]
         cdir = WIN / 'build/icons' / key
         if all((cdir / name).is_file() for name, _ in ICONS):
             for name, _ in ICONS: _link_or_copy(cdir / name, app / name)
@@ -432,6 +433,11 @@ def make_icons(src, app):
         im = Image.open(src).convert('RGB')
     except Exception as e:
         die(f'the icon {src} is not an image Pillow can read ({e}): give a JPEG or PNG')
+    w, h = im.size
+    if w > 0 and h > 0 and w != h:
+        side = min(w, h)
+        left, top = (w - side) // 2, (h - side) // 2
+        im = im.crop((left, top, left + side, top + side))
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
         for name, px in ICONS:
@@ -442,6 +448,17 @@ def make_icons(src, app):
         for name, px in ICONS: im.resize((px, px), Image.LANCZOS).save(app / name, 'PNG')
     t(f'app icon: {src}')
     return True
+
+
+def mod_overlay_maps(spec):
+    """Parse DM_IOS_ROMFS_OVERLAY into [(index_str, resolved_dir)] mirroring build_ipa.sh mod_maps."""
+    out = []
+    for i, raw in enumerate(exefs_patch.split_dirs(spec)):
+        d = Path(raw)
+        if not d.is_dir():
+            die(f'no mod folder {raw} (DM_IOS_ROMFS_OVERLAY)')
+        out.append((f'{i:03d}', str(d.resolve())))
+    return out
 
 
 def build_shared_fonts_cached(dst_dir, font, lfont):
@@ -879,7 +896,8 @@ def main():
     # Assemble pack_ipa.py mappings (mirrors build_ipa.sh)
     P = 'Payload/DmIOS.app'
     skip = [f'{P}/_CodeSignature', f'{P}/embedded.mobileprovision', f'{P}/msl', f'{P}/aoc', f'{P}/romfs',
-            f'{P}/romfs.img', f'{P}/romfs.id', f'{P}/html', f'{P}/jit', f'{P}/romfs_programs', f'{P}/pso']
+            f'{P}/romfs.img', f'{P}/romfs.id', f'{P}/html', f'{P}/jit', f'{P}/romfs_programs', f'{P}/pso', f'{P}/mods']
+    mod_overlays = mod_overlay_maps(env.get('DM_IOS_ROMFS_OVERLAY'))
     has_aoc = bool(aoc and aoc.is_dir() and any(aoc.iterdir()))
     if has_aoc: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
 
@@ -922,6 +940,10 @@ def main():
             d = romfs0.parent / extra
             if d.is_dir(): maps.append(f'{P}/{extra}={d}')
         zs = ':'.join(prof0.get('zip_store').split(':'))
+
+    for idx, mdir in mod_overlays:
+        maps.append(f'{P}/mods/{idx}={mdir}')
+        t(f'mod folder: mods/{idx}={mdir}')
 
     t('pack IPA (already-compressed game files stored, everything else deflated)')
     pack_opts = ['--store', zs, '--exec', f'{P}/DmIOS']
