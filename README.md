@@ -12,7 +12,7 @@ Turn your own Nintendo Switch and Switch 2 games into iPhone and iPad apps on a 
 
 ## How to play
 
-1. **Download the [Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.0.1/NXNative-win-v2.0.1.zip)** (v2.0.1). Right-click it, choose **Extract All** and open the folder containing `Setup-Windows.bat`.
+1. **Open the [latest Windows release](https://github.com/chillsam0/NXNative-Windows/releases/latest)** and click **Download the Windows ZIP**. Right-click the ZIP, choose **Extract All** and open the folder containing `Setup-Windows.bat`.
 2. **Set up the tools.** Run `Setup-Windows.bat`. If setup reports missing Apple tools, [install Metal and extract the iPhone SDK](win/TUTORIAL.md#apple-tools).
 3. **Choose one game.** Open `Build-IPA-GUI.bat`. Once you see **All tools ready**, drop in the base game and its update or DLC, then browse for your keys. For Switch 2, drop in one `.nup` file.
 4. **Click Build IPA.** Start with **Single IPA**. Click **Show in folder** to find the unsigned app package, then [sign and install it](win/TUTORIAL.md#install-on-your-device) on your iPhone or iPad.

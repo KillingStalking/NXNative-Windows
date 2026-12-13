@@ -47,7 +47,8 @@ def package(tag, destination):
     finally:
         tmp.unlink(missing_ok=True)
     with archive.open('rb') as f: digest = hashlib.file_digest(f, 'sha256').hexdigest()
-    archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', encoding='ascii')
+    # Some sha256sum builds interpret the CR in Windows line endings as part of the filename.
+    archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', encoding='ascii', newline='\n')
     print(f'{archive} ({archive.stat().st_size / 2**20:.1f} MB)\nSHA-256 {digest}')
 
 

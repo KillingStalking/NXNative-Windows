@@ -27,6 +27,10 @@ jobs:
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "win-v0.0.$env:GITHUB_RUN_NUMBER" }
           python scripts/package_windows.py $tag
+      - name: Verify the ZIP and checksum before upload
+        shell: bash
+        working-directory: win/build/releases
+        run: sha256sum --check --strict *.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: windows-builder
@@ -46,7 +50,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check *.zip.sha256
+          archive="NXNative-$GITHUB_REF_NAME.zip"
+          sha256sum --check --strict "$archive.sha256"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "NXNative Windows ${GITHUB_REF_NAME#win-}" \
-            --notes "Extract the Windows ZIP to a writable folder and run **Setup-Windows.bat**. Follow the [setup guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/win/TUTORIAL.md) for the separate Apple downloads and your first build." *.zip *.zip.sha256
+            --notes "**[Download the Windows ZIP](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive)** · [SHA-256 checksum](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive.sha256)
+
+          Extract the ZIP to a writable folder and run **Setup-Windows.bat**. Follow the [setup guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/win/TUTORIAL.md) for the separate Apple downloads and your first build." \
+            "$archive" "$archive.sha256"

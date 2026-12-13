@@ -71,7 +71,15 @@ Run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `
 On the fork, enable GitHub Actions for the following workflows.
 
 - **Test upstream for Windows** runs daily at 04:17 UTC or manually on main. It tests a merge of the upstream commit on Windows and Ubuntu, including a Windows native tool build. A passing merge goes to `sync/upstream-<sha>` for review. Resolve conflicts or workflow permission failures manually. The workflow leaves main unchanged.
-- **Windows release** tests and packages a preview on manual dispatch. Pushing a `win-vMAJOR.MINOR.PATCH` tag publishes the versioned ZIP and its checksum on the fork. Run `py -3.14 scripts/package_windows.py win-v2.0.1` locally to create the same source bundle in `win/build/releases`. Apple tools, the SDK, installed dependencies and user settings are excluded.
+- **[Windows release](https://github.com/chillsam0/NXNative-Windows/actions/workflows/windows-release.yml)** runs the Windows and Linux tests, packages the Windows ZIP and checks its SHA-256 checksum. Use **Run workflow** on `main` for a preview. This uploads a workflow artifact and leaves public releases alone.
+
+### Publishing a Windows release
+
+Push a new tag named `win-vMAJOR.MINOR.PATCH` to the Windows fork at the commit you want to ship. Only a tag push triggers publication. After verification, the workflow publishes the ZIP and checksum and marks the release as latest. The README follows the [latest release](https://github.com/chillsam0/NXNative-Windows/releases/latest) automatically.
+
+If a tag push creates no run, try the preview on `main`. If GitHub returns HTTP 422 saying Actions is disabled despite enabled repository settings, record the UTC time and request ID for [GitHub Support](https://support.github.com/contact). See [GitHub’s Actions settings guide](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository).
+
+For a local package, run `py -3.14 scripts/package_windows.py win-v2.0.1` with the intended tag. The ZIP and checksum go to `win/build/releases`. Apple tools, the SDK, installed dependencies and user settings are excluded.
 
 ## Prerequisites
 

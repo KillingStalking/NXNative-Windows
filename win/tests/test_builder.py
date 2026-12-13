@@ -1,4 +1,5 @@
 """Library, GUI queue, setup and release checks. No game data, keys or network required."""
+import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
@@ -12,10 +13,12 @@ import threading
 import time
 import unittest
 from unittest import mock
+import zipfile
 
 WIN = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(WIN), str(WIN.parent / 'scripts')]
 import library
+import package_windows
 import setup_windows
 import updates
 
@@ -147,6 +150,18 @@ class Builder(unittest.TestCase):
         sdk = 'v2'
         build()
         self.assertCountEqual(compiled, sources)
+
+    def test_release_archive_and_portable_checksum(self):
+        tag = 'win-v2.3.4'
+        with mock.patch.object(package_windows, 'files', return_value=['Setup-Windows.bat']):
+            package_windows.package(tag, self.root)
+        archive = self.root / f'NXNative-{tag}.zip'
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read(f'{archive.stem}/win/VERSION'), (tag + '\n').encode())
+            self.assertIn(f'{archive.stem}/Setup-Windows.bat', z.namelist())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(archive.with_suffix('.zip.sha256').read_bytes(),
+                         f'{digest}  {archive.name}\n'.encode('ascii'))
 
     def test_update_channels(self):
         releases = [{'tag_name': 'win-v2.10.0'}, {'tag_name': 'win-v3.0.0', 'prerelease': True},
