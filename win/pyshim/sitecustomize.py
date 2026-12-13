@@ -298,9 +298,23 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     class _LibSystem:
         CCCrypt = _CCCrypt()
     _CDLL = ctypes.CDLL
+    def _legacy_zstd():
+        # VFS3 packs need ZSTDv04_decompress. Git for Windows exports it in
+        # its private libzstd DLL, while the standard WinGet zstd build does not.
+        git = shutil.which('git')
+        if git:
+            result = subprocess.run([git, '--exec-path'], capture_output=True, text=True)
+            directory = Path(result.stdout.strip())
+            if not result.returncode and directory.is_absolute():
+                dll = directory / 'libzstd.dll'
+                if dll.is_file():
+                    return dll
+        return 'libzstd.dll'
+
     def _cdll(name, *a, **k):
         if name is None: return _NoLib()
         if isinstance(name, str) and name.endswith('libSystem.B.dylib'): return _LibSystem()
+        if os.name == 'nt' and name == 'libzstd.dylib': name = _legacy_zstd()
         return _CDLL(name, *a, **k)
     ctypes.CDLL = _cdll
 

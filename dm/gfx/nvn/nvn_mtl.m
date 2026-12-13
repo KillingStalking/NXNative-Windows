@@ -78,6 +78,7 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_hmap.h"
 #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
 #include "../../host/dm.h"
+#include "../../host/front_mac_present.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 #include <mach-o/dyld.h>
@@ -160,7 +161,7 @@ static NSMutableArray *g_l3_gpu_leaks;
 static int g_nvn_deswz_gpu;
 static id<MTLCommandQueue> g_q;
 static id<MTL4CommandQueue> g_q4;
-// The present's own queue (DM_PRESENT_QUEUE=1 or ab, off by default): a present waits there for its drawable, which the display can hold back for a refresh or more.
+// The present's own queue (DM_PRESENT_QUEUE=auto|0|1|ab; auto on Mac, 0 on iOS): a present waits there for its drawable, which an external display's direct scanout can hold back for a refresh or more.
 // On g_q4 that wait holds back every game command buffer committed after it (issue #2362, @gpu_q_ms). Snapshot presents read g_snap directly (g_snap_ev / g_pres_ev);
 // non-snapshot presents read a copy made on g_q4 into g_pring (g_pring_ev).
 static id<MTL4CommandQueue> g_pq4;
@@ -1335,18 +1336,50 @@ static void rop_f16_probe(void) {
     }
 }
 
-// DM_PRESENT_QUEUE=1 (or ab with DM_AB): run presents on a Metal 4 queue of their own (g_pq4), reusing present snapshots directly or copying non-snapshot pictures on g_q4.
-// Off (0) by default until built-in Mac latency and lower-bandwidth/iOS copy-cost A/B runs validate the default.
-static int g_present_queue_mode = -1;
+// DM_PRESENT_QUEUE=auto|0|1|ab (default auto on Mac: g_pq4 in NVN external opaque fullscreen; default 0 on iOS):
+// run presents on a Metal 4 queue of their own (g_pq4), reusing present snapshots directly or copying non-snapshot pictures on g_q4.
+static int g_present_queue_mode = FRONT_MAC_PQ_UNSET;
 static int present_queue_mode(void) {
-    if (g_present_queue_mode < 0) {
-        g_present_queue_mode = sw_mode("DM_PRESENT_QUEUE", 0);
-        if (g_present_queue_mode)
+    if (g_present_queue_mode == FRONT_MAC_PQ_UNSET) {
+        const char *e = getenv("DM_PRESENT_QUEUE");
+#if TARGET_OS_OSX
+        const int is_osx = 1;
+#else
+        const int is_osx = 0;
+#endif
+        int parsed = front_mac_present_queue_mode(e, is_osx);
+        if (parsed == FRONT_MAC_PQ_AB) {
+            g_present_queue_mode = sw_mode("DM_PRESENT_QUEUE", 0);
+        } else {
+            g_present_queue_mode = parsed;
+            if (e && *e && parsed == (is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF) && strcmp(e, "auto") && strcmp(e, "0"))
+                MLOG("[RED] DM_PRESENT_QUEUE=%s: auto, 0, 1 or ab; using %s", e, is_osx ? "auto" : "0");
+        }
+        if (g_present_queue_mode > 0)
             MLOG("present: %s (DM_PRESENT_QUEUE)", g_present_queue_mode >= 2
                  ? "alternating between a queue of its own and the game's queue (DM_AB)"
                  : "a queue of its own (reuses present snapshots directly; copies other presents on the game's queue)");
+        else if (g_present_queue_mode == FRONT_MAC_PQ_AUTO)
+            MLOG("present: auto queue policy (a queue of its own in external opaque fullscreen; DM_PRESENT_QUEUE=0/1 overrides)");
     }
     return g_present_queue_mode;
+}
+static int present_queue_ensure(void) {   // mtl_init_once (for 1/ab) or presenting thread (lazy for auto)
+    if (g_pq4) return 1;
+    if (!g_q4 || g_classic) return 0;
+    dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    static dispatch_queue_t pfq; pfq = dispatch_queue_create("dm.nvn.mtl4-present-feedback", feedback_attr);   // its feedback queue of its own: the present's feedback never waits behind the game's (the descriptor does not hold it)
+    dispatch_queue_set_specific(pfq, &g_feedback_key, &g_feedback_key, NULL);
+    MTL4CommandQueueDescriptor *pqd = [MTL4CommandQueueDescriptor new]; pqd.feedbackQueue = pfq;
+    NSError *re = nil;
+    id<MTL4CommandQueue> pq = [g_dev newMTL4CommandQueueWithDescriptor:pqd error:&re];
+    if (!pq) { MLOG("[RED] present: no queue of its own (%s); presents stay on the game's queue", re.localizedDescription.UTF8String); g_present_queue_mode = FRONT_MAC_PQ_OFF; return 0; }
+    for (int i = 0; i < 3; i++) {
+        if (!(g_pring[i].cb = [g_dev newCommandBuffer])) MDIE("failed to create the present copy's MTL4CommandBuffer[%d]", i);
+    }
+    if (!(g_pring_ev = [g_dev newSharedEvent]) || !(g_pres_ev = [g_dev newSharedEvent])) MDIE("failed to create the present queue events");
+    g_pq4 = pq;
+    return 1;
 }
 static void pool_fallback_init(void);
 static void mtl_init_once(void) {
@@ -1386,13 +1419,6 @@ static void mtl_init_once(void) {
         MTL4CommandQueueDescriptor *q4d = [MTL4CommandQueueDescriptor new]; q4d.feedbackQueue = g_feedback_q;
         g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
         if (!g_q4) no4 = "failed to create the MTL4CommandQueue";
-        if (g_q4 && present_queue_mode()) {   // its feedback queue of its own: the present's feedback never waits behind the game's
-            static dispatch_queue_t pfq; pfq = dispatch_queue_create("dm.nvn.mtl4-present-feedback", feedback_attr);   // the descriptor does not hold it
-            dispatch_queue_set_specific(pfq, &g_feedback_key, &g_feedback_key, NULL);
-            MTL4CommandQueueDescriptor *pqd = [MTL4CommandQueueDescriptor new]; pqd.feedbackQueue = pfq;
-            g_pq4 = [g_dev newMTL4CommandQueueWithDescriptor:pqd error:&re];
-            if (!g_pq4) { MLOG("[RED] present: no queue of its own (%s); presents stay on the game's queue", re.localizedDescription.UTF8String); g_present_queue_mode = 0; re = nil; }
-        }
     }
     if (no4) {
         const char *why = re ? re.localizedDescription.UTF8String : "";
@@ -1419,9 +1445,8 @@ static void mtl_init_once(void) {
         if (!g_present_alloc4[i]) MDIE("failed to create present MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
         g_present_cb[i] = [g_dev newCommandBuffer];
         if (!g_present_cb[i]) MDIE("failed to create present MTL4CommandBuffer[%d]", i);
-        if (g_pq4 && !(g_pring[i].cb = [g_dev newCommandBuffer])) MDIE("failed to create the present copy's MTL4CommandBuffer[%d]", i);
     }
-    if (g_pq4 && (!(g_pring_ev = [g_dev newSharedEvent]) || !(g_pres_ev = [g_dev newSharedEvent]))) MDIE("failed to create the present queue events");
+    if (present_queue_mode() > 0) present_queue_ensure();
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 1;
     NSError *ate = nil;
@@ -16583,6 +16608,24 @@ typedef struct { CC_SHA256_CTX c; int ok; } arch_kb;
 static void akb_u(arch_kb *k, uint64_t v) { CC_SHA256_Update(&k->c, &v, sizeof v); }
 static void akb_s(arch_kb *k, NSString *s) { const char *u = s.UTF8String ?: ""; size_t n = strlen(u); akb_u(k, n); CC_SHA256_Update(&k->c, u, (CC_LONG)n); }
 static void akb_size(arch_kb *k, MTLSize s) { akb_u(k, s.width); akb_u(k, s.height); akb_u(k, s.depth); }
+static os_unfair_lock g_cv_desc_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<MTLFunctionConstantValues *, NSString *> *g_cv_desc_cache;
+static NSString *cv_desc_cached(MTLFunctionConstantValues *cv) {
+    if (!cv) return @"(none)";
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    NSString *s = g_cv_desc_cache[cv];
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    if (s) return s;
+    NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
+    s = nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?";
+    MTLFunctionConstantValues *ck = [cv copy];
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    if (!g_cv_desc_cache) g_cv_desc_cache = [NSMutableDictionary dictionary];
+    if (g_cv_desc_cache.count >= 512) [g_cv_desc_cache removeAllObjects];
+    if (ck) g_cv_desc_cache[ck] = s;
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    return s;
+}
 static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
     if (!f) { akb_u(k, 0); return; }
     if ([f isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
@@ -16590,8 +16633,7 @@ static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
         // by value (macOS 27.2: the same in every process and in whatever order they were set); the description lists every index and named constant with its type and value after
         // the line naming the object's address
         MTL4SpecializedFunctionDescriptor *s = (MTL4SpecializedFunctionDescriptor *)f; MTLFunctionConstantValues *cv = s.constantValues;
-        NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
-        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv ? (nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?") : @"(none)");
+        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv_desc_cached(cv));
         akb_s(k, s.specializedName); akb_fn(k, s.functionDescriptor); return;
     }
     if ([f isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
@@ -16701,6 +16743,90 @@ static int arch_retire(NSString *p) {
     }
     return ok;
 }
+// Per-archive compatibility state for fast MTL4Compiler+lookupArchives queries on indexed hits (#4007):
+// Direct -[MTL4Archive newRenderPipelineStateWithDescriptor:error:] routes MTL4SpecializedFunctionDescriptor through
+// Metal4To3ConversionUtility::createFunction -> newSpecializedFunctionWithDescriptor -> serial XPC to MTLCompilerService
+// on every cold MultiLevelFunctionCache miss (13-29 ms singles on M5 Max, 2.2 ms p50 on M4 Pro).
+// Querying the plain non-serializing MTL4Compiler (g_comp4) with MTL4CompilerTaskOptions.lookupArchives = @[named]
+// bypasses that Metal 4->3 bridge completely (0.06 ms p50 render, 0.02 ms p50 compute, zero XPC), but compiles on a miss.
+// We therefore use it only for indexed hits (g_arch_ix) whose archive file is verified compatible with this GPU + OS build
+// (state == 1): files written in this process or listed in arch_compat.tsv under the current (gpu, os) header start at 1;
+// unverified files (state == 0, e.g. after an OS update) probe once via direct MTL4Archive without compiling, promoting to
+// 1 on hit or -1 on miss.
+@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state; } @end
+@implementation ArchCompat @end
+static char g_arch_compat_tag;
+static os_unfair_lock g_arch_compat_lock = OS_UNFAIR_LOCK_INIT;
+static pthread_mutex_t g_arch_compat_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_arch_compat_dir;
+static NSMutableSet<NSString *> *g_arch_compat_set;
+static int g_arch_compat_dirty;
+static NSString *arch_compat_head(void) { return [NSString stringWithFormat:@"gpu\t%@\n%@", g_dev.architecture.name ?: @"", arch_os_build()]; }
+static NSString *arch_compat_path(void) { return g_arch_dir ? [g_arch_dir stringByAppendingPathComponent:@"arch_compat.tsv"] : nil; }
+static void arch_compat_load(void) {
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    g_arch_compat_dir = g_arch_dir;
+    g_arch_compat_set = [NSMutableSet set];
+    g_arch_compat_dirty = 0;
+    NSString *p = arch_compat_path();
+    NSString *txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString *head = arch_compat_head();
+    if (txt && [txt hasPrefix:head]) {
+        for (NSString *line in [[txt substringFromIndex:head.length] componentsSeparatedByString:@"\n"])
+            if (line.length) [g_arch_compat_set addObject:line];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_note(NSString *name, uint64_t size) {
+    if (!g_arch_dir || !name) return;
+    NSString *k = [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size];
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_attach(id<MTL4Archive> a, NSString *name, uint64_t size, int trusted) {
+    if (!a) return;
+    NSString *k = name ? [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size] : nil;
+    int ok = trusted != 0;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_dir && ![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (k) {
+        if (ok) { if (g_arch_dir && ![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; } }
+        else ok = [g_arch_compat_set containsObject:k];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    ArchCompat *c = [ArchCompat new]; c->key = k; atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
+    objc_setAssociatedObject(a, &g_arch_compat_tag, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void arch_compat_mark_ok(ArchCompat *c) {
+    if (!c || atomic_exchange_explicit(&c->state, 1, memory_order_acq_rel) == 1 || !c->key || !g_arch_dir) return;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if ([g_arch_compat_dir isEqualToString:g_arch_dir] && ![g_arch_compat_set containsObject:c->key]) {
+        [g_arch_compat_set addObject:c->key]; g_arch_compat_dirty = 1;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_save(void) {
+    if (!g_arch_dir) return;
+    pthread_mutex_lock(&g_arch_compat_io_lock);
+    NSArray<NSString *> *keys = nil; NSString *dir = nil;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_compat_dirty && [g_arch_compat_dir isEqualToString:g_arch_dir]) {
+        keys = [g_arch_compat_set.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        dir = g_arch_compat_dir;
+        g_arch_compat_dirty = 0;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    if (dir) {
+        NSString *body = keys.count ? [[keys componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
+        NSString *dst = [dir stringByAppendingPathComponent:@"arch_compat.tsv"];
+        NSString *tmp = [dst stringByAppendingString:@".tmp"];
+        if ([[arch_compat_head() stringByAppendingString:body] writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil])
+            rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation);
+    }
+    pthread_mutex_unlock(&g_arch_compat_io_lock);
+}
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
@@ -16713,10 +16839,27 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (ps) arch_used(a);
         return ps;
     };
+    id (^ask_comp)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
+        if (!g_comp4) return nil;
+        MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+        opts.lookupArchives = @[a];
+        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:nil]
+                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
+        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
+        return ps;
+    };
     uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
     id<MTL4Archive> named = k ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k) : nil;
     if (named) {
-        id ps = ask(named);
+        ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
+        int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
+        if (st < 0) return nil;
+        id ps = (st == 1 && g_comp4) ? ask_comp(named) : nil;
+        if (!ps) ps = ask(named);
+        if (c) {
+            if (ps) { if (st == 0) arch_compat_mark_ok(c); }
+            else if (st == 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
+        }
         if (ps && from_run) *from_run = arch_compact_takes(named);
         return ps;
     }
@@ -17079,8 +17222,10 @@ static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, ArchP
         id<MTL4Archive> a = arch_open(p, &ae);
         if (!a) { MLOG("[RED] prewarm archive bundled with the app: %s not usable (%s): its bases are built on the device", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive"); continue; }
         int complete = 0; NSData *keys = arch_keys_read(arch_keys_path(p), &complete);
-        n++; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        n++; bytes += fsz;
         if (keys && complete) {
+            arch_compat_attach(a, [@"bundle:" stringByAppendingString:name], fsz, 0);
             const uint64_t *kv = keys.bytes; nidx++;
             for (NSUInteger j = 0; j < keys.length / sizeof(uint64_t); j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }
         } else [arch insertObject:a atIndex:nplain++];
@@ -17492,6 +17637,7 @@ static void pso4_init_once(void) {
         ArchPlan *plan = arch_plan(g_arch_dir);
         if (!arch_admit(plan, g_arch_dir)) { g_arch_dir = nil; return; }   // no compiler also selects the normal render / compute fallback and disables hybrids and prebuild
         NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
+        arch_compat_load();
         arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
@@ -17562,10 +17708,12 @@ static void pso4_init_once(void) {
                 [g_arch_opened addObject:p];
                 ArchUse *u = [ArchUse new]; u->path = p; u->a = a; u->pf = pf; objc_setAssociatedObject(a, &g_arch_use_tag, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [use addObject:u];
                 if (ix) u->keys = [ix[0] length] / sizeof(uint64_t);
-                bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                bytes += fsz;
                 nopen++; np += pf; nidx += ix != nil;
                 if (!pf) { [runf addObject:p]; [run addObject:a]; }
                 if (!ix) { [pf ? archp : arch addObject:a]; continue; }
+                arch_compat_attach(a, n, fsz, 0);
                 NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
                 for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }   // newest first: the first holds it
                 if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch addObject:a];   // an incomplete index: its pipelines with no key are looked for in it
@@ -17770,14 +17918,16 @@ static void arch_write_batch(int gate_held) {
         if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
+            if (keyed) arch_compat_note(path.lastPathComponent, fsz);
             wave_bytes += fsz; wave_ok++; wave_n += n;
             MLOG("pipeline archive: %d new pipeline bases%s%s written to %s (%.1f MB, %.0f ms; compiles held back by the writes so far: %llu, %.0f ms in all)", n - cs - ms,
                  cs ? [NSString stringWithFormat:@" and %d compute pipelines", cs].UTF8String : "", ms ? [NSString stringWithFormat:@" and %d task / mesh pipelines", ms].UTF8String : "",
                  path.lastPathComponent.UTF8String, fsz / 1048576.0, durs[i] / 1e6,
                  (unsigned long long)atomic_load(&g_ser_holds), atomic_load(&g_ser_held_ns) / 1e6);
         }
-        arch_finish_epoch(ep);
     }
+    if (wave_ok) arch_compat_save();
+    for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
     free(oks); free(durs); free(errs);
     if (nw > 1 && wave_ok)
         MLOG("pipeline archive: wave of %d/%lu files (%d pipelines, %.1f MB) serialized in parallel in %.0f ms",
@@ -17886,6 +18036,7 @@ static void arch_flush(void) { arch_flush_from(nil); }
 // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
 // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
 void mtl_arch_save(int wait_ms, int ending) {
+    arch_compat_save();
     if (!g_arch_cap) return;
     uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
     long late = wait_ms > 0 && arch_harvest_wait(until);
@@ -17895,6 +18046,7 @@ void mtl_arch_save(int wait_ms, int ending) {
     if (n && wait_ms > 0) MLOG("pipeline archive at exit: writing %d pipelines (up to %d ms)", n, wait_ms);
     late = (wait_ms > 0 && dispatch_group_wait(g_arch_pending, until)) || late;
     if (ending) arch_mark(-1);
+    arch_compat_save();
     if (n || late) MLOG("pipeline archive at exit: %d pipelines not written yet, %s (%d left, %.0f ms)", n,
                         late ? "not all written in time: those left are built again at the next start" : !wait_ms ? "not waited for" : "written", atomic_load(&g_arch_new), (bp_now() - t0) / 1e6);
 }
@@ -19709,14 +19861,17 @@ static void arch_adopt_files(int prebuilt_only) {
         }
         id<MTL4Archive> a = opened[i]; NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
         [g_arch_opened addObject:p];
-        open_bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        open_bytes += fsz;
         nopen++; nidx += ix != nil;
         if (!ix) { [pf ? archp : arch insertObject:a atIndex:0]; continue; }
+        arch_compat_attach(a, n, fsz, 1);
         NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
         for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a)) nkeys++;
         if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch insertObject:a atIndex:0];
     }
     if (!nopen) return;
+    arch_compat_save();
     g_arch_ixf = ixf; g_arch4 = arch; g_arch4p = archp;
     os_unfair_lock_lock(&g_pbase_lock);
     nvn_hm_clear(&g_pbase_miss, hm_rel);
@@ -29747,19 +29902,41 @@ static int bcp_match(const tex_t *a, int ka, const tex_t *b, int kb) {   // a (s
     }
     return 1;
 }
+// Where each texture ID sits in a registration index by storage address (g_bcp_idx, g_ua_reg): the address and the ID's index in that address's cell, so a registration finds
+// its ID, or that it is absent, without walking the cell. An ID is in one cell at a time (the callers of bcp_idx / ua_reg_idx take it out of the old one first), and only those
+// two functions change the cells, keeping their table up to date. KTGL (Age of Calamity) registers a texture into the next ID of a ring before every bind, up to 28,000 times a
+// frame in battle, so a few textures gather thousands of IDs: walking the cell for each registration took about 78% of the game's main thread in a battle (ua_reg_idx) and
+// another 15% (bcp_idx), at 17-23 fps with frames of 100-400 ms on an M3 Pro.
+typedef struct { const void *mem; uint32_t idx; } id_pos;
+typedef struct { id_pos *p; uint32_t n; } id_pos_tab;
+static uint32_t id_pos_get(const id_pos_tab *tab, int id_, const void *mem) {   // caller holds the index's lock: the index the table gives for id_ at mem, or ~0u (check it against the cell)
+    if (id_ < 0 || (uint32_t)id_ >= tab->n || tab->p[id_].mem != mem) return ~0u;
+    return tab->p[id_].idx;
+}
+static void id_pos_set(id_pos_tab *tab, int id_, const void *mem, uint32_t idx) {   // caller holds the index's lock
+    if (id_ < 0) return;
+    if ((uint32_t)id_ >= tab->n) {
+        uint32_t n = MAX(tab->n * 2, MAX((uint32_t)id_ + 1, 1024u));
+        tab->p = realloc_or_die(tab->p, n * sizeof *tab->p, "registration positions by ID");
+        memset(tab->p + tab->n, 0, (n - tab->n) * sizeof *tab->p);
+        tab->n = n;
+    }
+    tab->p[id_] = (id_pos){mem, idx};
+}
 // Storage address → the registrations there that can be a side (bcp_kind): each one's ID and a copy of its texture, kept by mtl_reg_tex as an ID changes texture, and by treg_gone
 // and a registration made again as its pool's storage goes and comes back. It replaced a walk of every registration for each copy into a candidate, which image stores would have
 // taken after every dispatch writing an 8- or 16-byte image. Under its own leaf lock, so that a lookup needs no g_rmu: tex_mtl_ (a side made, bcp_up_fill) runs under g_rmu as often as not
 typedef struct { int id; tex_t t; } bcp_ent;
 typedef struct { uint32_t n, cap; bcp_ent e[]; } bcp_cell;
 static nvn_hmap g_bcp_idx = {.klen = sizeof(void *)};
+static id_pos_tab g_bcp_pos;   // under g_bcp_lk
 static os_unfair_lock g_bcp_lk = OS_UNFAIR_LOCK_INIT;
 static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu (the registration's lock), and takes g_bcp_lk here
     if (!bcp_kind(t)) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     bcp_cell *c = nvn_hm_get(&g_bcp_idx, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = 0; if (c) { i = id_pos_get(&g_bcp_pos, id_, k); if (i >= c->n || c->e[i].id != id_) i = c->n; }
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -29770,7 +29947,13 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
             i = c->n++;
         }
         c->e[i] = (bcp_ent){id_, *t};
-    } else if (c && i < c->n) { c->e[i] = c->e[--c->n]; if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); } }
+        id_pos_set(&g_bcp_pos, id_, k, i);
+    } else if (c && i < c->n) {
+        id_pos_set(&g_bcp_pos, id_, NULL, 0);
+        c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k, i);   // the last entry moved into the hole
+        if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); }
+    }
     os_unfair_lock_unlock(&g_bcp_lk);
 }
 // The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
@@ -29989,6 +30172,7 @@ typedef struct { uint32_t n, cap; ua_reg_ent e[]; } ua_reg_cell;
 static nvn_hmap g_ua_reg = {.klen = sizeof(const void *)};   // under leaf lock g_ua_reg_lk (never taken before g_rmu): t->mem → live registered uncompressed 2D textures
 static os_unfair_lock g_ua_reg_lk = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t g_ua_reg_gen;                        // bumped when g_ua_reg changes
+static id_pos_tab g_ua_pos;                                  // under g_ua_reg_lk: each ID's place in g_ua_reg (id_pos)
 // Registration changes since the replay thread last looked (under g_ua_reg_lk): ua_hot_refresh brings g_ua_hot up to date from these alone. A game that registers textures
 // over written storage all the time (Mario Kart World: about 46 changes a frame, 1,800 writer entries) otherwise pays a walk of every writer entry for each draw that follows a change.
 enum { UA_REG_EV = 128 };
@@ -30042,12 +30226,17 @@ static void ua_reg_changed_locked(const void *mem, int id_) {   // caller holds 
     else g_ua_reg_ev[g_nua_reg_ev++] = (ua_reg_ev){mem, id_};
     atomic_fetch_add_explicit(&g_ua_reg_gen, 1, memory_order_release);
 }
+static uint32_t ua_reg_find(const ua_reg_cell *c, const void *mem, int id_) {   // caller holds g_ua_reg_lk: id_'s index in c (the cell at mem), or c->n when it is not there
+    if (!c) return 0;
+    uint32_t i = id_pos_get(&g_ua_pos, id_, mem);
+    return i < c->n && c->e[i].id == id_ ? i : c->n;
+}
 static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu; takes leaf lock g_ua_reg_lk
     int bpp = ua_kind(t); if (!bpp) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_ua_reg_lk);
     ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = ua_reg_find(c, k, id_);
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -30059,9 +30248,12 @@ static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_r
             i = c->n++;
         }
         c->e[i] = (ua_reg_ent){.id = id_, .bpp = bpp, .d = t->d};
+        id_pos_set(&g_ua_pos, id_, k, i);
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     } else if (c && i < c->n) {
+        id_pos_set(&g_ua_pos, id_, NULL, 0);
         c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_ua_pos, c->e[i].id, k, i);   // the last entry moved into the hole
         if (!c->n) { nvn_hm_del(&g_ua_reg, &k); free(c); }
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     }
@@ -30105,7 +30297,7 @@ static void ua_hot_catch_up_locked(void) {
             const ua_reg_ev *v = &g_ua_reg_ev[i];
             ua_hot_clear(v->id);
             const ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &v->mem);
-            uint32_t k = 0; if (c) while (k < c->n && c->e[k].id != v->id) k++;
+            uint32_t k = ua_reg_find(c, v->mem, v->id);
             if (!c || k == c->n) continue;
             ua_entry *w = nvn_hm_get(&g_ua_wr, &v->mem);
             if (!w || !ua_compat_desc(&w->t.d, w->bpp, &c->e[k].d, c->e[k].bpp)) continue;
@@ -33637,6 +33829,13 @@ static id<MTLTexture> present_copy(id<MTLTexture> src, int k, uint64_t ticket) {
     return v;
 }
 static int g_pq_used_q4 = 1;   // presenting thread only: 1 when the last committed present ran on g_q4, 0 on g_pq4 (drains across queue switches for shared g_fx_present)
+int front_fullscreen(void);
+int front_screen_builtin(void);
+static void present_ring_free(void) {   // caller drained g_pq_inflight (every copy and present reading g_pring has completed)
+    int freed = 0;
+    for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
+    if (freed) res_commit();
+}
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
@@ -33736,7 +33935,22 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     // With DM_PRESENT_QUEUE active, presents run on g_pq4 so waitForDrawable: cannot hold back g_q4.
     // A snapshot present (snap_v != 0) reads its g_snap slot directly (no second copy; ordered via g_snap_ev / g_pres_ev);
     // a non-snapshot present copies into g_pring on g_q4 first (present_copy, ordered via g_pring_ev).
-    int want_pq = g_pq4 && sw_on(g_present_queue_mode);
+    // External producers (Vulkan/GL, serial >= EXT_SERIAL) already render off g_q4 and always stay on g_q4.
+    int pq_mode = present_queue_mode(), ext_prod = serial >= EXT_SERIAL;
+#if TARGET_OS_OSX
+    const int is_osx = 1;
+#else
+    const int is_osx = 0;
+#endif
+    int want_pq = front_mac_present_queue_want(pq_mode, is_osx, front_fullscreen(), front_screen_builtin(), layer.opaque, ext_prod, pq_mode >= 2 ? sw_on(pq_mode) : 0);
+    if (want_pq) want_pq = present_queue_ensure();
+    if (pq_mode == FRONT_MAC_PQ_AUTO && !ext_prod) {
+        static int auto_was;
+        if (want_pq != auto_was) {
+            auto_was = want_pq;
+            MLOG("present: %s (DM_PRESENT_QUEUE=auto; frame %llu)", want_pq ? "external opaque fullscreen uses a queue of its own" : "back to the game's queue", (unsigned long long)atomic_load(&g_cur_frame));
+        }
+    }
     id<MTL4CommandQueue> q = g_q4; id<MTLTexture> show = src; int copied = 0;
     if (want_pq) {
         NSUInteger cr[4]; if (!present_crop_rect(src, crop, cr)) return 0;
@@ -33752,7 +33966,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
             if (!g_pq_used_q4) present_drain_inflight();
         }
     } else if (!g_pq_used_q4) {
-        present_drain_inflight();   // DM_PRESENT_QUEUE=ab switched back to g_q4: drain g_pq4 presents first
+        present_drain_inflight();   // switched back to g_q4 (auto exit or DM_PRESENT_QUEUE=ab): drain g_pq4 presents first
+        if (pq_mode == FRONT_MAC_PQ_AUTO) present_ring_free();
     }
     uint64_t hold_v = atomic_load(&g_present_hold_v); id<MTLSharedEvent> hold = hold_v ? g_present_hold : nil;
     if (hold) [q waitForEvent:hold value:hold_v];
@@ -34204,6 +34419,7 @@ static CAFrameRateRange link_range(int mode) {
 // and why a fixed-rate screen still has about 20 ms more presentation delay with the link at either latency, remain open (docs/reference/frame-rate.md)
 __attribute__((weak)) int front_fullscreen(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) int front_screen_variable_refresh(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
+__attribute__((weak)) int front_screen_builtin(void) { return 1; }   // front_mac.m; graphics unit tests and iOS have none
 // Latency 2 also while the automatic 60 Hz link shows the late frames of a 30 fps cap at the next vsync (hle_nvn.c fstep_tick, mtl_set_fstep_fine): at latency 1 it calls back
 // 16.5 ms before the target time and takes a frame whose GPU work is still running, so on a ProMotion screen the present lands one 120 Hz refresh late and the link skips its next
 // tick; the acquire, which counts ticks, then held each frame 50 ms (Ocarina of Time's title on an M1 iPad: 40 ms frames, 25 → 20 fps) or the screen showed them 33 / 38 / 42 ms
@@ -34398,11 +34614,7 @@ static void present_suspend_wait(void) {
     pthread_mutex_unlock(&g_pq_mu);
     // Every copy runs before a present command buffer counted in g_pq_inflight, so the copy ring is idle now: it goes while the game is suspended and is made again at the next
     // present. None is running (above), and none starts until the resume clears g_present_suspended (present_now returns at it)
-    if (g_pq4 && atomic_load(&g_present_suspended)) {
-        int freed = 0;
-        for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
-        if (freed) res_commit();
-    }
+    if (g_pq4 && atomic_load(&g_present_suspended)) present_ring_free();
 }
 static void *present_main(void *arg) {
     (void)arg;

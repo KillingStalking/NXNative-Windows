@@ -63,6 +63,24 @@ class Shim(unittest.TestCase):
         self.assertIn('clone None', r.stdout)
 
     @unittest.skipUnless(os.name == 'nt', 'the shim is active on Windows only')
+    def test_vfs3_zstd_uses_git_dll(self):
+        r = self.run_mapped(
+            'import ctypes, pathlib, sitecustomize, subprocess, tempfile\n'
+            'from unittest.mock import patch\n'
+            'with tempfile.TemporaryDirectory() as d:\n'
+            '    dll = pathlib.Path(d) / "libzstd.dll"\n'
+            '    dll.touch()\n'
+            '    result = subprocess.CompletedProcess([], 0, d + "\\n")\n'
+            '    with (patch("shutil.which", return_value="git.exe"),\n'
+            '          patch.object(subprocess, "run", return_value=result) as run,\n'
+            '          patch.object(sitecustomize, "_CDLL") as load):\n'
+            '        ctypes.CDLL("libzstd.dylib")\n'
+            '        assert run.call_args.args[0] == ["git.exe", "--exec-path"]\n'
+            '        load.assert_called_once_with(dll)\n'
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    @unittest.skipUnless(os.name == 'nt', 'the shim is active on Windows only')
     def test_xlate_and_build_ipa_mapping(self):
         r = self.run_mapped(
             'import sitecustomize, subprocess\n'
@@ -74,6 +92,27 @@ class Shim(unittest.TestCase):
         has_dll = "dmsh_xlate.dll', '--source-sha']" in r.stderr
         self.assertTrue(has_exe or has_dll, r.stderr)
         self.assertIn("build_app.py', 'out.ipa']", r.stderr)
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows CRT pipe handling')
+class Arm32Translation(unittest.TestCase):
+    def test_thumb_records_are_binary(self):
+        import shutil
+        zig = shutil.which('zig') or WIN / 'build/tools/zig/ziglang/zig.exe'
+        if not Path(zig).is_file():
+            self.skipTest('requires the optional ARM32 Zig toolchain')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exe = root / 'arm32_xlate.exe'
+            subprocess.run([zig, 'cc', REPO / 'dm/tools/arm32_xlate.c', '-o', exe], check=True)
+            text = struct.pack('<I', 0xe1a00000) * 8
+            (root / 'in.bin').write_bytes(text)
+            # PC 26 starts with the Windows text-mode EOF byte. Keep it and the following record.
+            records = b''.join(struct.pack('<4I', pc, 0, 0, 0xe1a00000) for pc in (24, 26, 28))
+            subprocess.run([exe, '--raw', root / 'in.bin', root / 'tr.bin', root / 'tr.idx', '--thumb'],
+                           input=records, capture_output=True, check=True)
+            entries = (root / 'tr.idx').read_bytes()[16 + len(text):]
+            self.assertEqual([pc for pc, _ in struct.iter_unpack('<II', entries)], [25, 27, 29])
 
 
 class HostSources(unittest.TestCase):

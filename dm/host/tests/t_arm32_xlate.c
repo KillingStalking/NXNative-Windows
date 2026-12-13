@@ -15,6 +15,7 @@
 #include "../arm32.h"
 
 extern char **environ;
+static int mixed;
 static const char *g_xlate_path = "/tmp/arm32_xlate";
 
 int g_is_arm32 = 1;
@@ -26,7 +27,10 @@ static uint32_t g_last_hle = 0xFFFFFFFFu;
 static uint32_t g_last_fb_word = 0;
 static uint64_t g_fake_ticks = 0x123456789ABCDEF0ULL;
 
-void arm32_bad_target(arm32_ctx_t *ctx) {
+void *arm32_resolve_slow(arm32_ctx_t *ctx) {
+    uint32_t pc = ctx->r[15];
+    void *target = arm32_thumb_target(g_arm32_mod_dir[pc >> 16], pc);
+    if (target) return target;
     fprintf(stderr, "FAIL: arm32_bad_target pc=%#x lr=%#x\n", ctx->r[15], ctx->r[14]);
     abort();
 }
@@ -71,9 +75,25 @@ static void run_arm32_prog(const uint32_t *insns, size_t ninsns, arm32_ctx_t *ct
     fwrite(insns, 4, ninsns, f);
     fclose(f);
 
-    char *argv[] = { (char *)g_xlate_path, "--raw", p_in, p_tr, p_idx, NULL };
+    char *argv[] = { (char *)g_xlate_path, "--raw", p_in, p_tr, p_idx, mixed ? "--thumb" : NULL, NULL };
     pid_t child = 0;
-    int sp_rc = posix_spawn(&child, g_xlate_path, NULL, NULL, argv, environ);
+    // The Thumb front end is tested separately without adding Python packages to host tests.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    int fd[2];
+    if (mixed) {
+        const uint32_t records[][4] = {
+            {16, 0, 0, 0xe92d4010}, {18, 0, 0, 0xe2900001}, {20, 2, 4, 28},
+            {24, 0, 0, 0xe2900004}, {26, 0, 0, 0xe8bd8010},
+        };
+        assert(pipe(fd) == 0);
+        assert(write(fd[1], records, sizeof records) == sizeof records);
+        close(fd[1]);
+        posix_spawn_file_actions_adddup2(&actions, fd[0], STDIN_FILENO);
+    }
+    int sp_rc = posix_spawn(&child, g_xlate_path, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (mixed) close(fd[0]);
     assert(sp_rc == 0);
     int status = 0;
     assert(waitpid(child, &status, 0) == child);
@@ -97,12 +117,16 @@ static void run_arm32_prog(const uint32_t *insns, size_t ninsns, arm32_ctx_t *ct
     uint32_t hdr[4];
     assert(fread(hdr, 4, 4, fi) == 4);
     assert(hdr[0] == ARM32_TR_MAGIC);
-    uint32_t *tr_off = malloc(ninsns * 4);
-    assert(fread(tr_off, 4, ninsns, fi) == ninsns);
+    fseek(fi, 0, SEEK_END);
+    size_t words = (ftell(fi) - 16) / 4;
+    fseek(fi, 16, SEEK_SET);
+    assert(words >= ninsns);
+    uint32_t *tr_off = malloc(words * 4);
+    assert(fread(tr_off, 4, words, fi) == words);
     fclose(fi);
     unlink(p_in); unlink(p_tr); unlink(p_idx);
 
-    arm32_mod_desc_t desc = { guest_base, (uint32_t)(ninsns * 4), tr_base, tr_off, "test", (uint32_t)(ninsns * 4), 0 };
+    arm32_mod_desc_t desc = { guest_base, (uint32_t)(ninsns * 4), tr_base, tr_off, "test", (uint32_t)(ninsns * 4), (uint32_t)((words - ninsns) / 2) };
     g_arm32_mod_dir[guest_base >> 16] = &desc;
 
     ctx->svc_tramp = (void *)arm32_svc_trampoline;
@@ -340,6 +364,79 @@ int main(int argc, char **argv) {
         printf("PASS test 6 (vrev64.32 + vtrn.32)\n");
     }
 
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        ctx.r[0] = 0x10001000u;
+        ctx.r[3] = ctx.r[0];
+        int16_t input[] = { -32768, 32767, 17, -9 };
+        memcpy(g_guest32_base + ctx.r[0], input, sizeof input);
+        int16_t lanes[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        memcpy(ctx.v + 14 * 16, lanes, sizeof lanes);
+        float samples[] = { 1.0f + 0x1p-13f, -2, 0.5f, -0.25f };
+        float scale[] = { 1.0f - 0x1p-13f, 0, 0, 0 };
+        float acc[] = { -1, 0, 0, 0 };
+        memcpy(ctx.v + 8 * 16, samples, 16);
+        memcpy(ctx.v + 9 * 16, scale, 16);
+        memcpy(ctx.v + 10 * 16, acc, 16);
+        const uint32_t prog[] = {
+            0xF2424CF0u, // vfma.f32 q10, q9, q8
+            0xF2F10F70u, // vcvt.s32.f32 q8, q8, #15
+            0xF3F602A0u, // vqmovn.s32 d16, q8
+            0xF4E0C58Du, // vld2.16 {d28[2], d29[2]}, [r0]!
+            0xF2DDC2ACu, // vsubl.s16 q14, d29, d28
+            0xF4A3070Fu, // vld4.16 {d0[0], d1[0], d2[0], d3[0]}, [r3]
+            0xE12FFF1Eu,
+        };
+        run_arm32_prog(prog, sizeof(prog)/4, &ctx, 0x00400000u);
+        memcpy(acc, ctx.v + 10 * 16, 16);
+        assert(acc[0] == -0x1p-26f); // separate multiply and add would give zero
+        int16_t pcm[] = { 32767, -32768, 16384, -8192 };
+        int32_t delta[] = { 4, 4, 65535, 4 };
+        assert(!memcmp(ctx.v + 8 * 16, pcm, sizeof pcm));
+        assert(!memcmp(ctx.v + 14 * 16, delta, sizeof delta));
+        assert(ctx.r[0] == 0x10001004u);
+        for (int i = 0; i < 4; i++) assert(!memcmp(ctx.v + 8 * i, &input[i], 2));
+        printf("PASS test 7 (fused multiply-add, fixed-point conversion, saturation, lane load and widening)\n");
+    }
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        ctx.r[6] = 0x1234abcd;
+        float input[] = { -1.25f, 0.5f, 3.75f, 5.0f };
+        memcpy(ctx.v + 8 * 16, input, 16);
+        const uint32_t prog[] = {
+            0xf3602fa1, // vpmin.f32 d18, d16, d17
+            0xf26248b2, // vtst.32 d20, d18, d18
+            0xf3fa86e0, // vrintm.f32 q12, q8
+            0xee076bb0, // vmov.16 d23[0], r6
+            0xe12fff1e,
+        };
+        g_last_fb_word = 0;
+        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
+        float rounded[4], mins[2];
+        memcpy(rounded, ctx.v + 12 * 16, sizeof rounded);
+        memcpy(mins, ctx.v + 18 * 8, sizeof mins);
+        uint32_t mask[] = {UINT32_MAX, UINT32_MAX};
+        assert(!g_last_fb_word);
+        assert(rounded[0] == -2 && rounded[1] == 0 && rounded[2] == 3 && rounded[3] == 5);
+        assert(mins[0] == -1.25f && mins[1] == 3.75f);
+        assert(!memcmp(ctx.v + 20 * 8, mask, sizeof mask));
+        assert(ctx.v[23 * 8] == 0xcd && ctx.v[23 * 8 + 1] == 0xab && ctx.v[23 * 8 + 2] == 0);
+    }
+    {
+        mixed = 1;
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        const uint32_t prog[] = {
+            0xe1a0400e, 0xfa000001, 0xe12fff14, 0, // save LR, BLX +16, BX r4
+            0x3001b510, 0xe802f000, 0xbd103004,    // Thumb: push, add 1, BLX +28, add 4, pop PC
+            0xe2800002, 0xe12fff1e,                // ARM: add 2, BX LR
+        };
+        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
+        assert(ctx.r[0] == 7 && ctx.r[13] == 0x10080000u);
+        printf("PASS ARM to Thumb and back through an ARM call\n");
+    }
     printf("ALL ARM32 TRANSLATOR HARDWARE TESTS PASSED!\n");
     return 0;
 }
