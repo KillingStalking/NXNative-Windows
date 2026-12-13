@@ -38,6 +38,8 @@ defaults:
 
 jobs:
   release-dmg:
+    # Keep Windows as the default download on the Windows fork. Mac builds remain available on demand.
+    if: github.repository_id != '1471053099' || github.event_name == 'workflow_dispatch'
     name: Build and release macOS GUI (.dmg)
     runs-on: xcode-27
     timeout-minutes: 20
@@ -116,7 +118,9 @@ jobs:
           Open the \`.dmg\` and drag **NxNative.app** into **Applications**.
           EOF
           )"
-          gh release create "$TAG" "$dmg_path" \
+          latest=()
+          if [[ "$GITHUB_REPOSITORY_ID" == "1471053099" ]]; then latest=(--latest=false); fi
+          gh release create "$TAG" "$dmg_path" "${latest[@]}" \
             --target "$GITHUB_SHA" \
             --title "nxnative macOS GUI ${APP_VERSION}" \
             --notes "$NOTES"

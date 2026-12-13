@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    if: github.repository == 'chillsam0/nxnative'
+    if: github.repository_id == '1471053099'
     uses: ./.github/workflows/win-tests.yml
   package:
     needs: test
@@ -47,6 +47,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check *.zip.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-            --title "NXNative for Windows $GITHUB_REF_NAME" \
-            --notes "Extract the ZIP to a writable folder and run Setup-Windows.bat. Apple SDK and Metal tools are separate downloads." *.zip *.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "NXNative Windows ${GITHUB_REF_NAME#win-}" \
+            --notes "Extract the Windows ZIP to a writable folder and run **Setup-Windows.bat**. Follow the [setup guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/win/TUTORIAL.md) for the separate Apple downloads and your first build." *.zip *.zip.sha256

@@ -11,7 +11,7 @@ concurrency: nxnative-windows-sync
 
 jobs:
   inspect:
-    if: github.repository == 'chillsam0/nxnative' && github.ref == 'refs/heads/main'
+    if: github.repository_id == '1471053099' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       upstream: ${{ steps.check.outputs.upstream }}

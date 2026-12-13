@@ -6,7 +6,7 @@ import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-FORK = 'chillsam0/nxnative'
+FORK = 'chillsam0/NXNative-Windows'
 WEB = 'https://github.com/' + FORK
 TAG = re.compile(r'win-v(\d+)\.(\d+)\.(\d+)')
 
