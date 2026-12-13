@@ -448,6 +448,11 @@ def main():
     spec.loader.exec_module(up)
 
     nx_exe = _ensure_dotnet_tool('dm/tools/nx_extract/nx_extract.csproj', 'build/tools/nx_extract', 'nx_extract', up.nx_extract_source_sha(REPO))
+    if rest == ['--prepare-tools']:
+        for exe, sha in ((xl_exe, xl_sha), (nx_exe, up.nx_extract_source_sha(REPO))):
+            if _cached_tool_sha(exe) != sha: sys.exit(f'[RED] native source hash mismatch for {exe.name}')
+            print(f'{exe.name} verified')
+        return 0
     mods_dir = _discover_mods_dir(rest)
     if mods_dir:
         import mods as mods_mod

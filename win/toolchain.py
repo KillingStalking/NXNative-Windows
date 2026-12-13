@@ -182,7 +182,7 @@ def sdk_settings(sdk):
 
 
 def dotnet():
-    w = shutil.which('dotnet') or (None if WINDOWS else _first([Path.home() / '.dotnet/dotnet']))   # dotnet-install.sh puts it in ~/.dotnet, which upstream's TOOL_PATHS also searches
+    w = shutil.which('dotnet') or _first([Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'dotnet/dotnet.exe'] if WINDOWS else [Path.home() / '.dotnet/dotnet'])
     return Path(w) if w else None
 
 
@@ -222,6 +222,9 @@ def tool_on_path(name):
         if p.exists(): return p
     w = shutil.which(name)
     if w: return Path(w)
+    if WINDOWS and os.environ.get('LOCALAPPDATA'):
+        p = Path(os.environ['LOCALAPPDATA']) / 'Microsoft/WinGet/Links' / (name + EXE)
+        if p.is_file(): return p
     if name in ('spirv-cross', 'glslang', 'glslangValidator'):
         for vd in _vulkan_bins():
             p = vd / f'{name}{EXE}'

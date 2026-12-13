@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Checks the Windows toolchain the nxnative Windows port needs and says how to get what is missing. Exit code 0 = everything a build needs is there.
 # Usage: win/doctor.py [--json]
-import concurrent.futures as cf, importlib, importlib.util, json, os, subprocess, sys
+import concurrent.futures as cf, importlib, importlib.util, json, os, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import toolchain as tc
@@ -59,7 +59,8 @@ def checks():
     nx = tc.nx_extract_exe()
     add('package extractor (nx_extract)', nx.exists(), str(nx), 'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract')
 
-    add('LLVM clang (20+)', clang and rc_cl == 0, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
+    version = re.search(r'clang version (\d+)', txt_cl)
+    add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
     lld = tc.llvm_tool('ld64.lld')
     add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''), 'ships with LLVM for Windows (bin/ld64.lld.exe)')
 
