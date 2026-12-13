@@ -20,6 +20,7 @@
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_dbnd.h"
 #import "../nvn/host_msl.h"
+#import "../nvn/bc_upload.h"
 #include "vk_spirv.h"
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_vi.h>
@@ -1091,7 +1092,7 @@ VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAl
         uint32_t layers = umax(1, ci->arrayLayers), samples = umax(1, ci->samples);
         int cube = (ci->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && layers % 6 == 0;
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
-        td.pixelFormat = f->pf; td.width = ci->extent.width; td.height = umax(1, ci->extent.height); td.depth = umax(1, ci->extent.depth);
+        td.pixelFormat = dm_bc_storage(f->pf); td.width = ci->extent.width; td.height = umax(1, ci->extent.height); td.depth = umax(1, ci->extent.depth);
         td.mipmapLevelCount = umax(1, ci->mipLevels); td.sampleCount = samples;
         // A 1D image is a one-row 2D (array) texture, as in the NVN layer and in MoltenVK: Metal's 1D texture is no render target, has one level and no depth format, all of which
         // Vulkan's 1D image allows (Hades draws into a 512x1 colour target), and vk_shaders.py translates 1D images as texture2d (spirv-cross --msl-texture-1d-as-2d)
@@ -1107,9 +1108,12 @@ VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAl
         // A stencil-aspect view of a depth-stencil image is an X32_Stencil8 view, which Metal allows only with the format-view usage (Vulkan needs no mutable-format flag for it;
         // the API validation layer aborts without it). As in the NVN layer, it costs nothing measured on a depth-stencil texture
         if ((ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || f->pf == MTLPixelFormatDepth32Float_Stencil8) u |= MTLTextureUsagePixelFormatView;
+        if (td.pixelFormat != f->pf) u &= ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
         td.usage = u; td.storageMode = MTLStorageModePrivate;
         id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
         if (!t) { LOG("[vk] [RED] cannot create image %ux%ux%u format %d levels %u layers %u", ci->extent.width, ci->extent.height, ci->extent.depth, ci->format, ci->mipLevels, layers); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+        if (td.pixelFormat != f->pf && !dm_bc_attach(t, f->pf, [DMBCStorage class], (ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0))
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         VkImage im = zalloc(sizeof *im);
         im->tex = t; im->f = f; im->fmt = ci->format; im->type = ci->imageType; im->w = (uint32_t)td.width; im->h = (uint32_t)td.height; im->d = (uint32_t)td.depth;
         im->usage = ci->usage;
@@ -1177,7 +1181,7 @@ static MTLTextureSwizzle swz(VkComponentSwizzle s, MTLTextureSwizzle own) {
 VKB(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
     (void)d; (void)a;
     VkImage im = ci->image; const fmt_t *f = fmt_of(ci->format);
-    MTLPixelFormat pf = f && f->pf != MTLPixelFormatInvalid ? f->pf : im->f->pf;
+    MTLPixelFormat pf = dm_bc_storage(f && f->pf != MTLPixelFormatInvalid ? f->pf : im->f->pf);
     const VkImageSubresourceRange *r = &ci->subresourceRange;
     if (r->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT && pf == MTLPixelFormatDepth32Float_Stencil8) pf = MTLPixelFormatX32_Stencil8;
     uint32_t lv = r->levelCount == VK_REMAINING_MIP_LEVELS ? im->mips - r->baseMipLevel : r->levelCount;
@@ -3775,6 +3779,15 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                     if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
+                    if (dm_bc_pipeline && dm_bc_get(im->tex)) {
+                        end_blit(s);
+                        MTLSize size = MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1);
+                        MTLOrigin o = MTLOriginMake(r->imageOffset.x, r->imageOffset.y, is3d ? r->imageOffset.z : 0);
+                        for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); ++l)
+                            dm_bc_upload(s->cb, (BCRegion){sb, x->src->off + r->bufferOffset + l*bpi, bpr, bpi}, size, im->tex,
+                                         is3d ? 0 : r->imageSubresource.baseArrayLayer+l, r->imageSubresource.mipLevel, o);
+                        continue;
+                    }
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromBuffer:sb sourceOffset:x->src->off + r->bufferOffset + l * bpi sourceBytesPerRow:bpr sourceBytesPerImage:is3d || im->layers > 1 ? bpi : 0
                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1) toTexture:im->tex
@@ -3809,6 +3822,19 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkImageCopy *r = &x->r[i]; int a3 = a->type == VK_IMAGE_TYPE_3D, b3 = b->type == VK_IMAGE_TYPE_3D;
                     uint32_t nl = a3 ? 1 : r->srcSubresource.layerCount;
+                    DMBCStorage *from = dm_bc_get(a->tex), *to = dm_bc_get(b->tex);
+                    if (from && to) {
+                        if (!from->raw || from->blockBytes != to->blockBytes) { RED1("incompatible BC image copy"); continue; }
+                        end_blit(s);
+                        MTLOrigin so = MTLOriginMake(r->srcOffset.x, r->srcOffset.y, a3 ? r->srcOffset.z : 0);
+                        MTLOrigin dst = MTLOriginMake(r->dstOffset.x, r->dstOffset.y, b3 ? r->dstOffset.z : 0);
+                        MTLSize size = MTLSizeMake(r->extent.width, r->extent.height, a3 ? r->extent.depth : 1);
+                        for (uint32_t l = 0; l < nl; ++l)
+                            dm_bc_upload(s->cb, dm_bc_region(a->tex, a3 ? 0 : r->srcSubresource.baseArrayLayer+l, r->srcSubresource.mipLevel, so),
+                                         size, b->tex, b3 ? 0 : r->dstSubresource.baseArrayLayer+l, r->dstSubresource.mipLevel, dst);
+                        be = blit(s, h->op);
+                        continue;
+                    }
                     for (uint32_t l = 0; l < nl; l++)
                         [be copyFromTexture:a->tex sourceSlice:a3 ? 0 : r->srcSubresource.baseArrayLayer + l sourceLevel:r->srcSubresource.mipLevel
                                sourceOrigin:MTLOriginMake(r->srcOffset.x, r->srcOffset.y, a3 ? r->srcOffset.z : 0)
@@ -3829,6 +3855,16 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                     buf_img_layout(f, r, &bpr, &bpi, &opt);
                     if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
+                    DMBCStorage *bc = dm_bc_get(im->tex);
+                    if (bc) {
+                        if (!bc->raw) { RED1("BC readback requires transfer source usage"); continue; }
+                        MTLOrigin o = MTLOriginMake(r->imageOffset.x, r->imageOffset.y, is3d ? r->imageOffset.z : 0);
+                        MTLSize size = MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1);
+                        for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); ++l)
+                            dm_bc_copy(be, dm_bc_region(im->tex, is3d ? 0 : r->imageSubresource.baseArrayLayer+l, r->imageSubresource.mipLevel, o),
+                                       (BCRegion){db, x->dst->off+r->bufferOffset+l*bpi, bpr, bpi}, size, bc->blockBytes);
+                        continue;
+                    }
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromTexture:im->tex sourceSlice:is3d ? 0 : r->imageSubresource.baseArrayLayer + l sourceLevel:r->imageSubresource.mipLevel
                                sourceOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, is3d ? r->imageOffset.z : 0)

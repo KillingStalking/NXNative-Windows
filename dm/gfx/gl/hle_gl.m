@@ -21,6 +21,7 @@
 #include "../../host/hle.h"
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/host_msl.h"
+#include "../nvn/bc_upload.h"
 #include "gl_aliases.h"
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -1074,7 +1075,7 @@ static int tex_make(tex_t *t, int rt) {
     @autoreleasepool {
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
         td.textureType = faces == 6 ? MTLTextureTypeCube : vol ? MTLTextureType3D : arr ? MTLTextureType2DArray : MTLTextureType2D;
-        td.pixelFormat = m->pf; td.width = t->w; td.height = faces == 6 ? t->w : t->h;
+        td.pixelFormat = dm_bc_storage(m->pf); td.width = t->w; td.height = faces == 6 ? t->w : t->h;
         if (vol) td.depth = umax(1, t->d); else if (arr) td.arrayLength = umax(1, t->d);
         td.mipmapLevelCount = lv;
         MTLTextureSwizzleChannels sw = tex_swz(t);
@@ -1083,11 +1084,14 @@ static int tex_make(tex_t *t, int rt) {
         td.usage = MTLTextureUsageShaderRead | (m->kind != K_BLOCK && !swz ? MTLTextureUsageRenderTarget : 0);
         // a render target (first made as an attachment, with no data given): private, so Metal can compress it, and its uploads are blits (tex_write). Textures the CPU fills stay
         // shared: the movie planes, made with no data and filled by glTexSubImage2D every frame, are written in place once the GPU is done with them
-        td.storageMode = m->kind == K_DEPTH || m->kind == K_DS || (rt && !data) ? MTLStorageModePrivate : MTLStorageModeShared;
+        td.storageMode = td.pixelFormat != m->pf || m->kind == K_DEPTH || m->kind == K_DS || (rt && !data) ? MTLStorageModePrivate : MTLStorageModeShared;
         if (swz) td.swizzle = sw;
         if (swz && rt) RED1("texture %ux%u %s with a swizzle is a framebuffer attachment (Metal renders into no swizzled texture)", t->w, t->h, m->name);
         t->linear_rt = nil; t->tex = [g_dev newTextureWithDescriptor:td];
         if (!t->tex) { GLOG("[RED] texture %ux%u %s (%d levels) could not be made", t->w, t->h, m->name, lv); t->made = 1; return 0; }
+        if (td.pixelFormat != m->pf && !dm_bc_attach(t->tex, m->pf, [DMBCStorage class], true)) {
+            t->tex = nil; gl_error(GL_OUT_OF_MEMORY); return 0;
+        }
         // The levels given so far go in through tex_write: a CPU write into a shared texture, a blit into a private one. Depth textures are always private, and a
         // glTexImage2D(GL_DEPTH_COMPONENT, ..., pixels) level was once freed here unwritten (only shared textures were filled). No command buffer has the new texture yet
         t->use = 0;
@@ -1127,10 +1131,15 @@ static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32
     id<MTLCommandBuffer> cb;
     if (t->use >= g_serial) { pass_end(); cb = cb_get(); }
     else { cb = [g_q commandBuffer]; cb.label = @"gl upload"; }
-    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    [b copyFromBuffer:st sourceOffset:off sourceBytesPerRow:pitch sourceBytesPerImage:pitch * rows sourceSize:MTLSizeMake(w, h, 1) toTexture:t->tex
-       destinationSlice:face destinationLevel:lv destinationOrigin:MTLOriginMake(x, y, z)];
-    [b endEncoding]; g_n_blit++;
+    if (dm_bc_pipeline && dm_bc_get(t->tex)) {
+        dm_bc_upload(cb, (BCRegion){st, off, pitch, pitch * rows}, MTLSizeMake(w, h, 1), t->tex, face, lv, MTLOriginMake(x, y, z));
+    } else {
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:st sourceOffset:off sourceBytesPerRow:pitch sourceBytesPerImage:pitch * rows sourceSize:MTLSizeMake(w, h, 1) toTexture:t->tex
+           destinationSlice:face destinationLevel:lv destinationOrigin:MTLOriginMake(x, y, z)];
+        [b endEncoding];
+    }
+    g_n_blit++;
     if (cb != g_cb) { dm_gfx_enter(); cb_commit_one(cb); dm_gfx_leave(); }   // no GPU work goes out while the app is in the background (dm_gfx_suspend)
 }
 static int tex_image_cube_face(GLenum target) { return target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z; }
@@ -3940,7 +3949,23 @@ static void copy_image_impl(const copy_image_args *a) {
         for (int i = 0; i < layers; i++) {
             int sz = a->src.z + i, dz = a->dst.z + i;
             MTLOrigin so = MTLOriginMake(a->src.x, a->src.y, svol ? sz : 0), dest = MTLOriginMake(a->dst.x, a->dst.y, dvol ? dz : 0);
-            if (staging) {
+            DMBCStorage *from = dm_bc_get(src), *to = dm_bc_get(dst);
+            if (from && to) {
+                if (from->blockBytes != to->blockBytes) { gl_error(GL_INVALID_OPERATION); break; }
+                [b endEncoding];
+                dm_bc_upload(cb_get(), dm_bc_region(src, svol ? 0 : sz, a->src.level, so), ss, dst, dvol ? 0 : dz, a->dst.level, dest);
+                b = [cb_get() blitCommandEncoder];
+            } else if (staging && from) {
+                BCRegion r = dm_bc_region(src, svol ? 0 : sz, a->src.level, so);
+                [b copyFromBuffer:r.buf sourceOffset:r.off sourceBytesPerRow:r.row sourceBytesPerImage:r.image sourceSize:ds
+                         toTexture:dst destinationSlice:dvol ? 0 : dz destinationLevel:a->dst.level destinationOrigin:dest];
+            } else if (staging && to) {
+                [b copyFromTexture:src sourceSlice:svol ? 0 : sz sourceLevel:a->src.level sourceOrigin:so sourceSize:ss
+                          toBuffer:staging destinationOffset:off destinationBytesPerRow:pitch destinationBytesPerImage:image_bytes];
+                [b endEncoding];
+                dm_bc_upload(cb_get(), (BCRegion){staging, off, pitch, image_bytes}, ds, dst, dvol ? 0 : dz, a->dst.level, dest);
+                b = [cb_get() blitCommandEncoder];
+            } else if (staging) {
                 // A GL texel in the uncompressed image stores the bytes of one compressed block.
                 [b copyFromTexture:src sourceSlice:svol ? 0 : sz sourceLevel:a->src.level sourceOrigin:so sourceSize:ss
                           toBuffer:staging destinationOffset:off destinationBytesPerRow:pitch destinationBytesPerImage:image_bytes];
@@ -4160,6 +4185,12 @@ GLB(glGetCompressedTexImage, void, GLenum target, GLint level, void *data) {
         id<MTLCommandBuffer> cb = cb_get();
         id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
         for (NSUInteger i = 0; i < layers; i++) {
+            DMBCStorage *bc = dm_bc_get(t->tex);
+            if (bc) {
+                dm_bc_copy(b, dm_bc_region(t->tex, face+i, level, MTLOriginMake(0,0,0)),
+                           (BCRegion){out, i*image, pitch, image}, MTLSizeMake(w,h,1), bc->blockBytes);
+                continue;
+            }
             [b copyFromTexture:t->tex sourceSlice:face + i sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                       toBuffer:out destinationOffset:i * image destinationBytesPerRow:pitch destinationBytesPerImage:image];
         }

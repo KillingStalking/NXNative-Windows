@@ -131,7 +131,7 @@ C:\Games\TotK\
 - **Free space on device:** At least ~25 GB (game data plus shader cache and saves).
 - **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
 - **Slow first launch:** "Preparing shaders" on first launch is normal—wait for it to complete without closing the app.
-- **Automatic memory saving:** On A16 and older, BC textures are converted to ASTC 4×4 (¼ the memory of RGBA8). The memory guard lowers the cap to 30 fps below 600 MB free and trims caches below 300 MB (HUD displays `GUARD`). On 6 GB devices, *Metal 4 pipelines* and *Pipeline prebuild* are off by default so there is no long "Preparing pipelines" wait, and shader compilation runs in the background.
+- **Experimental on A14–A16.** Rebuild the IPA with the updated builder. The app automatically converts BC color textures to ASTC 4×4 on devices without native BC support. No switch or separate download is needed. Look for `BC texture conversion active` in `Documents/log.txt`. Conversion is lossy and may increase loading time and memory use. A game can still exceed the phone's memory limit.
 - **If it crashes:** Retrieve `log.txt` and `log.prev.txt` from Files → *On My iPhone/iPad* → the TotK app folder.
 
 </details>

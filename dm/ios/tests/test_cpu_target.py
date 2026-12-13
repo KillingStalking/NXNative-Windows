@@ -2,8 +2,7 @@
 
 dav1d (dm/third_party/dav1d/src/cpu.h) adds every CPU feature the compiler's target promises to the features it detects at run time, so a target newer than
 the device runs instructions the device lacks: with -mcpu=apple-a18, Ocarina of Time's title movie stopped an M1 iPad Pro (no I8MM) with SIGILL in
-put_8tap_neon_i8mm. The oldest supported chip is the M1 (README: an iPad with an M1, an iPhone from the A17 Pro, as the games need BC textures); the host's
-assembly needs LSE atomics (ARMv8.1), which it has."""
+put_8tap_neon_i8mm. The host targets the A14/M1 generation. Its assembly needs LSE atomics (ARMv8.1)."""
 import re
 import shutil
 import subprocess
@@ -11,7 +10,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-# What the M1 has (the oldest supported chip) and what it lacks (each promised by a newer target: I8MM and BF16 from the A15, SME from the M4 / A18).
+# What the M1 has and what it lacks (each promised by a newer target: I8MM and BF16 from the A15, SME from the M4 / A18).
 NEEDED = ('__ARM_FEATURE_ATOMICS',)
 ABSENT = ('__ARM_FEATURE_MATMUL_INT8', '__ARM_FEATURE_BF16_VECTOR_ARITHMETIC', '__ARM_FEATURE_SME')
 

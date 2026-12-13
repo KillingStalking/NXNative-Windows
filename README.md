@@ -7,7 +7,8 @@ Turn your own Nintendo Switch and Switch 2 games into iPhone and iPad apps on a 
 ## Before you start
 
 - **PC** — 64-bit Windows 10 or 11 with WinGet. Allow roughly twice the size of your game plus 10 GB of free space, and room for the Apple downloads.
-- **Device** — iPhone with A17 Pro or newer, or iPad with M1 or newer, running iOS or iPadOS 26 or later.
+- **Device** — iOS or iPadOS 26 or later. An A17 Pro or newer iPhone or an M1 or newer iPad is recommended.
+- **Experimental on A14–A16** — IPAs built from this source automatically convert BC color textures to ASTC. Rebuild the IPA to try it. Conversion uses extra memory and may affect image quality. Gameplay on these devices is still unverified.
 - **Files** — Your own game and `prod.keys` for NSP or XCI files. A Switch 2 NUP already contains the game data and needs no keys.
 
 ## How to play

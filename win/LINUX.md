@@ -10,7 +10,7 @@ The Linux build runs the Windows port's driver, `win/build_ipa_windows.py`. Ever
 - Python 3.12 or later.
 - About 14 GB of disk for the tools (LLVM alone unpacks to 12 GB). Each game needs about twice the size of its files plus 10 GB; Arceus's work folder came to 12 GB.
 - A free Apple ID, for two downloads from [developer.apple.com/download](https://developer.apple.com/download/all/): Metal Developer Tools for Windows (6.2 tested) and Xcode 27.1 (`Xcode_27.1.xip`, of which the build uses only the iPhoneOS SDK). Apple's Xcode and Apple SDKs Agreement covers these files. Read it before you use them on non-Apple hardware.
-- An iPhone or iPad on iOS / iPadOS 26 or later. Upstream needs an A17 Pro or newer iPhone, or an M1 or newer iPad, for the games' BC textures; the Windows port also decodes them on the CPU for older chips (tested on an A16 iPad). Arceus was tested on an iPhone 16.
+- An iPhone or iPad running iOS or iPadOS 26 or later. A17 Pro or newer iPhones and M1 or newer iPads are recommended. The automatic texture fallback on A14–A16 is experimental.
 - Your own game dump (NSP or XCI, with its update) and your own `prod.keys`.
 
 The commands keep the tools in `$TOOLS`. Set it to a folder on a drive with room:

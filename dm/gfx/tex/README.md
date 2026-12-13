@@ -21,7 +21,7 @@ The offsets of each level and layer within the storage, and the block height and
 
 ## BC textures
 
-Only GPUs with BC compressed textures are supported (`supportsBCTextureCompression` of `MTLDevice`: Apple silicon Macs and the latest iPhones), so BC textures are created and uploaded as BC; there is no decompression path. A device without them is refused at start ([GPUs without BC textures](../../../docs/reference/rendering.md#gpus-without-bc-textures-are-refused-at-start)). A BC texture is never a render target and its raw blocks are not sampled through an uncompressed view (Metal has no such views; Breath of the Wild encodes one 32×32 BC4 texture on the GPU, GitHub issue #4).
+Devices with native BC support use the original blocks. On Apple GPU family 7 or later with Metal 4 but no BC support, the host converts color textures to ASTC 4×4 at upload. See [BC texture conversion](../../../docs/reference/rendering.md#bc-texture-conversion-on-gpus-without-native-bc) for channel formats, memory costs and testing.
 
 ## Tests
 
