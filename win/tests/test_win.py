@@ -77,12 +77,71 @@ class Shim(unittest.TestCase):
 
 
 class HostSources(unittest.TestCase):
+    def test_repeat_embed_keeps_normalized_paths_and_tracks_binary_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'main.fixups.tsv').write_text('# ARCH\t32\n', encoding='utf-8')
+            for ext in ('bin', 'tr.bin', 'tr.idx'):
+                (root / f'main.{ext}').write_bytes(bytes(16))
+            modules = [('', root, root / 'RomFS', ['main'])]
+            asm, _ = build_app.build_embed(root, modules)
+            expected = asm.read_text(encoding='utf-8')
+            self.assertIn((root / 'main.tr.bin').as_posix(), expected)
+            os.utime(asm, (1000000000, 1000000000))
+            old = asm.stat().st_mtime_ns
+            build_app.build_embed(root, modules)
+            self.assertEqual(asm.stat().st_mtime_ns, old)
+            self.assertEqual(asm.read_text(encoding='utf-8'), expected)
+            asm.write_text('stale output', encoding='utf-8')
+            build_app.build_embed(root, modules)
+            self.assertEqual(asm.read_text(encoding='utf-8'), expected)
+            os.utime(asm, (1000000000, 1000000000))
+            os.utime(root / 'main.tr.bin', (1000000000, 1000000000))
+            build_app.build_embed(root, modules)
+            self.assertGreater(asm.stat().st_mtime_ns, old)
+
+    def test_module_sections_match_ios_loader(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            script = REPO / 'dm/ios/tools/gen_embed.py'
+            asm = root / 'embed.S'
+            fixups = root / 'main.fixups.tsv'
+            fixups.write_text('# ARCH\t32\n', encoding='utf-8')
+            for ext in ('bin', 'tr.bin', 'tr.idx'):
+                (root / f'main.{ext}').write_bytes(bytes(16))
+            flags = build_app.py(script, '--tag', 'p1', root, asm, 'main')
+            text = asm.read_text(encoding='utf-8')
+            self.assertEqual(flags, '-Wl,-segprot,__DMp1mainW,rw,rw')
+            for section, ext in (('__TEXT,__dmp1maintr', 'tr.bin'), ('__DMp1mainW,__img', 'bin'), ('__DATA,__dmp1mainix', 'tr.idx')):
+                part = text.split('.section ' + section)[1].split('.section')[0]
+                self.assertIn(f'main.{ext}"', part)
+                self.assertIn('.p2align 14', part)
+            fixups.write_text('# TEXT_END 4000\n# PATCH_OFF c000\n# KEY_PAGE_OFF 8000\n# KEY_PAGE_SIZE 4000\n', encoding='utf-8')
+            (root / 'main.patched.bin').write_bytes(bytes(0x10000))
+            build_app.py(script, root, asm, 'main')
+            text = asm.read_text(encoding='utf-8')
+            self.assertIn('__TEXT,__dmmainx0', text)
+            self.assertIn('__TEXT,__dmmainx1', text)
+            self.assertNotIn('.tr.bin', text)
+
+    def test_generated_host_headers(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(build_app, 'build_host_msl') as msl:
+            profile = Path(d) / 'profile'
+            build_app.build_host_headers('010051D00E3A4000', profile)
+            self.assertTrue((profile / 'game_profile.h').is_file())
+            bridges = (profile / 'arm32_bridges_gen.h').read_text(encoding='utf-8')
+            self.assertIn('g_gen_bridges[]', bridges)
+            self.assertIn('nvnProgramSetShaders', bridges)
+            msl.assert_called_once()
+
     def test_matches_makefile(self):
         items, incs = build_app.host_sources(Path('gen/x'), Path('gen/msl'))
         files = [f for f, _, _ in items]
         names = {f.name for f in files}
         self.assertIn('main.c', names)
         self.assertIn('entry.S', names)
+        self.assertIn('arm32_entry.S', names)
+        self.assertIn('hle_arm32.c', names)
         self.assertIn('save_sync.c', names)
         self.assertIn('save_sync_apple.m', names)
         self.assertIn('session_events.c', names)
@@ -309,8 +368,7 @@ class BuildAppUpstreamMirrors(unittest.TestCase):
 
 
 class DerivedProfileSymlink(unittest.TestCase):
-    """A shader-only derived profile links the profile's patches.py (scripts/build_ipa_from_nsp.py derive_profile). Windows without Developer Mode refuses the link
-    (WinError 1314), which stopped Breath of the Wild's build after the rewrite; the file is left out there instead, never copied (a copy claims the same builds twice)"""
+    """Shader-only profiles use the original patches.py without copying or linking it."""
     CHILD = r'''
 import importlib.util, sys, tempfile
 from pathlib import Path
@@ -318,7 +376,7 @@ repo = Path(sys.argv[1]); sys.path.insert(0, str(repo / 'dm/games')); import gam
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', repo / 'scripts/build_ipa_from_nsp.py')
 up = importlib.util.module_from_spec(spec); sys.modules['build_ipa_from_nsp'] = up; spec.loader.exec_module(up)
 sys.path.insert(0, str(repo / 'dm/tools')); import nacp, profile_guess; up.nacp, up.pg = nacp, profile_guess   # main() imports these before any step
-def refuse(self, target, target_is_directory=False): raise OSError(1314, 'A required privilege is not held by the client')
+def refuse(self, target, target_is_directory=False): raise AssertionError('unexpected symlink')
 Path.symlink_to = refuse
 with tempfile.TemporaryDirectory() as d:
     root = Path(d); src = root / 'repo' / '0100000000AB0000'; src.mkdir(parents=True)
@@ -329,7 +387,6 @@ with tempfile.TemporaryDirectory() as d:
     print('files', sorted(p.name for p in out.iterdir()))
 '''
 
-    @unittest.skipUnless(os.name == 'nt', 'symlink privilege fallback is Windows-only')
     def test_shader_only_profile_without_symlink_privilege(self):
         env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         r = subprocess.run([sys.executable, '-c', self.CHILD, str(REPO)], capture_output=True, text=True, env=env)

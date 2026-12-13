@@ -15,12 +15,7 @@ work = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.gettempdir()) /
 sdk = tc.ios_sdk() or ba.die('no iPhoneOS SDK')
 clang = tc.llvm_tool('clang') or ba.die('no clang')
 
-(work / 'profile').mkdir(parents=True, exist_ok=True)
-tmp_hdr = work / 'profile/game_profile.h.tmp'
-ba.py(ba.DM / 'games/game.py', 'header', game, tmp_hdr)
-ba._write_if_changed(work / 'profile/game_profile.h', tmp_hdr.read_text(encoding='utf-8'))
-tmp_hdr.unlink(missing_ok=True)
-msl_h_dir = ba.build_host_msl(WIN / 'build/host_msl/host_msl_gen.h')
+msl_h_dir = ba.build_host_headers(game, work / 'profile')
 
 items, host_incs = ba.host_sources(work / 'profile', msl_h_dir)
 ios_incs = [(ba.IOS / 'Sources').resolve()] + host_incs

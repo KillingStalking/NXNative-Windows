@@ -503,6 +503,19 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
 
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    if (g_is_arm32) {
+        g_as = g_guest32_base;
+        g_reserve = 0x100000000ULL;
+        g_stack = g_as + ARM32_STACK_START; g_stack_cap = ARM32_STACK_SIZE;
+        g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE;
+        g_heap  = g_as + ARM32_HEAP_START;  g_heap_cap  = ARM32_HEAP_SIZE;
+        if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+        if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+        if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+        LOG("guest32 AS %p +4GiB  heap +%#x (+%#x) alias +%#x (+%#x) stack +%#x (+%#x)",
+            g_as, ARM32_HEAP_START, ARM32_HEAP_SIZE, ARM32_ALIAS_START, ARM32_ALIAS_SIZE, ARM32_STACK_START, ARM32_STACK_SIZE);
+        return;
+    }
     size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
@@ -1798,7 +1811,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            if (g_is_arm32) { static uint32_t exc32; if (!exc32) exc32 = arm32_alloc_aux(0x1000, 0x1000); v = (uint64_t)(uintptr_t)arm32_ptr(exc32); }
+            else { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; }
+            break;
+        }
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;

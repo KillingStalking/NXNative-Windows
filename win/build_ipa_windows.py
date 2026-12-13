@@ -214,6 +214,9 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
 
     orig_rewrite = up.rewrite
     def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
+        # AArch64 SDK and mod cuts are consumed by patch_nso.py only.
+        if hasattr(up, 'pg') and not up.pg.aarch64(exe_dir / 'main.npdm'):
+            return orig_rewrite(py, repo, exe_dir, out, env, logs, g, provisional=provisional, romfs=romfs, dlc_roms=dlc_roms)
         env2 = dict(env)
         tmp_dir = Path(out).parent / 'tmp'
         mod_names = g.modules_in(exe_dir)
@@ -419,6 +422,8 @@ def main():
         tp = tc.tool_on_path(tname)
         if tp and str(tp.parent) not in extra: extra.append(str(tp.parent))
     if tc.WINDOWS:
+        zig = WIN / 'build/tools/zig/ziglang'
+        if (zig / 'zig.exe').is_file(): extra.append(str(zig))
         py_scripts = Path(sys.executable).parent / 'Scripts'
         user_scripts = Path(os.environ.get('APPDATA', '')) / f'Python/Python{sys.version_info.major}{sys.version_info.minor}/Scripts'
         for sd in (py_scripts, user_scripts, Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet'):

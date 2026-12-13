@@ -962,8 +962,13 @@ VKB(vkFreeMemory, void, VkDevice d, VkDeviceMemory m, const VkAllocationCallback
 VKB(vkMapMemory, VkResult, VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp) {
     (void)d; (void)size; (void)fl;
     if (m->type == 0) RED1("mapped invisible memory (type 0)");
-    id<MTLBuffer> b = mem_buf(m); if (!b) return VK_ERROR_MEMORY_MAP_FAILED;
-    *pp = (uint8_t *)b.contents + off; return VK_SUCCESS;
+    // @autoreleasepool: MTLBuffer.contents is NS_RETURNS_INNER_POINTER, so ARC emits objc_retainAutorelease(b);
+    // guest pthreads have no enclosing pool, so transient per-frame allocations (e.g. bgfx) would leak until thread exit.
+    @autoreleasepool {
+        id<MTLBuffer> b = mem_buf(m); if (!b) return VK_ERROR_MEMORY_MAP_FAILED;
+        *pp = (uint8_t *)b.contents + off;
+    }
+    return VK_SUCCESS;
 }
 VK(vkUnmapMemory, void, VkDevice d, VkDeviceMemory m) { (void)d; (void)m; }
 VK(vkFlushMappedMemoryRanges, VkResult, VkDevice d, uint32_t n, const VkMappedMemoryRange *r) { (void)d; (void)n; (void)r; return VK_SUCCESS; }   // shared storage is coherent

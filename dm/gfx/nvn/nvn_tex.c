@@ -11,8 +11,8 @@
 typedef struct { uint8_t bpb, bw, bh; } fmt_t;   // Bytes per block, block width, block height (for uncompressed formats block width and height = 1)
 
 static inline fmt_t fmt_of(int f) {
-    // O(1) lookup table covering all valid NVN format codes 0x00..0x9C (ASTC, BC/DXT, uncompressed)
-    static const fmt_t lut[0x9D] = {
+    // O(1) lookup table covering all valid NVN format codes through 0xA2 (ASTC, BC/DXT, uncompressed)
+    static const fmt_t lut[0xA3] = {
         [0x01]={1,1,1},[0x02]={1,1,1},[0x03]={1,1,1},[0x04]={1,1,1},
         [0x05]={2,1,1},[0x06]={2,1,1},[0x07]={2,1,1},[0x08]={2,1,1},[0x09]={2,1,1},
         [0x0A]={4,1,1},[0x0B]={4,1,1},[0x0C]={4,1,1},
@@ -49,6 +49,7 @@ static inline fmt_t fmt_of(int f) {
         [0x8E]={16,8,8},[0x8F]={16,10,5},[0x90]={16,10,6},[0x91]={16,10,8},[0x92]={16,10,10},[0x93]={16,12,10},[0x94]={16,12,12},
         [0x95]={2,1,1},[0x96]={2,1,1},[0x97]={2,1,1},[0x98]={2,1,1},
         [0x99]={4,1,1},[0x9A]={4,1,1},[0x9B]={4,1,1},[0x9C]={4,1,1},
+        [0xA2]={8,1,1},
     };
     if ((unsigned)f < sizeof lut / sizeof *lut && lut[f].bpb) return lut[f];
     return (fmt_t){0, 1, 1};

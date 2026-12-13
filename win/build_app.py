@@ -22,6 +22,7 @@ sys.path.insert(0, str(DM / 'tools'))
 import exefs_patch
 import romfs as rfs
 import shader_lib
+from tool_inputs import ARM32_OUTPUT_EXTS
 
 
 def t(msg): print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
@@ -58,6 +59,17 @@ def build_host_msl(out_h):
         die('host_msl.py failed')
     if r.stderr.strip(): t(r.stderr.strip().splitlines()[-1])
     return out_h.parent
+
+
+def build_host_headers(game, profile_dir):
+    """Generate the same headers as the host_headers target for both iOS build paths."""
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    tmp_hdr = profile_dir / 'game_profile.h.tmp'
+    py(DM / 'games/game.py', 'header', game, tmp_hdr)
+    _write_if_changed(profile_dir / 'game_profile.h', tmp_hdr.read_text(encoding='utf-8'))
+    tmp_hdr.unlink(missing_ok=True)
+    py(DM / 'tools/gen_arm32_bridges.py', profile_dir / 'arm32_bridges_gen.h')
+    return build_host_msl(WIN / 'build/host_msl/host_msl_gen.h')
 
 
 def _expand_make_list(expr, base_dir):
@@ -528,9 +540,11 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     if not (gd / 'game.tsv').exists(): die(f'no game profile {gd}/game.tsv')
     if not (patched / 'main.fixups.tsv').exists(): die(f'no rewritten main in {patched} (run dm/tools/patch_nso.py first)')
     mods = py(DM / 'games/game.py', 'modules', game_id, patched).split()
+    exts = ARM32_OUTPUT_EXTS if prof.get('arch', '') == '32' else ('patched.bin', 'fixups.tsv')
     for m in mods:
-        if not ((patched / f'{m}.patched.bin').exists() and (patched / f'{m}.fixups.tsv').exists()):
-            die(f'no rewritten module {patched}/{m} (run dm/tools/patch_nso.py first)')
+        for ext in exts:
+            module_file = patched / f'{m}.{ext}'
+            if not module_file.is_file(): die(f'missing rewritten module file {module_file}')
     marker = prof.get('romfs_marker')
     if not (romfs / marker).exists(): die(f'no RomFS at {romfs} (missing {marker})')
     if not gfx:
@@ -652,6 +666,36 @@ def probe_metal_tt(gpus, osmin):
     return None
 
 
+def build_embed(gen, modules):
+    # Generate into a scratch file so an unchanged stamp never leaves raw Windows paths in embed.S.
+    es = gen / 'embed.S'
+    tmp_s = gen / 'embed.S.tmp'
+    embed_flags, parts = [], []
+    for tag, patched, romfs, mods in modules:
+        jit_img = romfs.parent / 'jit/jit.img'
+        jargs = ['--jit', str(jit_img)] if jit_img.is_file() else []
+        tags = ['--tag', tag] if tag else []
+        embed_flags += py(IOS / 'tools/gen_embed.py', *tags, *jargs, patched, tmp_s, *mods).split()
+        parts.append(tmp_s.read_text(encoding='utf-8'))
+        tmp_s.unlink()
+    es_text = '\n'.join(parts)
+    es_fixed = re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es_text)
+    inc_sig = []
+    for inc_p in re.findall(r'\.incbin "([^"]*)"', es_fixed):
+        try:
+            ist = os.stat(inc_p)
+            inc_sig.append(f'{inc_p}\t{ist.st_size}\t{ist.st_mtime_ns}')
+        except OSError:
+            inc_sig.append(f'{inc_p}\tmissing')
+    es_stamp = gen / 'embed.S.stamp'
+    es_sig = hashlib.sha256((es_fixed + '\n' + '\n'.join(inc_sig)).encode('utf-8')).hexdigest()
+    if not (es.is_file() and es_stamp.is_file() and es_stamp.read_text(encoding='utf-8').strip() == es_sig
+            and es.read_text(encoding='utf-8') == es_fixed):
+        es.write_text(es_fixed, encoding='utf-8')
+        es_stamp.write_text(es_sig + '\n', encoding='utf-8')
+    return es, embed_flags
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--prepare-xcode':
         die('--prepare-xcode makes an Xcode project: it needs a Mac (this Windows build packs the IPA directly)')
@@ -719,43 +763,10 @@ def main():
     app.mkdir(parents=True)
 
     t('generate Gen/ (profile header, host Metal shaders, embedded modules, tables)')
-    tmp_hdr = gen / 'profile/game_profile.h.tmp'
-    py(DM / 'games/game.py', 'header', game, tmp_hdr)
-    _write_if_changed(gen / 'profile/game_profile.h', tmp_hdr.read_text(encoding='utf-8'))
-    tmp_hdr.unlink(missing_ok=True)
-    msl_h_dir = build_host_msl(WIN / 'build/host_msl/host_msl_gen.h')
+    msl_h_dir = build_host_headers(game, gen / 'profile')
 
-    es = gen / 'embed.S'
-    embed_flags = []
-    if programs:
-        es_parts = []
-        for pn, gid, p_prof, p_mods, p_patched, p_romfs, _, _, _ in programs:
-            jit_img = p_romfs.parent / 'jit/jit.img'
-            jargs = ['--jit', str(jit_img)] if jit_img.is_file() else []
-            tmp_s = gen / f'embed_p{pn}.S'
-            f_out = py(IOS / 'tools/gen_embed.py', '--tag', f'p{pn}', *jargs, p_patched, tmp_s, *p_mods)
-            embed_flags += f_out.split()
-            es_parts.append(tmp_s.read_text(encoding='utf-8'))
-            tmp_s.unlink()
-        es_text = '\n'.join(es_parts)
-    else:
-        jit_img = romfs0.parent / 'jit/jit.img'
-        jargs = ['--jit', str(jit_img)] if jit_img.is_file() else []
-        embed_flags = py(IOS / 'tools/gen_embed.py', *jargs, patched0, es, *mods0).split()
-        es_text = es.read_text(encoding='utf-8')
-    es_fixed = re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es_text)
-    inc_sig = []
-    for inc_p in re.findall(r'\.incbin "([^"]*)"', es_fixed):
-        try:
-            ist = os.stat(inc_p)
-            inc_sig.append(f'{inc_p}\t{ist.st_size}\t{ist.st_mtime_ns}')
-        except OSError:
-            inc_sig.append(f'{inc_p}\tmissing')
-    es_stamp = gen / 'embed.S.stamp'
-    es_sig = hashlib.sha256((es_fixed + '\n' + '\n'.join(inc_sig)).encode('utf-8')).hexdigest()
-    if not (es.is_file() and es_stamp.is_file() and es_stamp.read_text(encoding='utf-8').strip() == es_sig):
-        es.write_text(es_fixed, encoding='utf-8')
-        es_stamp.write_text(es_sig + '\n', encoding='utf-8')
+    modules = [(f'p{pn}', patched, romfs, mods) for pn, _, _, mods, patched, romfs, _, _, _ in programs]
+    es, embed_flags = build_embed(gen, modules or [('', patched0, romfs0, mods0)])
 
     dmres = app / 'dm'
     dmres.mkdir()

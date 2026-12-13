@@ -100,6 +100,51 @@ class Fixups(unittest.TestCase):
                              'void main()\n{\n\tfor (;;) break;\n\tif (gl_FragCoord.x < 0.0) discard;;\n}\n'))
         self.assertEqual(gl_shaders.empty_declarations(g), g)
 
+    def test_legacy_version_preprocess_and_shadow_lowering(self):
+        # Preprocessing under the original #version keeps __VERSION__ == 110 so #if (__VERSION__ >= 130)
+        # stays on the plain-uniform branch; macro-redefined gl_FragColor does not inject a dead gm_FragColor;
+        # legacy shadow2D/shadow2DProj calls lower to vec4(vec3(texture*(...)), 1.0).
+        vert = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  layout(std140) uniform b_Transform { mat4 u_m4Proj; };\n'
+                b'#else\n'
+                b'  uniform mat4 u_m4Proj;\n'
+                b'#endif\n'
+                b'attribute vec4 a_pos;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { v_uv = a_pos; gl_Position = u_m4Proj * a_pos; }\n')
+        frag = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  out vec4 o_out[1];\n'
+                b'  #define gl_FragColor (o_out[0])\n'
+                b'#endif\n'
+                b'uniform sampler2DShadow u_shadow;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { gl_FragColor = shadow2DProj(u_shadow, v_uv) * shadow2D(u_shadow, v_uv.xyz); }\n')
+        frag_macro = (b'#version 150\n'
+                      b'out vec4 o_out[1];\n'
+                      b'#define gl_FragColor (o_out[0])\n'
+                      b'void main() { gl_FragColor = vec4(1.0); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            vr = gl_shaders.translate(vert, 'vert', 'aaaa1111bbbb2222', td)
+            self.assertIsNotNone(vr)
+            msl_v, fields_v = vr
+            self.assertTrue(any(f.startswith('u:u_m4Proj=') for f in fields_v), fields_v)
+            self.assertFalse(any('b_Transform' in f for f in fields_v), fields_v)
+            self.assertTrue(Path(msl_v).exists())
+
+            fr = gl_shaders.translate(frag, 'frag', 'cccc3333dddd4444', td)
+            self.assertIsNotNone(fr)
+            msl_f, fields_f = fr
+            self.assertTrue(any(f.startswith('t:u_shadow=') for f in fields_f), fields_f)
+            self.assertIn('[[color(0)]]', Path(msl_f).read_text())
+
+            fm = gl_shaders.translate(frag_macro, 'frag', 'eeee5555ffff6666', td)
+            self.assertIsNotNone(fm)
+            msl_text = Path(fm[0]).read_text()
+            self.assertIn('o_out_0', msl_text)
+            self.assertNotIn('gm_FragColor', msl_text)
+
     def test_named_block_members(self):   # Mark of the Ninja: Remastered finds cbuffer_wvp by its member mtxPVW (glGetActiveUniform, glGetActiveUniformsiv)
         refl = {'types': {'_S': {'name': 'S', 'members': [{'name': 'a', 'type': 'float', 'offset': 0}, {'name': 'm', 'type': 'mat2', 'offset': 16, 'matrix_stride': 8, 'row_major': True}]}}}
         ms = [{'name': 'mtxPVW', 'type': 'mat4', 'offset': 0, 'matrix_stride': 16},
@@ -185,6 +230,53 @@ class Sources(unittest.TestCase):
                 (root / 'RomFS/shaders/sprite.glsl').write_bytes(b'#version 120\nvoid main() { gl_FragColor = vec4(1, 0, 0, 1); }\n')
                 got2 = pg.build_sources(root / 'ExeFS', str(root / 'RomFS'), ['main'])
                 self.assertFalse(got2['gl_capture'][0])
+
+    def test_sources_normalize_windows_separators(self):
+        vert = b'#version 320 es\nvoid main() {}\n'
+        frag = b'precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'sub').mkdir()
+            (root / 'sub/a.vert').write_bytes(vert)
+            (root / 'sub/b.glsl').write_bytes(frag)
+            (root / 'pair').mkdir()
+            (root / 'pair/v.vs').write_bytes(vert)
+            (root / 'pair/f.fs').write_bytes(frag)
+            (root / 'gm').mkdir()
+            (root / 'gm/options.ini').write_text('[LLVM-Switch]\n')
+            shdr = struct.pack('<6I', 1, 32, 0, 0x80000001, 60, 65 + len(vert))
+            strings = struct.pack('<I', len(vert)) + vert + b'\0' + struct.pack('<I', len(frag)) + frag + b'\0'
+            body = b'GEN8\0\0\0\0SHDR' + struct.pack('<I', len(shdr)) + shdr + b'STRG' + struct.pack('<I', len(strings)) + strings
+            (root / 'gm/game.win').write_bytes(b'FORM' + struct.pack('<I', len(body)) + body)
+            (root / 'arc').mkdir()
+            start = 0x14 + 8 + 0x40 + 12
+            mvgl_bytes = (struct.pack('<4sHHIII', b'MDB1', 1, 1, 1, start, start + len(vert))
+                          + struct.pack('<4H', 0, 0, 0, 0)
+                          + b'shad' + b'mat_vp'.ljust(0x3c, b'\0')
+                          + struct.pack('<III', 0, len(vert), len(vert)) + vert)
+            (root / 'arc/pack.mvgl').write_bytes(mvgl_bytes)
+
+            real_os = gl_shaders.os
+            class _WinPath:
+                @staticmethod
+                def relpath(p, start_dir): return real_os.path.relpath(p, start_dir).replace('/', '\\')
+                def __getattr__(self, name): return getattr(real_os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                def __getattr__(self, name): return getattr(real_os, name)
+
+            with mock.patch.object(gl_shaders, 'os', _WinOS()):
+                got = sorted((where, stage) for _, stage, where in gl_shaders.sources([str(root)]))
+            self.assertEqual(got, [
+                ('/arc/pack.mvgl:mat_vp.shad', 'vert'),
+                ('/gm/game.win:SHDR#0', 'frag'),
+                ('/gm/game.win:SHDR#0', 'vert'),
+                ('/pair/f.fs', 'frag'),
+                ('/pair/v.vs', 'vert'),
+                ('/sub/a.vert', 'vert'),
+                ('/sub/b.glsl', None),
+            ])
 
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')

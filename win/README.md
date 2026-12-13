@@ -74,6 +74,7 @@ Run `python win/doctor.py`. It lists what is missing and where to get it:
 5. **iPhoneOS 26+ SDK**: download `Xcode_26.x.xip` / `Xcode_27.x.xip` from developer.apple.com/download (free Apple ID), then run `python win/sdk/extract_xip.py Xcode_*.xip`. Copying `iPhoneOS.sdk` from a Mac also works.
 6. **spirv-cross** and **zstd**, Windows builds (the Vulkan SDK has spirv-cross and glslangValidator; zstd has releases on GitHub)
 7. Optional: `STD_FONT`, a TTF with broad Unicode coverage for the shared-font stand-in. The default is Windows' Arial.
+8. For 32-bit ARM profiles, the builder compiles a native translator. With standalone LLVM and no Windows C development headers, install Zig locally with `python -m pip install --target win/build/tools/zig ziglang==0.15.2` or put `zig.exe` on PATH. The builder uses `zig cc` when available and otherwise uses Clang.
 
 If a tool is not found automatically, set its path in `win/toolchain.json` (copy `win/toolchain.example.json`) or with `NXW_<KEY>` environment variables.
 
