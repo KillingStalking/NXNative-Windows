@@ -15,6 +15,7 @@ XCODE_VERSION = '27.2'   # the Xcode whose Metal compiler dmsh_chain.lock record
 XCODE = f'Xcode {XCODE_VERSION} (macOS 26.6 or later)'
 XCODE_APP = f'/Applications/Xcode-{XCODE_VERSION}.app'   # the name the message suggests for it beside a newer Xcode.app
 strict = tool_lock.check_tools
+_prewarm_ios = None
 
 def allowed(): return os.environ.get(ALLOW) == '1'
 
@@ -69,6 +70,8 @@ def check_tools():
     if metal and not allowed(): sys.exit(other_metal_message(metal))
     if own: print(f'note: built with this {"machine" if os.name == "nt" else "Mac"}\'s compilers, not the ones the shaders were tested with (dmsh_chain.lock): ' +
                   '; '.join(f'{k} {now} (tested: {want})' for k, want, now in own) + (f' ({ALLOW}=1)' if metal else ''), flush=True)
+    if _prewarm_ios and ios_target():
+        _prewarm_ios()
     return []
 
 if __name__ == '__main__':
@@ -82,6 +85,7 @@ if __name__ == '__main__':
             if _win_dir not in sys.path: sys.path.insert(0, _win_dir)
             import dmsh_win_pool  # pyright: ignore[reportMissingImports]
             dmsh_win_pool.install()
+            _prewarm_ios = dmsh_win_pool.prewarm_ios
     tool_lock.check_tools = check_tools   # dmsh_build.py imports the same module object and calls it through the module
     sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *sys.argv[1:]]
     runpy.run_path(sys.argv[0], run_name='__main__')

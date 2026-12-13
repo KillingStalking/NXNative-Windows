@@ -844,6 +844,91 @@ class EmuHelpers(unittest.TestCase):
 
 
 class WinSpawnShaderPool(unittest.TestCase):
+    def test_prewarm_only_for_large_or_full_ios_compiles(self):
+        import dmsh_win_pool as pool
+        ios, pch = mock.Mock(DEPTH=['-depth']), mock.Mock()
+        ios.tools.return_value = (['metal', '-c'], ['metallib'])
+        with mock.patch.dict(sys.modules, ios_metal=ios, dmsh_pch=pch), \
+                mock.patch.object(sys, 'path', sys.path.copy()), \
+                mock.patch.dict(os.environ, {'IOSOUT': 'out'}, clear=True), \
+                mock.patch.object(pool.cf, 'ThreadPoolExecutor') as executor:
+            for args, env in [(['key'], {}), ([], {'DMSH_PCH': '0'}),
+                              ([], {'DMSH_SOURCE_ONLY': '1'}), ([], {'IOSOUT': ''}),
+                              ([], {'DMSH_PROCS': '0'})]:
+                with mock.patch.object(sys, 'argv', ['build', 'pkg', 'cache', *args]), \
+                        mock.patch.dict(os.environ, env):
+                    pool.prewarm_ios()
+            executor.assert_not_called()
+            with mock.patch.object(sys, 'argv', ['build', 'pkg', 'cache']):
+                pool.prewarm_ios()
+            executor.return_value.submit.assert_called_once_with(pch.header, ['metal', '-c', '-depth'])
+            executor.return_value.shutdown.assert_called_once_with(wait=False)
+
+    def test_worker_definitions_have_all_their_build_inputs(self):
+        # Check the real driver's dependency tree without running its top
+        # level (which validates the tools and removes old shader outputs).
+        import builtins, dis, marshal, types
+        import dmsh_win_pool as pool
+        code = marshal.loads(pool._worker_code(str(REPO / 'dm/gfx/tools/dmsh_build.py')))
+        defs = {c.co_name: c for c in code.co_consts if isinstance(c, types.CodeType)}
+        defined = {i.argval for i in dis.get_instructions(code) if i.opname == 'STORE_NAME'}
+        self.assertFalse(defined.intersection(pool._WORKER_GLOBALS))
+
+        def dependencies(c):
+            names = {i.argval for i in dis.get_instructions(c) if i.opname == 'LOAD_GLOBAL'}
+            for child in c.co_consts:
+                if isinstance(child, types.CodeType):
+                    names.update(dependencies(child))
+            return names
+
+        seen, pending = set(), {'fin_worker', 'mac_compile', 'SourceOutputs'}
+        while pending:
+            name = pending.pop()
+            seen.add(name)
+            if name in defs:
+                pending.update(dependencies(defs[name]) - seen)
+        local = {'STORE', 'MTL', 'ios_metal', 'OLD_IMAGE', 'PRE_STATS', 'VIN_STATS', 'PULL_STATS',
+                 'SIDE_STATS', 'BF_STATS', 'COUNTERS', 'DONE', 'PROGRESS', '_prog', '_prog_step',
+                 'keys', 'NMISS', 'packs', 'packs_lock', 'jobs', 'c1s', 'xerr'}
+        self.assertEqual(seen - defined - local - set(pool._WORKER_GLOBALS) - set(dir(builtins)), set())
+
+    def test_batch_keeps_metal_parallel_and_restores_mesh_concurrency(self):
+        import dmsh_win_pool as pool
+        state = {'NJ': 12, 'BATCH': 48}
+        workers = pool._WinSpawnPool(8, state)
+        self.assertEqual((state['BATCH'], state['NJ'], workers._max_workers), (48, 1, 8))
+        workers.shutdown()
+        self.assertEqual(state['NJ'], 12)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Vulkan SDK')
+    def test_cross_dll_matches_cli_and_declines_unknown_options(self):
+        import dmsh_win_pool as pool
+        exe = toolchain.tool_on_path('spirv-cross')
+        glsl = toolchain.tool_on_path('glslangValidator') or toolchain.tool_on_path('glslang')
+        if not exe or not glsl: self.skipTest('Vulkan SDK not installed')
+        flags = ['--msl', '--msl-version', '30200', '--msl-argument-buffers',
+                 '--msl-texture-buffer-native', '--msl-pad-fragment-output']
+        self.assertIsNone(pool._cross_library(exe, flags + ['--flip-vert-y']))
+        library = pool._cross_library(exe, flags)
+        if not library: self.skipTest('Matching SPIRV-Cross DLL unavailable')
+        def cli(spv, output):
+            return subprocess.run([exe, *flags, spv, '--output', output], capture_output=True, text=True)
+        original = mock.Mock(side_effect=cli)
+        self.assertIs(pool._cross_msl((library[0], b'other revision'), original), original)
+        cross = pool._cross_msl(library, original)
+        with tempfile.TemporaryDirectory() as d:
+            src, spv, out, ref = [Path(d) / n for n in ('shader.frag', 'a.spv', 'out.metal', 'ref.metal')]
+            for value in (1, 2):
+                src.write_text(f'#version 450\nlayout(location=0) out vec4 c; void main(){{c=vec4({value}.0);}}')
+                subprocess.run([glsl, '-V', src, '-o', spv], check=True, capture_output=True)
+                self.assertEqual(cli(spv, ref).returncode, 0)
+                self.assertEqual(cross(spv, out).returncode, 0)
+                self.assertEqual(out.read_text(), ref.read_text())
+            original.assert_called_once()  # first output proved the DLL and CLI agree
+            spv.write_bytes(b'bad')
+            self.assertNotEqual(cross(spv, out).returncode, 0)
+            self.assertEqual(original.call_count, 2)
+
     @unittest.skipUnless(os.name == 'nt', 'Windows-only spawn shader pool')
     def test_served_remote_tcp_roundtrip(self):
         if 'fcntl' not in sys.modules:
@@ -858,12 +943,23 @@ class WinSpawnShaderPool(unittest.TestCase):
             served = shader_cache.Served(store, 2)
             try:
                 r1 = shader_cache.Remote.connect(served.connect_info())
-                r2 = shader_cache.Remote.connect(served.connect_info())
+                r2 = shader_cache.BufferedRemote.connect(served.connect_info())
                 try:
                     r1.put('metallib/ios/a.metallib', b'MTLB' + b'x' * 200)
                     self.assertTrue(r2.has('metallib/ios/a.metallib'))
                     self.assertEqual(r2.get('metallib/ios/a.metallib'), b'MTLB' + b'x' * 200)
-                    r2.put_many([('stage/k/1', b'one' * 40), ('stage/k/2', b'two' * 40)])
+                    with mock.patch.object(store, 'put_many', wraps=store.put_many) as writes:
+                        with r2.batch():
+                            r2.put('stage/k/1', b'one' * 40)
+                            with r2.batch(): r2.put('stage/k/2', b'two' * 40)
+                            self.assertFalse(store.db.in_transaction)
+                        writes.assert_called_once()
+                    for read in (False, True):
+                        with self.assertRaises(RuntimeError), r2.batch():
+                            r2.put('stage/k/1', b'changed')
+                            if read: self.assertEqual(r2.get('stage/k/1'), b'changed')
+                            raise RuntimeError('interrupted')
+                        self.assertEqual(r1.get('stage/k/1'), b'one' * 40)
                     self.assertEqual(r1.get('stage/k/1'), b'one' * 40)
                     self.assertEqual(r1.get('stage/k/2'), b'two' * 40)
                     names = ['stage/k/1', 'stage/k/2']

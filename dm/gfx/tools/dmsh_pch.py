@@ -6,7 +6,7 @@
 # time. The output is byte-identical (checked on a shader of every kind in make(), so a compiler that behaves otherwise builds without the header), so -include-pch is not in the compile records
 # (dmsh_build.py MAC_RECORD, ios_metal.RECORD), and like dmsh_mtlcache.py this file is not part of the chain version: it never changes the code in an output, it only makes one faster and keeps the source's name out of it (_run).
 # One header per compile convention, made at the first compile of a process (about 2 s) and removed when it ends. Environment: DMSH_PCH=0 compiles without it.
-import atexit, os, shutil, subprocess, sys, tempfile, threading
+import atexit, json, os, re, shutil, subprocess, sys, tempfile, threading
 from typing import cast
 
 SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturecube_array', 'depth2d', 'depth2d_array', 'depthcube', 'depthcube_array')
@@ -25,6 +25,7 @@ fragment float4 main0(main0_in in [[stage_in]], constant set0& t [[buffer(0)]])
 }
 '''
 _lock, _headers = threading.Lock(), {}
+_frontends = {}  # verified Windows compiler arguments, valid only for the lifetime of this PCH
 _spawn_lock = threading.Lock()
 if hasattr(os, 'register_at_fork'):
     def _reset_spawn_lock():
@@ -71,6 +72,53 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)
 
 
+def _frontend_args(exe, pch, trace):
+    """Read only the single, quoted stdin-to-AIR command we know how to replay."""
+    lines = [line.strip() for line in trace.splitlines() if line.lstrip().startswith('"')]
+    if len(lines) != 1: return None
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    if not re.fullmatch(quoted + r'(?:\s+' + quoted + r')*', lines[0]): return None
+    try: args = [json.loads(word) for word in re.findall(quoted, lines[0])]
+    except ValueError: return None
+    if (os.path.normcase(args[0]) != os.path.normcase(exe) or args[1:2] != ['-cc1']
+            or args.count('-o') != 1 or args[-5:] != ['-o', 'dmsh.air', '-x', 'metal', '-']
+            or '-emit-llvm-bc' not in args or args.count('-include-pch') != 1
+            or args[args.index('-include-pch') + 1] != pch):
+        return None
+    # Always launch the original executable, with only the output path variable.
+    return [exe, *args[1:-5]]
+
+
+def _windows_frontend(metal, pch, src, plain):
+    # The Windows driver repeatedly resolves the SDK, resource paths and
+    # target. Let this installed driver expand the exact command once.
+    if os.name != 'nt' or os.environ.get('NXW_METAL_CC1') == '0': return
+    try:
+        exe = metal[0]
+        if metal[:4] == ['xcrun', '-sdk', 'iphoneos', 'metal']:  # Vulkan and GL
+            found = subprocess.run(['xcrun', '-sdk', 'iphoneos', '-f', 'metal'], capture_output=True, text=True)
+            if found.returncode: return
+            exe = found.stdout.strip()
+        if os.path.basename(exe).lower() != 'metal.exe' or not os.path.isabs(exe): return
+        trace = spawn_run([*metal, '-include-pch', pch, '-###', '-x', 'metal', '-', '-o', 'dmsh.air'],
+                          input=b'', capture_output=True)
+        if trace.returncode: return
+        args = _frontend_args(exe, pch, trace.stderr.decode('utf-8'))
+        if not args: return
+        air = os.path.join(os.path.dirname(pch), 'frontend.air')
+        result = _run_frontend(args, src, air)
+        if result.returncode: return
+        with open(air, 'rb') as f:
+            if f.read() == plain: _frontends[pch] = args
+    except (OSError, ValueError):
+        return  # unsupported driver format or command line
+
+
+def _run_frontend(args, msl, air):
+    with open(msl, 'rb') as f:
+        return spawn_run([*args, '-o', air, '-x', 'metal', '-'], stdin=f, capture_output=True)
+
+
 def make(metal):
     """The header for a compile convention (the metal command up to its source, with -c), checked on PROBE. Returns its path, or (None, why it is not used)"""
     d = tempfile.mkdtemp(prefix='pch_', dir=os.environ.get('WORK'))   # not dmsh_*: that is the build's own temporary folder, which the NSP script's progress looks for
@@ -83,10 +131,16 @@ def make(metal):
     outs = []
     for extra, name in (((), 'plain.air'), (('-include-pch', pch), 'header.air')):
         out = os.path.join(d, name)
-        r = spawn_run([*metal, *extra, src, '-o', out], capture_output=True, text=True)
+        if os.name == 'nt':
+            # The input name affects AIR. Test all paths with the same stdin
+            # convention as the real compiler invocation.
+            r = _run([*metal, *extra], src, out, capture_output=True, text=True)
+        else:
+            r = spawn_run([*metal, *extra, src, '-o', out], capture_output=True, text=True)
         if r.returncode: return None, f'a test shader does not compile: {r.stderr.strip()[:200]}'
         with open(out, 'rb') as f: outs.append(f.read())
     if outs[0] != outs[1]: return None, 'a test shader compiled with it differs'
+    _windows_frontend(metal, pch, src, outs[0])
     return pch, None
 
 
@@ -110,7 +164,11 @@ def compile(metal, msl, air):
     """metal (the command up to its source, with -c) on msl → air. A compile that fails with the header runs again without it, so what a failure reports and raises (CalledProcessError) is the plain compile's"""
     pch = header(metal)
     if pch:
-        r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True, text=False)
+        args = _frontends.get(pch)
+        try: r = _run_frontend(args, msl, air) if args else None
+        except (OSError, ValueError): r = None
+        if r is None or r.returncode:
+            r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True, text=False)
         if not r.returncode:
             sys.stderr.buffer.write(cast(bytes, r.stderr)); sys.stderr.flush()
             return

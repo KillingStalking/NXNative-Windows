@@ -257,6 +257,7 @@ Before publishing, the fixes were integrated with main's pipeline archive and GP
 
 ## Found on this game
 
+- [Slow NVN shader compilation on Windows](../../../docs/reference/packing.md#slow-nvn-shader-compilation-on-windows). On an i5-11300H the first batching change reduced one cold sample of 155 shaders including paired pixel shaders from 38.1 s to 26.6 s. Reusing the parent process's build inputs then reduced median worker initialization from 1.07–1.45 s to 0.28–0.40 s in two runs of a 47-shader sample in opposite test orders. Reusing the Metal driver arguments reduced a separate cold run of the 155-shader sample from 30.3 s to 26.4 s. Both library images matched byte for byte.
 - The VFR matcher checks the global object and time constants after resolving the game's functions. [Frame-step stubs placed by their function](../../../docs/reference/rewriter.md#frame-step-stubs-placed-by-their-function)
 - The host's whole-vsync controller could hold the Great Plateau at 20 or 30 fps on a virtual Mac display. [A virtual display reports every drawable without a presentation time](../../../docs/reference/frame-rate.md#a-virtual-display-reports-every-drawable-without-a-presentation-time)
 - The first elapsed-time pacer accumulated the timer's roughly 2 ms late wakes at the 60 fps cap. [Fractional game time between whole-vsync holds](../../../docs/reference/frame-rate.md#fractional-game-time-between-whole-vsync-holds)

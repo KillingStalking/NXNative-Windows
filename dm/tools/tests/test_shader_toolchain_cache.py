@@ -707,7 +707,18 @@ class MetalPrefill(unittest.TestCase):
         self.root = Path(self.tmp.name); self.old = self.root / 'b-old'; self.old.mkdir()
         def compile_current(msl, air, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
-            self.cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas.db'), {'mac': ('macosx', 'flags', compile_current)}, str(self.root))
+            self.cache = dmsh_mtlcache.Cache(self.store('cas.db'), {'mac': ('macosx', 'flags', compile_current)}, str(self.root))
+
+    def store(self, name):
+        store = shader_cache.Store(self.root / name)
+        self.addCleanup(store.close)  # Windows cannot remove an open database
+        return store
+
+    def test_spawned_worker_uses_the_parent_compiler_identity(self):
+        with mock.patch.object(dmsh_mtlcache, 'compiler_id', side_effect=AssertionError('rechecked compiler')):
+            worker = dmsh_mtlcache.Cache(self.cache.store, self.cache.targets, str(self.root), ident=self.cache.ident)
+        self.assertEqual(worker.path('mac', b'source'), self.cache.path('mac', b'source'))
+        self.assertEqual(worker.with_compiler('mac', {}), self.cache.with_compiler('mac', {}))
 
     def earlier_libraries(self, third_identity):
         for i in range(3):
@@ -724,7 +735,7 @@ class MetalPrefill(unittest.TestCase):
     def test_every_prefilled_library_requires_matching_compiler_identity(self):
         for identity in (None, 'other compiler'):
             with self.subTest(identity=identity):
-                self.cache.store = shader_cache.Store(self.root / f'cas-{identity}.db')
+                self.cache.store = self.store(f'cas-{identity}.db')
                 self.earlier_libraries(identity)
                 self.cache.fill(str(self.old))
                 result = self.root / 'result.metallib'
@@ -767,7 +778,7 @@ class MetalPrefill(unittest.TestCase):
     def test_a_vertex_library_beside_a_pulling_or_shadow_input_library_does_not_prefill(self):   # it may be a piece of the vertex unit (dmsh_side.vs_unit), not the compile of its .metal
         for side in ('_bp', '_bv'):
             with self.subTest(side=side):
-                self.cache.store = shader_cache.Store(self.root / f'cas{side}.db'); self.cache.stats.clear()
+                self.cache.store = self.store(f'cas{side}.db'); self.cache.stats.clear()
                 self.earlier_libraries(self.cache.ident['mac'].hex())
                 (self.old / f'{2:016x}_b.metallib').write_bytes(b'CUT FROM ANOTHER SOURCE'); (self.old / f'{2:016x}{side}.metallib').write_bytes(b'SIDE')
                 notes = self.cache.fill(str(self.old))
@@ -778,7 +789,7 @@ class MetalPrefill(unittest.TestCase):
         ios = self.root / 'ios-old'; ios.mkdir()
         def compile_current(msl, air, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
-            cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
+            cache = dmsh_mtlcache.Cache(self.store('cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
         for i in range(3):
             stem = f'{i:016x}_b'; src = f'MSL {i}'.encode()
             (self.old / (stem + '.metal')).write_bytes(src)
@@ -795,7 +806,7 @@ class MetalPrefill(unittest.TestCase):
             Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
 
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
-            cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
+            cache = dmsh_mtlcache.Cache(self.store('cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
         for i in range(3):
             stem = f'{i:016x}_b'
             src = f'MSL {i}'.encode()

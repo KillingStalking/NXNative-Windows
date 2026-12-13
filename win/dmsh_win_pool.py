@@ -13,10 +13,14 @@ modifying dmsh_build.py (keeping DMSH_CHAIN unchanged).
 import ast
 import collections
 import concurrent.futures as cf
+import ctypes
 import inspect
+import marshal
 import multiprocessing
 import os
 import pickle
+import re
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -30,8 +34,130 @@ _INSTALLED = False
 _WORKER_NS = None
 
 
+def prewarm_ios():
+    """Overlap the verified Metal header with the driver's cache and package scan."""
+    if (not os.environ.get('IOSOUT') or os.environ.get('DMSH_PCH') == '0'
+            or os.environ.get('DMSH_SOURCE_ONLY') == '1'
+            or os.environ.get('DMSH_PROCS') == '0'
+            or 0 < len(sys.argv[3:]) < 32):  # small explicit builds can finish entirely from cache
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/ios/tools'))
+    import ios_metal
+    import dmsh_pch
+    # header() serializes requests by convention. The driver's normal call
+    # joins the same work before the pool takes its snapshot. A small build
+    # using threads also waits on that lock at its first actual Metal compile.
+    executor = cf.ThreadPoolExecutor(1)
+    executor.submit(dmsh_pch.header, ios_metal.tools()[0] + ios_metal.DEPTH)
+    executor.shutdown(wait=False)
+
+
+def _cross_library(exe, flags):
+    """Only substitute the Vulkan SDK's C API for this exact CLI invocation."""
+    if os.environ.get('NXW_CROSS_DLL') == '0' or flags != [
+            '--msl', '--msl-version', '30200', '--msl-argument-buffers',
+            '--msl-texture-buffer-native', '--msl-pad-fragment-output']:
+        return None
+    exe = Path(exe)
+    dll = exe.with_name('spirv-cross-c-shared.dll')
+    if not exe.is_absolute() or not dll.is_file():
+        return None
+    try:
+        result = subprocess.run([exe, '--revision'], capture_output=True, timeout=10)
+        revision = (result.stdout or result.stderr).strip()
+        if result.returncode == 0 and re.fullmatch(rb'Git commit: \S*[0-9a-f]{7,40} Timestamp: \S+', revision):
+            return str(dll), revision
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _cross_msl(library, fallback):
+    """One SPIRV-Cross DLL per worker, one independent compiler context per shader."""
+    if not library:
+        return fallback
+    path, revision = library
+    ptr, ref = ctypes.c_void_p, ctypes.byref
+    try:
+        api = ctypes.CDLL(path)
+        api.spvc_get_commit_revision_and_timestamp.restype = ctypes.c_char_p
+        if api.spvc_get_commit_revision_and_timestamp() != revision:
+            return fallback
+        api.spvc_context_destroy.argtypes = [ptr]
+        api.spvc_context_destroy.restype = None
+        api.spvc_context_create.argtypes = [ctypes.POINTER(ptr)]
+        api.spvc_context_parse_spirv.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ptr)]
+        api.spvc_context_create_compiler.argtypes = [ptr, ctypes.c_int, ptr, ctypes.c_int, ctypes.POINTER(ptr)]
+        api.spvc_compiler_create_compiler_options.argtypes = [ptr, ctypes.POINTER(ptr)]
+        api.spvc_compiler_options_set_uint.argtypes = [ptr, ctypes.c_int, ctypes.c_uint]
+        api.spvc_compiler_options_set_bool.argtypes = [ptr, ctypes.c_int, ctypes.c_ubyte]
+        api.spvc_compiler_install_compiler_options.argtypes = [ptr, ptr]
+        api.spvc_compiler_compile.argtypes = [ptr, ctypes.POINTER(ctypes.c_char_p)]
+    except (AttributeError, OSError):
+        return fallback
+
+    def translate(data):
+        ctx, ir, compiler, options, src = ptr(), ptr(), ptr(), ptr(), ctypes.c_char_p()
+        if len(data) % 4 or api.spvc_context_create(ref(ctx)):
+            return None
+        try:
+            # spirv_cross_c.h: MSL backend 3, TAKE_OWNERSHIP 1. The MSL
+            # options below are VERSION, ARGUMENT_BUFFERS, TEXTURE_BUFFER_NATIVE
+            # and PAD_FRAGMENT_OUTPUT_COMPONENTS, in the order checked above.
+            msl = 0x08000000
+            if (api.spvc_context_parse_spirv(ctx, data, len(data) // 4, ref(ir))
+                    or api.spvc_context_create_compiler(ctx, 3, ir, 1, ref(compiler))
+                    or api.spvc_compiler_create_compiler_options(compiler, ref(options))
+                    or api.spvc_compiler_options_set_uint(options, msl | 17, 30200)
+                    or any(api.spvc_compiler_options_set_bool(options, msl | n, 1) for n in (32, 34, 29))
+                    or api.spvc_compiler_install_compiler_options(compiler, options)
+                    or api.spvc_compiler_compile(compiler, ref(src))):
+                return None
+            return src.value
+        finally:
+            api.spvc_context_destroy(ctx)
+
+    enabled = None  # compare the first conversion against the CLI
+
+    def cross(spv, output):
+        nonlocal enabled
+        if enabled is False:
+            return fallback(spv, output)
+        source = translate(Path(spv).read_bytes())
+        if source is None:
+            return fallback(spv, output)  # preserve CLI diagnostics
+        if enabled is None:
+            result = fallback(spv, output)
+            if not result.returncode:
+                enabled = Path(output).read_bytes().replace(b'\r\n', b'\n') == source
+            return result
+        Path(output).write_bytes(source)
+        return subprocess.CompletedProcess([path, spv], 0, '', '')
+    return cross
+
+
+# Snapshot only the tables and settings read by fin_worker and its helpers.
+# The build driver owns validation, source fingerprints, cache lookup and
+# output cleanup. Replaying its top level in every child repeats all that work.
+_WORKER_GLOBALS = (
+    'BF_WANT', 'BUILD_RT', 'CHAIN', 'CODE_FP', 'FACTS', 'INPUTS', 'IOSOUT', 'IOS_PULL',
+    'MAC_LINK', 'MAC_RECORD', 'MAC_RUN', 'METAL_DEPTH', 'OUT_KEY', 'PAIRS', 'RT_KEYS',
+    'SG_BUILTINS', 'SG_OPS', 'SOURCE_ONLY', 'SPIRV_CROSS', 'STAGE', 'STAGE_DIR',
+    'STAMP_BEFORE', 'TARGETS', 'TF_SLOT', 'XC', 'XLATE', 'cache_hits', 'digests',
+    'dm_dir', 'loc', 'out', 'pc_of', 'rule_fps', 'w', 'want',
+)
+
+
+def _worker_code(path):
+    """Compile the driver's imports and definitions once for this spawn pool."""
+    tree = ast.parse(Path(path).read_text(encoding='utf-8'), filename=path)
+    tree.body = [node for node in tree.body if isinstance(
+        node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef))]
+    return marshal.dumps(compile(tree, path, 'exec'))
+
+
 def _win_worker_init(init_pkl_path):
-    """Initialize a spawned Windows worker with dmsh_build.py's functions and read-only tables."""
+    """Initialize a spawned Windows worker with the parent's read-only tables."""
     global _WORKER_NS
     with open(init_pkl_path, 'rb') as f:
         init = pickle.load(f)
@@ -41,62 +167,24 @@ def _win_worker_init(init_pkl_path):
         if p and p not in sys.path:
             sys.path.insert(0, p)
 
-    import dmsh_chain
-    import dmsh_facts
     import dmsh_mtlcache
     import dmsh_pch
     import shader_cache
-    import tool_lock
 
-    remote = shader_cache.Remote.connect(init['serve_info'])
-    tool_lock.check_tools = lambda *a, **k: []
-    shader_cache.for_chain = lambda *a, **k: remote
-    shader_cache.Store = lambda *a, **k: remote
-
-    # Reuse parent's precomputed chain/inputs/facts/headers/compiler IDs to avoid redundant disk I/O & spawns
-    dmsh_chain.version = lambda _v=init['chain']: _v
-    dmsh_chain.inputs = lambda _g, _v=init['inputs']: _v
-    dmsh_facts.load = lambda _v=init['facts']: _v
+    remote = shader_cache.BufferedRemote.connect(init['serve_info'])
     dmsh_pch._headers.update(init['pch_headers'])
-    cid_map = init.get('compiler_ids') or {}
-    if cid_map:
-        _orig_cid = dmsh_mtlcache.compiler_id
-        dmsh_mtlcache.compiler_id = lambda sdk, _m=cid_map, _o=_orig_cid: _m[sdk] if sdk in _m else _o(sdk)
+    dmsh_pch._frontends.update(init['pch_frontends'])
+    ns = init['globals']
+    ns.update(__file__=init['dmsh_build_path'], __name__='_dmsh_build_win_worker', STORE=remote)
+    # spawn always uses this build's interpreter. The code lives only in
+    # the pool's temporary pickle and never goes into the shader cache.
+    exec(marshal.loads(init['code']), ns)
+    if ns['IOSOUT']:
+        import ios_metal
+        ns['ios_metal'] = ios_metal
+        ios_metal._tools.update(init['ios_tools'])
+    ns['cross_msl'] = _cross_msl(init['cross_library'], ns['cross_msl'])
 
-    build_path = init['dmsh_build_path']
-    src = Path(build_path).read_text(encoding='utf-8')
-    tree = ast.parse(src, filename=build_path)
-
-    cut_idx = None
-    end_idx = len(tree.body)
-    for idx, node in enumerate(tree.body):
-        if (cut_idx is None and isinstance(node, ast.Assign)
-                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == 'keys'
-                and isinstance(node.value, ast.Call)
-                and isinstance(node.value.func, ast.Name)
-                and node.value.func.id == 'build_keys'):
-            cut_idx = idx
-        elif (cut_idx is not None and isinstance(node, ast.Assign)
-                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == 'SERVED'):
-            end_idx = idx
-            break
-    if cut_idx is None:
-        raise RuntimeError('dmsh_win_pool: could not locate keys = build_keys(...) in dmsh_build.py')
-
-    # Keep all definitions/tables before build_keys(), plus all helper FunctionDefs up to SERVED
-    worker_body = list(tree.body[:cut_idx]) + [
-        n for n in tree.body[cut_idx:end_idx] if isinstance(n, ast.FunctionDef)
-    ]
-    code = compile(ast.Module(body=worker_body, type_ignores=[]), build_path, 'exec')
-
-    ns = {'__file__': build_path, '__name__': '_dmsh_build_win_worker'}
-    exec(code, ns)
-
-    ns['w'] = init['w']
-    ns['STAGE_DIR'].clear()
-    ns['STAGE_DIR'].update(init['stage_dir'])
     ns['OLD_IMAGE'] = {k: ns['romfs'].Path(v) for k, v in init['old_image'].items()}
     if ns['SOURCE_ONLY']:
         ns['MTL'] = ns['SourceOutputs']()
@@ -104,7 +192,7 @@ def _win_worker_init(init_pkl_path):
         targets = {'mac': ('macosx', ns['MAC_RECORD'], ns['mac_compile'])}
         if ns['IOSOUT']:
             targets['ios'] = ('iphoneos', ns['ios_metal'].RECORD, ns['ios_metal'].compile)
-        ns['MTL'] = dmsh_mtlcache.Cache(remote, targets, init['w'])
+        ns['MTL'] = dmsh_mtlcache.Cache(remote, targets, ns['w'], ident=init['ident'])
 
     ns['PROGRESS'] = None
     ns['_prog'] = {'t': 0.0, 'lock': threading.Lock()}
@@ -116,9 +204,8 @@ def _win_worker_init(init_pkl_path):
     ns['jobs'] = {}
     ns['c1s'] = {}
     ns['xerr'] = {}
-    ns['digests'] = init['digests']
-    ns['rule_fps'] = init['rule_fps']
-    ns['cache_hits'] = init['cache_hits']
+    for counter in ('PRE_STATS', 'VIN_STATS', 'PULL_STATS', 'SIDE_STATS', 'BF_STATS'):
+        ns[counter] = collections.Counter()
     ns['DONE'] = collections.Counter()
     ns['COUNTERS'] = (
         ns['PRE_STATS'], ns['VIN_STATS'], ns['PULL_STATS'],
@@ -154,6 +241,12 @@ class _WinSpawnPool:
         self._g = caller_globals
         self._real = None
         self._pkl_path = None
+        # dmsh_build has already sized BATCH and the finishing pool. Its next
+        # NJ controls how many .NET translators divide each batch. Four jobs
+        # per process spend more time loading the CLR than translating. Give
+        # each translator about 32 jobs while keeping Metal fully parallel.
+        self._jobs = caller_globals['NJ']
+        caller_globals['NJ'] = max(1, self._jobs // 8)
 
     def _ensure_started(self):
         if self._real is not None:
@@ -161,36 +254,24 @@ class _WinSpawnPool:
         g = self._g
         served = g['SERVED']
         dmsh_pch = g['dmsh_pch']
-        dmsh_mtlcache = g['dmsh_mtlcache']
         win_dir = str(Path(__file__).resolve().parent)
         gfx_tools = str(Path(g['__file__']).resolve().parent)
         dm_tools = str(Path(gfx_tools).parent.parent / 'tools')
         ios_tools = str(Path(gfx_tools).parent.parent / 'ios/tools')
-
-        compiler_ids = {}
-        if not g.get('SOURCE_ONLY'):
-            for sdk in (('macosx', 'iphoneos') if g.get('IOSOUT') else ('macosx',)):
-                try:
-                    compiler_ids[sdk] = dmsh_mtlcache.compiler_id(sdk)
-                except Exception:
-                    pass
 
         init_data = {
             'dmsh_build_path': os.path.abspath(g['__file__']),
             'argv': list(sys.argv),
             'sys_path': [win_dir, gfx_tools, dm_tools, ios_tools],
             'serve_info': served.connect_info(),
-            'chain': g['CHAIN'],
-            'inputs': g['INPUTS'],
-            'facts': g['FACTS'],
-            'w': g['w'],
-            'stage_dir': dict(g['STAGE_DIR']),
+            'cross_library': _cross_library(g['SPIRV_CROSS'], g['XC']) if g['NMISS'] else None,
+            'code': _worker_code(g['__file__']),
+            'globals': {name: g[name] for name in _WORKER_GLOBALS},
+            'ios_tools': dict(g['ios_metal']._tools) if g['IOSOUT'] else {},
+            'ident': None if g['SOURCE_ONLY'] else g['MTL'].ident,
             'old_image': {k: str(v) for k, v in g.get('OLD_IMAGE', {}).items()},
             'pch_headers': dict(dmsh_pch._headers),
-            'compiler_ids': compiler_ids,
-            'digests': g['digests'],
-            'rule_fps': g['rule_fps'],
-            'cache_hits': g['cache_hits'],
+            'pch_frontends': dict(dmsh_pch._frontends),
         }
         self._pkl_path = os.path.join(g['w'], '_win_worker_init.pkl')
         with open(self._pkl_path, 'wb') as f:
@@ -223,6 +304,7 @@ class _WinSpawnPool:
         return self._submit_safe(fn, *args, **kwargs)
 
     def shutdown(self, wait=True, *, cancel_futures=False):
+        self._g['NJ'] = self._jobs   # mesh libraries use the original concurrency
         if self._real is not None:
             self._real.shutdown(wait=wait, cancel_futures=cancel_futures)
             self._real = None
@@ -253,9 +335,10 @@ def install():
         if mp_context is _WIN_FORK_SENTINEL:
             frame = inspect.currentframe()
             caller_g = frame.f_back.f_globals if frame and frame.f_back else {}
-            # Skip spawn overhead on cached or tiny builds (<32 misses); threads finish those in milliseconds
+            # A large restore still runs the Python side-library rewrites and
+            # stages every shader. Only small restores finish faster in threads.
             nmiss = caller_g.get('NMISS')
-            if isinstance(nmiss, int) and nmiss < 32:
+            if isinstance(nmiss, int) and nmiss < 32 and len(caller_g['keys']) < 256:
                 served = caller_g.get('SERVED')
                 if served is not None and hasattr(served, 'close'):
                     served.close()

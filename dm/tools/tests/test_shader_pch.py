@@ -4,6 +4,7 @@ compile to byte-identical output with and without it, in the flags of the real b
 library does not depend on its file's name. No game files."""
 import ast
 import concurrent.futures as cf
+import json
 import os
 from pathlib import Path
 import shutil
@@ -51,6 +52,52 @@ class Choice(Tmp):
     def result(self, code=0, err=b''):
         return subprocess.CompletedProcess([], code, b'', err)
 
+    def test_only_the_driver_own_single_stdin_compile_can_be_replayed(self):
+        exe, pch = r'C:\Program Files\Metal\metal.exe', r'C:\work folder\prefix.pch'
+        args = [exe, '-cc1', '-triple', 'air64-apple-ios18.0', '-emit-llvm-bc', '-include-pch', pch]
+        def line(cmd): return ' '.join(map(json.dumps, cmd))
+        trace = line(args + ['-o', 'dmsh.air', '-x', 'metal', '-'])
+        def parse(text): return dmsh_pch._frontend_args(exe, pch, text)
+        self.assertEqual(parse('Target: air64\n (in-process)\n ' + trace), args)
+        for bad in (trace + '\n' + trace, trace + ' more', trace.replace('prefix', 'different'),
+                    trace.replace('metal.exe', 'other.exe'), trace.replace('-cc1', '-cc1as'),
+                    trace.replace('dmsh.air', 'fixed.air'), trace.replace('"-"', '"input.metal"'),
+                    line([exe, '-cc1', '-emit-llvm-bc', '-include-pch'])):
+            self.assertIsNone(parse(bad))
+
+    def test_direct_failure_restarts_the_driver_at_the_start_of_the_source(self):
+        seen = []
+        def run(cmd, stdin, **kw):
+            seen.append((cmd, stdin.read()))
+            return self.result(int('-cc1' in cmd))
+        with mock.patch.object(dmsh_pch, 'header', return_value='prefix.pch'), \
+                mock.patch.dict(dmsh_pch._frontends, {'prefix.pch': ['metal', '-cc1']}), \
+                mock.patch.object(dmsh_pch, 'spawn_run', side_effect=run):
+            dmsh_pch.compile(['metal', '-c'], 'a.metal', 'a.air')
+        self.assertEqual(seen, [
+            (['metal', '-cc1', '-o', 'a.air', '-x', 'metal', '-'], b'a'),
+            (['metal', '-c', '-include-pch', 'prefix.pch', '-x', 'metal', '-', '-o', 'a.air'], b'a')])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Metal driver')
+    def test_only_a_byte_identical_probe_enables_direct_compiles(self):
+        exe, pch = str(self.tmp / 'metal.exe'), str(self.tmp / 'prefix.pch')
+        args = [exe, '-cc1', '-emit-llvm-bc', '-include-pch', pch]
+        trace = ' '.join(map(json.dumps, args + ['-o', 'dmsh.air', '-x', 'metal', '-']))
+        def compile_probe(cmd, src, air):
+            Path(air).write_bytes(b'actual')
+            return self.result()
+        with mock.patch.object(dmsh_pch, '_frontends', {}), \
+                mock.patch.object(dmsh_pch, 'spawn_run', return_value=self.result(err=trace.encode())) as run, \
+                mock.patch.object(dmsh_pch, '_run_frontend', side_effect=compile_probe), \
+                mock.patch.dict(os.environ, {'NXW_METAL_CC1': '0'}):
+            dmsh_pch._windows_frontend([exe], pch, 'a.metal', b'actual')
+            run.assert_not_called()
+            os.environ['NXW_METAL_CC1'] = '1'
+            dmsh_pch._windows_frontend([exe], pch, 'a.metal', b'different')
+            self.assertNotIn(pch, dmsh_pch._frontends)
+            dmsh_pch._windows_frontend([exe], pch, 'a.metal', b'actual')
+            self.assertEqual(dmsh_pch._frontends[pch], args)
+
     def test_a_good_header_is_used_and_the_compile_runs_once(self):
         with mock.patch.object(dmsh_pch, 'make', return_value=('/p.pch', None)) as make, mock.patch.object(dmsh_pch, 'spawn_run', return_value=self.result()) as run:
             dmsh_pch.compile(['metal', '-c'], 'a.metal', 'a.air'); dmsh_pch.compile(['metal', '-c'], 'b.metal', 'b.air')
@@ -97,6 +144,24 @@ class Choice(Tmp):
 
 
 class RealCompiler(Tmp):
+    @unittest.skipUnless(os.name == 'nt', 'Windows Metal driver')
+    def test_windows_frontend_matches_the_driver(self):
+        metal = ios_metal.tools()[0] + ios_metal.DEPTH
+        if not os.path.isabs(metal[0]) or not os.path.isfile(metal[0]):
+            self.skipTest('no Windows iOS Metal toolchain')
+        with mock.patch.dict(os.environ, {'NXW_METAL_CC1': '1'}):
+            pch = dmsh_pch.header(metal)
+            if not pch or pch not in dmsh_pch._frontends:
+                self.skipTest('driver does not support verified frontend replay')
+            for name, body in SHADERS.items():
+                src = self.tmp / f'{name}.metal'
+                src.write_text('#include <metal_stdlib>\n#include <simd/simd.h>\nusing namespace metal;\n' + body)
+                plain, direct = self.tmp / 'plain.air', self.tmp / 'direct.air'
+                dmsh_pch._run(metal, src, plain, check=True, capture_output=True)
+                with mock.patch.object(dmsh_pch, '_run', side_effect=AssertionError('unexpected fallback')):
+                    dmsh_pch.compile(metal, src, direct)
+                self.assertEqual(plain.read_bytes(), direct.read_bytes(), name)
+
     def check_identical(self, metal):
         pch, why = dmsh_pch.make(metal)
         if not pch: self.fail(why)
@@ -182,7 +247,7 @@ class BracketDepth(Tmp):
 
 
 class SpawnAndIosTools(Tmp):
-    def test_spawn_run_defaults_close_fds_false_and_releases_lock_while_running(self):
+    def test_spawn_run_uses_platform_handle_policy_and_releases_lock_while_running(self):
         states = []
         real_init, real_comm = subprocess.Popen.__init__, subprocess.Popen.communicate
         def track_init(proc, *a, **kw):
@@ -194,7 +259,9 @@ class SpawnAndIosTools(Tmp):
         with mock.patch.object(subprocess.Popen, '__init__', track_init), mock.patch.object(subprocess.Popen, 'communicate', track_comm):
             r = dmsh_pch.spawn_run([sys.executable, '-c', 'print("ok")'], capture_output=True, text=True, check=True)
         self.assertEqual(r.stdout.strip(), 'ok')
-        self.assertEqual(states, [('init', True, False), ('communicate', False)])
+        # Windows uses Popen's default close_fds and explicit handle list.
+        init = ('init', False, None) if os.name == 'nt' else ('init', True, False)
+        self.assertEqual(states, [init, ('communicate', False)])
         with self.assertRaises(subprocess.CalledProcessError):
             dmsh_pch.spawn_run([sys.executable, '-c', 'import sys; sys.exit(3)'], check=True)
 

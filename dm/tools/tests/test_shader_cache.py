@@ -45,6 +45,17 @@ def remote_blob_ids(prefix):
     return STORE.blob_ids(prefix)
 
 
+def check_recovered_cache(remote, payload):
+    with contextlib.closing(remote):
+        assert remote.get('metallib/mac/bad.metallib') is None
+        remote.put_many([('metallib/mac/ok.metallib', payload)])
+        assert remote.get('metallib/mac/ok.metallib') == payload
+
+
+def spawned_recovery(info, payload):
+    check_recovered_cache(shader_cache.BufferedRemote.connect(info), payload)
+
+
 def forked_stores(path, work):
     """Four forked workers of a process that has opened the store, as dmsh_build.py makes them → their results, and what the store holds then"""
     import multiprocessing
@@ -793,11 +804,12 @@ class Compression(Base):
         self.store.db.execute('UPDATE blob SET payload=?', (b'bad zstd',))
         served = shader_cache.Served(self.store, 1)
         def check_worker():
-            remote = served.worker()
-            assert remote.get('metallib/mac/bad.metallib') is None
-            remote.put('metallib/mac/ok.metallib', payload)
-            assert remote.get('metallib/mac/ok.metallib') == payload
-        p = multiprocessing.get_context('fork').Process(target=check_worker)
+            check_recovered_cache(served.worker(), payload)
+        if os.name == 'nt':
+            self.addCleanup(served.close)
+            p = multiprocessing.get_context('spawn').Process(target=spawned_recovery, args=(served.connect_info(), payload))
+        else:
+            p = multiprocessing.get_context('fork').Process(target=check_worker)
         p.start(); served.start(); p.join(20)
         self.assertEqual(p.exitcode, 0)
         self.assertEqual(self.store.get('metallib/mac/ok.metallib'), payload)

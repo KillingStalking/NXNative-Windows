@@ -41,6 +41,8 @@ These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the
   - `save:<cond>[ && ...]` — save-file watchers (`exists:`, `contains:`, or `<type>:<relpath>@<offset><op><val>`) checked on initial mount and every `nn::fs::Commit`.
   - Generate or validate catalogs and Steam icons with `python win/fetch_achievements.py --steam-app <appid> --title-id <title_id>` or `python win/fetch_achievements.py --validate`. Disable at runtime with `DM_ACHIEVEMENTS=0`.
 - **Shared compile cache:** Game-independent C/assembly objects (`libvpx`, `dav1d`, `opus`, `spirv-cross`) and `host_msl_gen.h` are cached under `win/build/obj` and `win/build/host_msl` across games (pass `--clean-obj` to clear the shared object cache).
+- **NVN shaders:** The [Windows shader workers](../docs/reference/packing.md#slow-nvn-shader-compilation-on-windows) use the matching SPIRV-Cross DLL from the Vulkan SDK when available. They default to one worker per logical CPU, up to 32. Set `DMSH_PROCS` to limit parallel compiles on a low-memory PC.
+- **Metal compiler:** Windows shader builds reuse the installed compiler's arguments after verifying that a test shader produces identical bytes. To troubleshoot a compiler issue, set `NXW_METAL_CC1=0` to run the full driver on every shader.
 
 ### LÖVE games without the Mac host
 

@@ -628,7 +628,7 @@ class Served:
     where that worker's thread stood when the build finished its shaders in threads, on the one connection and under its lock. A worker's batch is that thread's batch, so it is whole
     or absent as before, and is rolled back when the worker dies inside it.
     Made before the fork; start() here once every worker is forked (it starts threads); worker() in each worker gives its store (get, has, names, put, put_file, to_file, delete_prefix, batch, full)"""
-    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_link', 'put_blob', 'delete_prefix')
+    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_many', 'put_link', 'put_blob', 'delete_prefix')
 
     def __init__(self, store, n):
         self.store = store
@@ -773,6 +773,48 @@ class Remote(_Files):
             try: yield
             except BaseException: self.inside = False; self._call('abort'); raise
             else: self.inside = False; self._call('end')
+
+
+class BufferedRemote(Remote):
+    """Windows workers send a shader's writes together. The SQLite writer
+    stays available while a worker walks the staging directory and reads
+    the files. A read inside the batch needs a live transaction instead."""
+
+    def __init__(self, conn, v2=True, resets=0):
+        super().__init__(conn, v2, resets)
+        self.pending = None
+
+    def _call(self, op, *args):
+        with self.lock:
+            if self.pending is not None:
+                # Preserve read-after-write and rollback for mixed batches.
+                super()._call('begin')
+                items, self.pending = self.pending, None
+                if items: super()._call('put_many', items)
+            return super()._call(op, *args)
+
+    def put(self, name, data, when=None):
+        with self.lock:
+            if self.pending is not None and when is None:
+                self.pending.append((name, bytes(data)))
+            else:
+                super().put(name, data, when)
+
+    @contextlib.contextmanager
+    def batch(self):
+        with self.lock:
+            if self.inside: yield; return
+            self.inside, self.pending = True, []
+            try:
+                yield
+            except BaseException:
+                if self.pending is None: super()._call('abort')
+                raise
+            else:
+                if self.pending is None: super()._call('end')
+                elif self.pending: super()._call('put_many', self.pending)
+            finally:
+                self.inside, self.pending = False, None
 
 
 def _adopted_name(name):

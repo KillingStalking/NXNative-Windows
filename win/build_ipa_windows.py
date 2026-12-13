@@ -405,8 +405,10 @@ def main():
     os.environ['PYTHONPATH'] = os.pathsep.join([str(SHIM)] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p and p != str(SHIM)])
     os.environ.setdefault('PYTHONUTF8', '1')
     _cpus = os.cpu_count() or 4
-    # 1.5x logical CPUs (12 on 8-core, 24 on 16-core, capped at 32) hides Windows CreateProcess/pipe latency
-    # without the L3/RAM thrashing of 2x; dmsh_win_pool.py runs multi-process 'spawn' workers on cold builds (>=32 misses)
+    # Keep extra concurrency for I/O and splitting. The Windows finishing
+    # workers now spend most of their time in CPU-bound Metal compiles.
+    if os.name == 'nt' and 'J' not in os.environ:
+        os.environ.setdefault('DMSH_PROCS', str(min(32, _cpus)))
     os.environ.setdefault('J', str(max(4, min(32, (_cpus * 3) // 2))))
     os.environ.setdefault('DMSH_PROCS', os.environ['J'])
     # Metal Developer Tools for Windows ships 32023.850 while upstream locks Xcode 27.2's 32023.922

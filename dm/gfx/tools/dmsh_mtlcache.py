@@ -49,10 +49,12 @@ def drop_host_lines(version_text):
 
 
 class Cache:
-    def __init__(self, store: 'shader_cache.Store | shader_cache.Remote', targets, work):
+    def __init__(self, store: 'shader_cache.Store | shader_cache.Remote', targets, work, *, ident=None):
         """store: the compile cache (in a worker process of dmsh_build.py, its Remote); targets: {name: (sdk, record, compile)}, compile(msl, air, lib) as ios_metal.compile; work: a folder for temporary .air files"""
         self.store, self.targets, self.work = store, targets, work
-        self.ident = {t: hashlib.sha256(FORMAT + b'\0' + rec.encode() + b'\0' + compiler_id(sdk).encode()).digest() for t, (sdk, rec, _) in targets.items()}
+        # Spawned workers inherit the exact compiler identities the parent
+        # validated for this build, without launching the tools again.
+        self.ident = ident if ident is not None else {t: hashlib.sha256(FORMAT + b'\0' + rec.encode() + b'\0' + compiler_id(sdk).encode()).digest() for t, (sdk, rec, _) in targets.items()}
         self.stats, self.lock = collections.Counter(), threading.Lock()
 
     def path(self, target, src):
