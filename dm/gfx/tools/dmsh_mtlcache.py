@@ -86,8 +86,11 @@ class Cache:
         one source always splits the same way. Raises CalledProcessError as the compile does, and what split raises"""
         p = self.path(target, open(msl, 'rb').read())
         paths = [p] + [f'{p[:-len(".metallib")]}_x{i if i > 1 else ""}.metallib' for i in range(1, len(libs))]
-        if all(self.store.has(x) for x in paths):
-            for src, dst in zip(paths, libs): self.store.to_file(src, dst)
+        if restore_group := getattr(self.store, 'restore_group', None):
+            restored = restore_group(paths, libs)
+        else:
+            restored = all(self.store.has(x) for x in paths) and all(self.store.to_file(src, dst) for src, dst in zip(paths, libs))
+        if restored:
             self.count((target, 'reused')); return
         whole = f'{libs[0]}.tmp-{os.getpid()}-{threading.get_ident()}'
         self._compile(target, msl, whole)

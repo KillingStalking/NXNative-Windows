@@ -15,11 +15,12 @@ SHIM = WIN / 'pyshim'
 
 
 def _cached_tool_sha(exe):
-    """Read cached --source-sha keyed by (size, mtime_ns), avoiding repeated .NET CLR cold starts."""
+    """Include the managed DLL because an updated tool can keep the same .NET apphost."""
     try:
         st = exe.stat()
         cf = exe.with_suffix('.sha_cache')
-        tag = f'{st.st_size}:{st.st_mtime_ns}'
+        dll = exe.with_suffix('.dll').stat()
+        tag = f'{st.st_size}:{st.st_mtime_ns}:{dll.st_size}:{dll.st_mtime_ns}'
         if cf.is_file():
             lines = cf.read_text(encoding='utf-8').splitlines()
             if len(lines) == 2 and lines[0] == tag:
@@ -185,7 +186,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     BuildError = up.BuildError
     up.TOOL_PATHS = list(extra_paths)
     if xl_exe is not None:
-        up.translator_key = lambda xlate: ('files', [xl_exe])
+        # The .NET apphost can stay byte-identical across changes to the translator.
+        up.translator_key = lambda xlate: ('files', [xl_exe, xl_exe.with_suffix('.dll')])
         _orig_build_shaders = up.build_shaders
         def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, seen=None, pull=None):
             return _orig_build_shaders(py, repo, sh, xl_exe, env, logs, g, pkg_key=pkg_key, mac=mac, seen=seen, pull=pull)
@@ -287,8 +289,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     up.region_check = region_skip
 
     up.toolchain = lambda repo, env=None: (
-        ('cmd', ['xcrun', '-sdk', 'iphoneos', 'metal', '--version']),
-        ('cmd', ['xcrun', '-sdk', 'macosx', 'metal', '--version']),
+        *(('tool', ['xcrun', '-sdk', sdk, *args]) for sdk in ('iphoneos', 'macosx')
+          for args in (['metal', '--version'], ['metallib', '--version'], ['--show-sdk-version'], ['--show-sdk-build-version'])),
         ('files', [sc]) if sc else ('cmd', [os.environ.get('SPIRV_CROSS', 'spirv-cross'), '--version']),
     )
 

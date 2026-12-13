@@ -827,6 +827,15 @@ class WinSpawnShaderPool(unittest.TestCase):
                     r2.put_many([('stage/k/1', b'one' * 40), ('stage/k/2', b'two' * 40)])
                     self.assertEqual(r1.get('stage/k/1'), b'one' * 40)
                     self.assertEqual(r1.get('stage/k/2'), b'two' * 40)
+                    names = ['stage/k/1', 'stage/k/2']
+                    outputs = [db.parent / 'one', db.parent / 'two']
+                    with mock.patch.object(r1, '_call', wraps=r1._call) as call:
+                        self.assertTrue(r1.restore_group(names, outputs))
+                        call.assert_called_once_with('get_raw_group', names)
+                    self.assertEqual([p.read_bytes() for p in outputs], [b'one' * 40, b'two' * 40])
+                    outputs[0].unlink()
+                    self.assertFalse(r1.restore_group([names[0], 'missing'], outputs))
+                    self.assertFalse(outputs[0].exists())
                     r1.delete_prefix('stage/k/')
                     self.assertFalse(r2.has('stage/k/1'))
                 finally:

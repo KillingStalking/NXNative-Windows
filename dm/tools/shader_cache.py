@@ -175,6 +175,11 @@ class _Files:   # an entry from or to a file, by get and put
     def to_file(self, name, path):   # an entry written to path, whole or not at all; False when there is none
         data = self.get(name)
         if data is None: return False
+        self._write_file(path, data)
+        return True
+
+    @staticmethod
+    def _write_file(path, data):
         tmp = f'{path}.tmp-{os.getpid()}-{threading.get_ident()}'
         try:
             with open(tmp, 'wb') as f: f.write(data)
@@ -183,7 +188,6 @@ class _Files:   # an entry from or to a file, by get and put
             try: os.unlink(tmp)
             except OSError: pass
             raise
-        return True
 
 
 class Store(_Files):
@@ -319,6 +323,15 @@ class Store(_Files):
         if (adopted := self._adopt_older(name)) is not None: return adopted[0], adopted[1]
         if self.readonly and (got := self.readonly.get_blob(name)) is not None: return got[1], got[2]
         return None
+
+    def get_raw_group(self, names):
+        """A split library needs every piece. Stop at the first miss."""
+        results = []
+        for name in names:
+            raw = self.get_raw(name)
+            if raw is None: return None
+            results.append(raw)
+        return results
 
     def get(self, name):
         """An entry's bytes, None when there is none. One an older generation holds is copied into this file first, so that it stays when that generation goes"""
@@ -615,7 +628,7 @@ class Served:
     where that worker's thread stood when the build finished its shaders in threads, on the one connection and under its lock. A worker's batch is that thread's batch, so it is whole
     or absent as before, and is rolled back when the worker dies inside it.
     Made before the fork; start() here once every worker is forked (it starts threads); worker() in each worker gives its store (get, has, names, put, put_file, to_file, delete_prefix, batch, full)"""
-    OPS = ('get', 'get_raw', 'has', 'names', 'blob_ids', 'put', 'put_link', 'put_blob', 'delete_prefix')
+    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_link', 'put_blob', 'delete_prefix')
 
     def __init__(self, store, n):
         self.store = store
@@ -716,6 +729,18 @@ class Remote(_Files):
 
     def get(self, name):
         raw = self._call('get_raw', name)
+        return self._unpack(name, raw)
+
+    def restore_group(self, names, paths):
+        """One worker round trip instead of separate has and get calls for every piece."""
+        raw = self._call('get_raw_group', names)
+        if raw is None: return False
+        pieces = [self._unpack(n, r) for n, r in zip(names, raw)]
+        if any(data is None for data in pieces): return False
+        for path, data in zip(paths, pieces): self._write_file(path, data)
+        return True
+
+    def _unpack(self, name, raw):
         if raw is None: return None
         try: return _decode(raw[0], raw[1])
         except Exception as e:

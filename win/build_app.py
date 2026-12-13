@@ -53,7 +53,7 @@ def build_host_msl(out_h):
     out_h.parent.mkdir(parents=True, exist_ok=True)
     ios_min = tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
     r = subprocess.run([sys.executable, str(DM / 'gfx/tools/host_msl.py'), '--sdk', 'iphoneos', '--min', ios_min, str(out_h), *map(str, msl_srcs)],
-                       capture_output=True, text=True, env=shim_env())
+                       capture_output=True, text=True, env=dict(shim_env(), NXW_HOST_MSL_CACHE=str(out_h.parent / 'cache')))
     if r.returncode:
         print(r.stderr[-3000:], file=sys.stderr)
         die('host_msl.py failed')
@@ -185,7 +185,10 @@ def dep_newer(o, mtime_cache=None):
     if not d.exists(): return True
     mt = o.stat().st_mtime
     text = d.read_text(errors='replace').replace('\\\n', ' ')
-    for dep in re.split(r'(?<!\\)\s+', text.split(':', 1)[-1]):
+    # A drive colon is part of the target. The Make rule separator precedes whitespace.
+    rule = re.split(r':\s+', text, maxsplit=1)
+    if len(rule) != 2 or not rule[1].strip(): return True
+    for dep in re.split(r'(?<!\\)\s+', rule[1]):
         dep = dep.replace('\\ ', ' ').strip()
         if not dep: continue
         if mtime_cache is not None:
@@ -194,8 +197,8 @@ def dep_newer(o, mtime_cache=None):
                 try: dmt = os.path.getmtime(dep)
                 except OSError: dmt = -1.0
                 mtime_cache[dep] = dmt
-            if dmt > mt: return True
-        elif os.path.exists(dep) and os.path.getmtime(dep) > mt:
+            if dmt < 0 or dmt > mt: return True
+        elif not os.path.exists(dep) or os.path.getmtime(dep) > mt:
             return True
     return False
 
@@ -256,11 +259,10 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
     base = ['-target', target, '-isysroot', str(sdk), '-O2', '-mcpu=apple-m1', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs]
     obj_dir.mkdir(parents=True, exist_ok=True)
-    csig = ''
+    csig = _clang_sig(clang, sdk)
     if shared_obj_dir is not None:
         shared_obj_dir = Path(shared_obj_dir)
         shared_obj_dir.mkdir(parents=True, exist_ok=True)
-        csig = _clang_sig(clang, sdk)
     ex_resolved = tuple(Path(ex).resolve() for ex in shared_exclude_dirs if ex is not None)
     mtime_cache = {}
     jobs, objs = [], []
@@ -282,7 +284,7 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None
         elif f.suffix == '.S': flags = base + extra_flags + inc_flags
         else: continue
         use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, ex_resolved)
-        key_src = (csig + '\0' if use_shared else '') + str(f) + '\0' + '\0'.join(flags)
+        key_src = csig + '\0' + str(f) + '\0' + '\0'.join(flags)
         key = hashlib.sha256(key_src.encode()).hexdigest()[:12]
         out_dir = shared_obj_dir if use_shared else obj_dir
         o = out_dir / f'{f.stem}-{key}.o'
