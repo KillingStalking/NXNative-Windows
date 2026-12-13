@@ -1,0 +1,56 @@
+name: Test upstream for Windows
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: nxnative-windows-sync
+
+jobs:
+  inspect:
+    if: github.repository == 'chillsam0/nxnative' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.check.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        run: |
+          git fetch --no-tags https://github.com/seedds/nxnative.git main
+          sha=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$sha" HEAD || git show-ref --verify --quiet "refs/remotes/origin/sync/upstream-$sha"; then
+            echo "Already included or awaiting review." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+            git log --oneline HEAD.."$sha" >> "$GITHUB_STEP_SUMMARY"
+          fi
+  compatibility:
+    needs: inspect
+    if: needs.inspect.outputs.upstream != ''
+    uses: ./.github/workflows/win-tests.yml
+    with:
+      upstream: ${{ needs.inspect.outputs.upstream }}
+  candidate:
+    needs: [inspect, compatibility]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish only the tested merge to a review branch
+        env:
+          UPSTREAM: ${{ needs.inspect.outputs.upstream }}
+        run: |
+          git fetch --no-tags https://github.com/seedds/nxnative.git "$UPSTREAM"
+          git -c user.name=seedds -c user.email=seedds@gmail.com merge --no-ff "$UPSTREAM" -m "packing/win: merge upstream ${UPSTREAM:0:8} after compatibility checks"
+          branch="sync/upstream-$UPSTREAM"
+          git push origin "HEAD:refs/heads/$branch"
+          echo "Review https://github.com/$GITHUB_REPOSITORY/compare/main...$branch" >> "$GITHUB_STEP_SUMMARY"

@@ -34,7 +34,7 @@ These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the
 
 ### GUI, Mods, and Achievements
 
-- **Desktop GUI (Windows):** Double-click `Build-IPA-GUI.bat` in the repository root (prefers Python 3.14 when installed with `lz4`, falling back to default `pythonw`; or run `pythonw win/gui.pyw`) to drag-and-drop or pick game files (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.nup`), `prod.keys`, or a `mods/` folder, configure advanced options (app name, language, bundle ID, FPS counter, custom icon, PSO iOS target, clean compile cache), inspect/re-check tools or extract `Xcode_*.xip` from the status pill, and monitor live JSON progress.
+- **Desktop GUI (Windows)** — Double-click `Build-IPA-GUI.bat` in the repository root. The launcher prefers Python 3.14 with Tk. Use the library to save games and options, queue builds and inspect progress or stage logs. Open the tool status indicator to install dependencies or extract the SDK from `Xcode_*.xip`.
 - **Game mods (`win/mods.py`):** Place Switch-style mods in a `mods/` folder beside your game files (or pass `--mods <dir>`): `mods/<name>/exefs/<build ID>.ips` or `*.pchtxt`, `mods/<name>/romfs/...`, or Atmosphere's `mods/atmosphere/contents/<title ID>/exefs|romfs`. Code patches become verified rewriter cuts (profile fixes take precedence on overlap); RomFS mods overlay directly onto `RomFS.img` (or folder RomFS via hard links) with stamp-based reuse.
 - **Built-in Achievements (`dm/host/hle_achievements.c`, `dm/ios/Sources/DmAchievementsUI.m`):** Supports bundled (`dm/games/<title_id>/achievements.tsv` + `achievements_icons/`) and user-supplied (`Documents/achievements/<title_id>.tsv` + `icons/`) achievement sets with native toast banners, synthesized unlock chime, Steam-style rarity tiers, and an in-game Achievements viewer sheet. Three trigger modes are supported:
   - `hook[:<match_id>]` — automatic `OBS_ACHIEVEMENT` observation gates placed by `patch_nso.py` (currently GameMaker Studio 2 YYC scripts and Unity IL2CPP `AchievementData::OnAcquired` / `FlagInitStart`), with zero runtime code patching.
@@ -63,11 +63,22 @@ The four default shaders match the hashes in the profile's `gl_capture.tsv` byte
 
 The detection rules are in `dm/games/profile_guess.py`. Most Switch titles (including Mario Wonder, Odyssey, Mario Kart 8 Deluxe, and Zelda BotW/TotK) do not require runtime host capture.
 
+## Windows builder maintenance
+
+The [walkthrough](TUTORIAL.md) covers setup, the queue, per-game options and storage. Local settings and the last 200 builds live in `%LOCALAPPDATA%\NXNative`. They include local paths. The update check sends GitHub the installed commit ID for a checkout or requests the fork's release list for an archive. It never uploads game paths or keys.
+
+Run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `py -3.14 scripts/benchmark_windows.py` with the Metal tools and SDK installed to time a cold host shader build, an unchanged run and a one-source edit. It verifies the edited header against a clean build in a temporary directory. For an entire game, compare the stage timings in History on the first and second builds with the same options. Keep the work folder between runs to reuse extractions and compiled shaders.
+
+On the fork, enable GitHub Actions for the following workflows.
+
+- **Test upstream for Windows** runs daily at 04:17 UTC or manually on main. It tests a merge of the upstream commit on Windows and Ubuntu, including a Windows native tool build. A passing merge goes to `sync/upstream-<sha>` for review. Resolve conflicts or workflow permission failures manually. The workflow leaves main unchanged.
+- **Windows release** tests and packages a preview on manual dispatch. Pushing a `win-vMAJOR.MINOR.PATCH` tag publishes the versioned ZIP and its checksum on the fork. Run `py -3.14 scripts/package_windows.py win-v2.0.0` locally to create the same source bundle in `win/build/releases`. Apple tools, the SDK, installed dependencies and user settings are excluded.
+
 ## Prerequisites
 
 Run `python win/doctor.py`. It lists what is missing and where to get it:
 
-1. **Python 3.10+**, then: `python -m pip install lz4 capstone fonttools pillow zbic "backports.zstd; python_version < '3.14'"` (plus `unicorn` for Oodle/LZ5/GLSLC emulation)
+1. **Python 3.12+** (3.14 recommended) with `python -m pip install lz4 capstone fonttools pillow zbic "backports.zstd; python_version < '3.14'"` (plus `unicorn` for Oodle/LZ5/GLSLC emulation)
 2. **.NET SDK 10** (x64)
 3. **LLVM for Windows** 20 or later (`LLVM-*-win64.exe`; it includes `clang.exe` and `ld64.lld.exe`)
 4. **Metal Developer Tools for Windows**, from developer.apple.com/download (free Apple ID)
