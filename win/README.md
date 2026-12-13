@@ -71,7 +71,7 @@ Run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `
 On the fork, enable GitHub Actions for the following workflows.
 
 - **Test upstream for Windows** runs daily at 04:17 UTC or manually on main. It tests a merge of the upstream commit on Windows and Ubuntu, including a Windows native tool build. A passing merge goes to `sync/upstream-<sha>` for review. Resolve conflicts or workflow permission failures manually. The workflow leaves main unchanged.
-- **Windows release** tests and packages a preview on manual dispatch. Pushing a `win-vMAJOR.MINOR.PATCH` tag publishes the versioned ZIP and its checksum on the fork. Run `py -3.14 scripts/package_windows.py win-v2.0.0` locally to create the same source bundle in `win/build/releases`. Apple tools, the SDK, installed dependencies and user settings are excluded.
+- **Windows release** tests and packages a preview on manual dispatch. Pushing a `win-vMAJOR.MINOR.PATCH` tag publishes the versioned ZIP and its checksum on the fork. Run `py -3.14 scripts/package_windows.py win-v2.0.1` locally to create the same source bundle in `win/build/releases`. Apple tools, the SDK, installed dependencies and user settings are excluded.
 
 ## Prerequisites
 

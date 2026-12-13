@@ -64,7 +64,7 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 **Updates** checks the Windows fork at startup and on demand. A release checks for a newer stable Windows version. A Git checkout checks for new commits on the fork’s main branch. Both ask before opening a browser. Installation is manual.
 
-1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.0.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
+1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
 2. Close the builder, extract the new ZIP into a fresh folder and run **Setup-Windows.bat** there. Keep your previous folder until the new tool check passes. If the SDK lives in the previous folder, extract it again or point the new tool configuration to it.
 3. Open **Build-IPA-GUI.bat** in the new folder. Your library and preferences live in `%LOCALAPPDATA%\NXNative`. Leave game folders in place so saved paths still work.
 
