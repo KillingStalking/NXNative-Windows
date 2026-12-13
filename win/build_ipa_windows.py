@@ -63,6 +63,7 @@ def _ensure_dotnet_tool(proj_rel, out_rel, exe_name, want_sha, extra_args=()):
 
 def _discover_mods_dir(argv_rest):
     """Find the mods/ directory from NXW_MODS_DIR or beside the game files passed on the CLI."""
+    if os.environ.get('NXW_MODS_ENABLED') == '0': return None
     explicit = os.environ.get('NXW_MODS_DIR')
     if explicit:
         p = Path(explicit)

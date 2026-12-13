@@ -11,8 +11,10 @@ from tkinter import ttk, filedialog, messagebox
 WIN = Path(__file__).resolve().parent
 REPO = WIN.parent
 sys.path.insert(0, str(WIN))
-SETTINGS = WIN / 'gui_settings.json'   # the last picked files and keys (this PC only; git ignores it)
-GAME_EXT = ('.nsp', '.xci', '.nsz', '.xcz', '.nup')
+import library
+STATE = Path(os.environ['LOCALAPPDATA']) / 'NXNative' if os.environ.get('LOCALAPPDATA') else WIN / 'build/gui'
+SETTINGS = STATE / 'settings.json'
+GAME_EXT = library.EXTENSIONS
 LANGUAGES = ('Auto', 'en-US', 'en-GB', 'ja', 'fr', 'de', 'es', 'it', 'nl', 'pt', 'ru', 'ko', 'zh-Hans', 'zh-Hant')
 PSO_TARGETS = ('Auto', '26.0', '27.0')
 
@@ -37,37 +39,17 @@ def console_python():
 
 
 def load_settings():
-    try: return json.loads(SETTINGS.read_text(encoding='utf-8'))
+    try: return json.loads((SETTINGS if SETTINGS.exists() else WIN / 'gui_settings.json').read_text(encoding='utf-8'))
     except (OSError, ValueError): return {}
 
 
 def save_settings(d):
-    try: SETTINGS.write_text(json.dumps(d, indent=1, ensure_ascii=False), encoding='utf-8')
+    try: library.save(SETTINGS, d)
     except OSError: pass
 
 
 def title_id(files):
     return next((m.group(1).upper() for f in files if (m := re.search(r'\[([0-9A-Fa-f]{16})\]', Path(f).name))), None)
-
-
-def stage_folder(files):
-    """The folder to hand the pipeline: the files' own folder when it holds exactly these game files, else a folder of their own beside them with hard links (copies across drives)"""
-    files = [Path(f).resolve() for f in files]
-    parent = files[0].parent
-    if all(f.parent == parent for f in files) and {p.resolve() for p in parent.iterdir() if p.suffix.lower() in GAME_EXT} == set(files): return parent, None
-    tid = title_id(files)
-    dst = parent / f'{(tid or files[0].stem)[:40]}_nxw'
-    dst.mkdir(exist_ok=True)
-    for p in dst.iterdir():
-        if p.suffix.lower() in GAME_EXT and p.name not in {f.name for f in files}: p.unlink()   # files of an earlier pick no longer chosen
-    copied = []
-    for f in files:
-        t = dst / f.name
-        if t.exists() and t.stat().st_size == f.stat().st_size: continue
-        if t.exists(): t.unlink()
-        try: os.link(f, t)
-        except OSError: shutil.copy2(f, t); copied.append(f.name)
-    return dst, copied
 
 
 def dark_title_bar(win):
@@ -165,6 +147,11 @@ def parse_capture_ipa(msg):
 
 def mix(a, b, t): return '#%02x%02x%02x' % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 def human(n): return f'{n / 2**30:.2f} GB' if n >= 2**30 else f'{n / 2**20:.0f} MB'
+
+
+def duration(seconds):
+    if seconds is None: return '—'
+    return f'{int(seconds) // 60}:{int(seconds) % 60:02d}'
 
 
 def rounded(c, x1, y1, x2, y2, r, **kw):
@@ -315,6 +302,10 @@ class App(tk.Tk):
         w0, h0 = min(860, max(640, sw - 60)), min(920, max(540, sh - 100))
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
+        self.library = library.Library(STATE / 'library.json')
+        self.running_queue = self.queued_job = self.maintenance = False
+        self.current = self.browser = None
+        self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
         self.keys = self.s.get('keys', '') if Path(self.s.get('keys', '') or '.').is_file() else ''
         self.out = ''
@@ -326,12 +317,17 @@ class App(tk.Tk):
         self.mods_var = tk.StringVar(value=self.s.get('mods_dir', ''))
         self.pso_min_var = tk.StringVar(value=self.s.get('pso_ios_min', 'Auto'))
         self.clean_obj_var = tk.BooleanVar(value=False)
+        self.mods_enabled_var = tk.BooleanVar(value=self.s.get('mods_enabled', True))
+        self.achievements_var = tk.BooleanVar(value=self.s.get('achievements', True))
         self.adv_open = False
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
+        if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
+        self.after(500, self._tick)
+        if self.s.get('check_updates', True): self.after(2400, lambda: self._updates(True))
         threading.Thread(target=self._doctor, daemon=True).start()
         self.after(100, self._pump)
         self.after(60, lambda: (dark_title_bar(self), enable_file_drop(self, self._on_drop)))
@@ -366,7 +362,7 @@ class App(tk.Tk):
             self._sync_scroll()
 
         def _on_wheel(e):
-            if hasattr(self, 'log') and e.widget is self.log:
+            if e.widget.winfo_toplevel() != self or (hasattr(self, 'log') and e.widget is self.log):
                 return
             if self._canvas.yview() == (0.0, 1.0):
                 return
@@ -388,6 +384,17 @@ class App(tk.Tk):
         self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2'); self.pill.pack(side='right')
         self.pill.bind('<Button-1>', lambda e: self._open_doctor())
         self._pill('Checking tools…', FAINT)
+        nav = tk.Frame(wrap, bg=BG)
+        nav.pack(fill='x', pady=(0, 10))
+        Link(nav, 'Library', lambda: self._browse('Library'), bg=BG, size=10).pack(side='left')
+        self.queue_link = Link(nav, 'Queue', lambda: self._browse('Queue'), bg=BG, size=10)
+        self.queue_link.pack(side='left', padx=16)
+        Link(nav, 'History', lambda: self._browse('History'), bg=BG, size=10).pack(side='left')
+        Link(nav, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='right')
+        self.update_link = Link(nav, 'Updates', self._updates, bg=BG, color=MUTED)
+        self.update_link.pack(side='right', padx=16)
+        self.live = tk.Label(wrap, text='', bg=BG, fg=PINK_HI, font=(FONT, 10, 'bold'), anchor='w')
+        self.live.pack(fill='x')
 
         # 1. game files
         self.c1 = Surface(wrap); self.c1.pack(fill='x', pady=(0, 12))
@@ -402,6 +409,11 @@ class App(tk.Tk):
         self.drop.bind('<Configure>', lambda e: self._draw_drop()); self.drop.bind('<Button-1>', lambda e: self._add_files())
         self.drop.bind('<Enter>', lambda e: self._draw_drop(True)); self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
         self.rows = tk.Frame(self.files_box, bg=CARD)
+        actions = tk.Frame(b, bg=CARD)
+        actions.pack(fill='x', pady=(10, 0))
+        Link(actions, 'New game', self._new_game, color=MUTED).pack(side='left')
+        Link(actions, 'Save to library', self._remember).pack(side='right')
+        Link(actions, 'Add to queue', lambda: self._remember(True)).pack(side='right', padx=18)
 
         # 2. prod.keys
         self.c2 = Surface(wrap); self.c2.pack(fill='x', pady=(0, 12))
@@ -537,6 +549,12 @@ class App(tk.Tk):
 
         self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
+        features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
+        for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
+            tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, selectcolor=FIELD,
+                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), highlightthickness=0,
+                           command=self._update_mods_summary).pack(side='left', padx=(0, 18))
+        Link(features, 'View catalog', self._catalog).pack(side='right')
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
         tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
@@ -566,6 +584,9 @@ class App(tk.Tk):
 
     def _update_mods_summary(self):
         if not hasattr(self, 'mods_lbl'): return
+        if not self.mods_enabled_var.get():
+            self.mods_lbl.configure(text='Mods are disabled for this build.', fg=MUTED)
+            return
         md = self._active_mods_dir()
         if not md:
             self.mods_lbl.configure(text='Mods: none detected (auto-detects a mods/ folder beside your game files)', fg=FAINT)
@@ -617,6 +638,7 @@ class App(tk.Tk):
             self._after_pick()
 
     def _refresh(self):
+        self._queue_label()
         for wdg in self.rows.winfo_children(): wdg.destroy()
         if not self.files:
             self.rows.pack_forget(); self.drop.pack(fill='x'); self.more.pack_forget()
@@ -676,11 +698,14 @@ class App(tk.Tk):
         if not found: messagebox.showwarning('No game files', f'No NSP / XCI / NSZ / XCZ files in\n{d}'); return
         if len({title_id([f])[:12] for f in found if title_id([f])}) > 1:
             messagebox.showinfo('More than one game', 'This folder holds several games. Remove the other games\' files from the list (✕).')
+        if not set(found).intersection(self.files): self._apply_options({})
         self.files = found
         if not self.keys and (Path(d) / 'prod.keys').is_file(): self.keys = str(Path(d) / 'prod.keys')
         self._after_pick()
 
     def _after_pick(self):
+        if self.files and (game := self.library.games.get(library.key(self.files))):
+            self._apply_options(game['options'])
         if not self.keys:
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
@@ -689,7 +714,9 @@ class App(tk.Tk):
 
     def _remove(self, i):
         if self.proc: return
-        del self.files[i]; self._refresh()
+        del self.files[i]
+        if not self.files: self._apply_options({})
+        self._after_pick()
 
     def _pick_keys(self):
         if self.proc: return
@@ -726,6 +753,328 @@ class App(tk.Tk):
         else: self.det.pack_forget(); self.det_link.configure(text='Show details')
         self.after_idle(self._fit_all)
 
+    # ---- local library and sequential builds ----
+    def _apply_options(self, options):
+        for k, default in library.DEFAULTS.items():
+            value = options.get(k, default)
+            if k in ('out', 'iml', 'split'): setattr(self, k, value)
+            else: getattr(self, {'mods_dir': 'mods', 'pso_ios_min': 'pso_min'}.get(k, k) + '_var').set(value)
+        self.clean_obj_var.set(False)
+
+    def _load_game(self, game):
+        if self.proc: return
+        self.files = game['files'].copy()
+        self._apply_options(game['options'])
+        if self.files and not self.keys:
+            candidate = Path(self.files[0]).parent / 'prod.keys'
+            if candidate.is_file(): self.keys = str(candidate)
+        self.result.pack_forget(); self.cap_card.pack_forget()
+        self.live.configure(text=game.get('name', ''))
+        self._refresh()
+
+    def _new_game(self):
+        if not self.proc and not self.running_queue:
+            self._load_game(dict(files=[], options={}))
+
+    def _remember(self, enqueue=False):
+        if self.proc: return
+        self._save_prefs()
+        try:
+            game = self.library.remember(library.selection(self.files, self.s))
+            if enqueue: self.library.enqueue(game)
+        except (ValueError, OSError) as exc:
+            messagebox.showwarning('Game library', str(exc)); return
+        self.live.configure(text=('Queued  ·  ' if enqueue else 'Saved  ·  ') + game['name'])
+        self._queue_label()
+
+    def _queue_label(self):
+        self.queue_link.configure(text=f'Queue  {len(self.library.queue)}')
+        if self.browser and self.browser.winfo_exists(): self.browser.redraw()
+
+    def _next(self):
+        if self.proc or not self.running_queue: return
+        if not self.library.queue:
+            self.running_queue = False
+            self.live.configure(text='Queue finished. Open History for results.')
+            self._queue_label()
+            return
+        job = self.library.queue[0]
+        self._load_game(job)
+        if not self._start(queued=True):
+            self.running_queue = False
+            self.live.configure(text='Queue paused. Check the first game and resume.')
+            self._queue_label()
+
+    def _tick(self):
+        if self.proc and self.current:
+            elapsed = time.time() - self.started
+            eta = self.library.estimate(self.current['id'], elapsed)
+            left = f'    About {duration(eta)} left based on history' if eta else ''
+            count = f'    {len(self.library.queue)-1} waiting' if self.queued_job else ''
+            self.live.configure(text=f'{self.current["name"]}    {duration(elapsed)} elapsed{left}{count}')
+        self.after(1000, self._tick)
+
+    def _browse(self, tab):
+        if self.browser and self.browser.winfo_exists(): self.browser.destroy()
+        win = self.browser = tk.Toplevel(self)
+        win.title('NXNative  ·  ' + tab); win.configure(bg=BG); win.geometry('930x555'); win.minsize(750, 440)
+        dark_title_bar(win)
+        head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=18)
+        for label in ('Library', 'Queue', 'History'):
+            Link(head, label, lambda page=label: self._browse(page), bg=BG, size=12,
+                 color=PINK_HI if label == tab else MUTED).pack(side='left', padx=(0, 20))
+        query = tk.StringVar(win)
+        if tab != 'Queue':
+            self._entry(head, query).pack(side='right', ipady=5)
+            tk.Label(head, text='Search', bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='right', padx=10)
+        footer = tk.Frame(win, bg=BG); footer.pack(side='bottom', fill='x', padx=20, pady=16)
+        body = tk.Frame(win, bg=BG); body.pack(fill='both', expand=True, padx=20)
+        right = tk.Frame(body, bg=CARD, width=252)
+        right.pack(side='right', fill='y', padx=(14, 0)); right.pack_propagate(False)
+        sty = ttk.Style(self)
+        sty.configure('Games.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, rowheight=39,
+                      font=(FONT, 10), borderwidth=0, relief='flat')
+        sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)])
+        sty.configure('Games.Treeview.Heading', background=FIELD, foreground=MUTED, relief='flat', font=(FONT, 9))
+        columns = ('Game', 'Version', 'Status', 'Duration' if tab != 'History' else 'Built')
+        table = ttk.Treeview(body, columns=columns, show='headings', style='Games.Treeview',
+                             selectmode='extended' if tab == 'Library' else 'browse')
+        for col, width in zip(columns, (220, 84, 98, 116 if tab == 'History' else 80)):
+            table.heading(col, text=col, anchor='w')
+            table.column(col, width=width, minwidth=56, stretch=col == 'Game', anchor='w')
+        bar = ttk.Scrollbar(body, command=table.yview, style='Dark.Vertical.TScrollbar')
+        table.configure(yscrollcommand=bar.set)
+        bar.pack(side='right', fill='y'); table.pack(fill='both', expand=True)
+        rows = {}
+        lib = self.library
+
+        def selected():
+            return [rows[k] for k in table.selection() if k in rows]
+
+        def details(event=None):
+            for widget in right.winfo_children(): widget.destroy()
+            games = selected()
+            def line(text, color=TEXT, size=10):
+                tk.Label(right, text=text, wraplength=220, justify='left', anchor='w', bg=CARD, fg=color,
+                         font=(FONT, size)).pack(fill='x', padx=15, pady=3)
+            if not games:
+                line({'Library': 'Choose game files in the builder, then save them to your library.',
+                      'Queue': 'Add a game from the builder or library to begin.',
+                      'History': 'Finished builds will appear here.'}[tab] if not rows else 'Select a game.', MUTED)
+                return
+            if len(games) > 1:
+                line(f'{len(games)} games selected', PINK_HI, 13)
+                line('Add them to the queue to build in order.', MUTED)
+                return
+            g = games[0]
+            thumb = tk.Label(right, bg=PINK_DEEP, fg=PINK_HI, font=(FONT_D, 24, 'bold'),
+                             text=g['name'][:2].upper(), width=5, height=2)
+            thumb.pack(anchor='w', padx=15, pady=(14, 8))
+            try:
+                if cover := library.cover_path(g):
+                    from PIL import Image, ImageTk
+                    with Image.open(cover) as image:
+                        image.thumbnail((104, 104))
+                        thumb.photo = ImageTk.PhotoImage(image, master=win)
+                        thumb.configure(image=thumb.photo, width=image.width, height=image.height)
+            except (ImportError, OSError, ValueError, tk.TclError): pass
+            line(g['name'], TEXT, 12)
+            line(g['title_id'] or 'Title ID available after build', MUTED, 9)
+            opt = g['options']
+            line(('App + data' if opt['split'] else 'Single IPA') + '  ·  ' + opt['lang'], PINK_HI)
+            count = len(g['files'])
+            line(f'{count} {"file" if count == 1 else "files"} in {Path(g["files"][0]).parent}', MUTED, 9)
+            if tab == 'History':
+                stages = g.get('stages', [])
+                reused = sum(s['reused'] for s in stages)
+                line(f'{duration(g["elapsed"])} elapsed  ·  {reused} stages reused', MUTED, 9)
+                if g.get('error'): line(g['error'][:140], BAD, 9)
+                for stage in sorted(stages, key=lambda s: -s['seconds'])[:3]:
+                    line(f'{stage["name"]}   {stage["seconds"]:.1f} s', TEXT, 9)
+            elif tab == 'Library':
+                line('Ctrl-click to select multiple games.', MUTED, 9)
+
+        def redraw(*_):
+            old = table.selection()
+            table.delete(*table.get_children()); rows.clear()
+            items = (list(lib.games.values()) if tab == 'Library' else lib.queue if tab == 'Queue' else lib.history)
+            for i, g in enumerate(items):
+                if query.get().casefold() not in (g['name'] + ' ' + g['title_id']).casefold(): continue
+                status = g.get('status', 'Saved')
+                if tab == 'Queue': status = 'Running' if i == 0 and self.queued_job else 'Waiting'
+                elif tab == 'Library' and not all(Path(f).is_file() for f in g['files']): status = 'Missing files'
+                when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if tab == 'History' else duration(g.get('elapsed'))
+                rows[str(i)] = g
+                table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when))
+            if rows: table.selection_set([k for k in old if k in rows] or [next(iter(rows))])
+            details()
+
+        def open_game(*_):
+            if self.proc or self.running_queue or len(selected()) != 1: return
+            self._load_game(selected()[0]); win.destroy()
+            self._canvas.yview_moveto(0)
+
+        def add():
+            try:
+                for game in selected():
+                    if game['id'] not in lib.games: lib.remember(dict(game))
+                    lib.enqueue(game)
+            except (ValueError, OSError) as e: messagebox.showwarning('Queue', str(e), parent=win)
+            self._queue_label()
+            if lib.queue: self._browse('Queue')
+
+        def remove():
+            if not selected(): return
+            if tab == 'Queue':
+                if self.running_queue or self.queued_job: return
+                lib.queue.remove(selected()[0])
+            else:
+                if not messagebox.askyesno('Forget selection', 'Remove from the library? Files, history and queued builds stay on disk.', parent=win): return
+                for game in selected(): lib.games.pop(game['id'], None)
+            lib.save(); self._queue_label()
+
+        def run():
+            if self.running_queue:
+                self.running_queue = False
+                self._browse('Queue')
+            elif lib.queue and not self.proc and not self.maintenance:
+                win.destroy(); self.running_queue = True; self._next()
+
+        def reveal():
+            if not selected(): return
+            path = selected()[0].get('ipa')
+            if path and Path(path).exists(): self._reveal_in_folder(path)
+            else: messagebox.showinfo('Output', 'No IPA is available at the saved location.', parent=win)
+
+        def logs():
+            if not selected(): return
+            folder = selected()[0].get('build')
+            if folder and (Path(folder) / 'logs').is_dir(): self._reveal_in_folder(Path(folder) / 'logs')
+            else: messagebox.showinfo('Logs', 'No stage logs are available for this build.', parent=win)
+
+        def action(label, command, primary=False):
+            tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
+                      activebackground=PINK if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2').pack(side='left', padx=(0, 10))
+        if tab == 'Queue':
+            action('Pause after current' if self.running_queue else 'Run queue', run, True)
+            action('Remove from queue', remove)
+        else:
+            action('Load in builder', open_game, True)
+            action('Add to queue', add)
+            action('Show IPA', reveal)
+            if tab == 'History': action('Show logs', logs)
+            if tab == 'Library': action('Forget', remove)
+        table.bind('<<TreeviewSelect>>', details)
+        if tab != 'Queue':
+            table.bind('<Double-1>', open_game); table.bind('<Return>', open_game)
+        win.bind('<Escape>', lambda e: win.destroy())
+        query.trace_add('write', redraw)
+        win.redraw = redraw
+        redraw()
+
+    def _cache(self):
+        win = tk.Toplevel(self); win.configure(bg=BG); win.title('Build cache'); dark_title_bar(win)
+        win.geometry('660x440')
+        tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
+        tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
+                 bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
+        choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
+                             selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
+                             relief='flat', highlightthickness=0)
+        choices.pack(fill='both', expand=True, padx=18, pady=10)
+        info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10)); info.pack(anchor='w', padx=18)
+        groups = []
+        def selected(): return [p for i in choices.curselection() for p in groups[i]]
+        def sizes(paths): return sum(p.stat().st_size for p in paths if p.is_file()) / 2**20
+        def display(*_):
+            info.configure(text=f'{sum(map(sizes, groups)):,.1f} MB total    ·    {sizes(selected()):,.1f} MB selected')
+        def populate():
+            choices.delete(0, 'end'); groups.clear()
+            for title, files in library.cache_groups(self.library.games.values()):
+                if files:
+                    groups.append(files)
+                    choices.insert('end', f'  {title}    ·    {sizes(files):,.1f} MB')
+            display()
+        def clear():
+            files = selected()
+            if self.proc or self.maintenance or self.running_queue:
+                messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
+            if files and messagebox.askyesno('Clear cache', f'Remove {sizes(files):,.1f} MB of compiler files? Future builds may take longer.', parent=win):
+                try: library.clear_cache(self.library.games.values(), files)
+                except OSError as exc: messagebox.showerror('Cache', str(exc), parent=win)
+                populate()
+        choices.bind('<<ListboxSelect>>', display)
+        Ghost(win, 'Clear selected', clear, bg=BG).pack(anchor='e', padx=18, pady=12)
+        populate()
+
+    def _catalog(self):
+        if not self.files: return
+        game = self.library.games.get(library.key(self.files)) or library.identify(self.files)
+        tid = game.get('title_id', '')
+        path = REPO / 'dm/games' / tid / 'achievements.tsv'
+        if not re.fullmatch('[0-9A-Fa-f]{16}', tid) or not path.is_file():
+            messagebox.showinfo('Achievements', 'No bundled catalog for this selection. Automatic achievement hooks can still run.'); return
+        win = tk.Toplevel(self); win.title(game['name'] + ' · Achievements'); dark_title_bar(win)
+        box = tk.Text(win, bg=CARD, fg=TEXT, font=(FONT, 11), wrap='word', padx=18, pady=16)
+        box.pack(fill='both', expand=True)
+        box.tag_configure('title', foreground=PINK_HI, font=(FONT, 12, 'bold'))
+        for row in path.read_text(encoding='utf-8').splitlines():
+            if row.startswith(('#', 'id\t')): continue
+            fields = row.split('\t')
+            if len(fields) >= 3:
+                box.insert('end', fields[1] + '\n', 'title')
+                box.insert('end', fields[2] + '\n\n')
+        box.configure(state='disabled')
+
+    def _updates(self, automatic=False):
+        if getattr(self, 'checking', False): return
+        self.checking = True
+        def check():
+            import updates
+            try: msg, url = updates.check()
+            except Exception as exc:
+                msg, url = f'Could not check the fork for updates. {exc}', ''
+            self.q.put(('updates', (automatic, msg, url)))
+        threading.Thread(target=check, daemon=True).start()
+
+    def _update_result(self, automatic, msg, url):
+        self.checking = False
+        self.update_link.configure(text='Update available' if url else 'Updates')
+        if automatic: return
+        if url and messagebox.askyesno('Windows updates', msg + '\n\nOpen the fork in your browser?'):
+            import webbrowser
+            webbrowser.open(url)
+        elif not url: messagebox.showinfo('Windows updates', msg)
+
+    def _setup(self):
+        if self.proc or self.maintenance or self.running_queue: return
+        if not messagebox.askyesno('Set up Windows tools',
+                'Install missing Python packages, .NET 10, LLVM, Vulkan SDK, Zstandard and the local ARM32 compiler?\n\n'
+                'WinGet package and source agreements will be accepted. Apple downloads are separate.',
+                parent=self._doctor_win): return
+        self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32'])
+
+    def _maintenance(self, cmd):
+        if self.proc or self.maintenance or self.running_queue: return
+        self.maintenance = True
+        self._pill('Setting up tools…', MUTED)
+        if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.destroy()
+        if not self.details: self._toggle_details()
+        self.after_idle(lambda: self._canvas.yview_moveto(1))
+        def task():
+            try:
+                env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+                with subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, encoding='utf-8', errors='replace', env=env,
+                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as p:
+                    for line in p.stdout: self.q.put(('line', line.rstrip()))
+                    rc = p.wait()
+            except OSError as exc:
+                self.q.put(('line', str(exc))); rc = 1
+            self.q.put(('maintenance', rc))
+        threading.Thread(target=task, daemon=True).start()
+
     # ---- toolchain ----
     def _doctor(self):
         try:
@@ -742,12 +1091,21 @@ class App(tk.Tk):
         if self._doctor_win and self._doctor_win.winfo_exists():
             self._doctor_win.lift(); self._render_doctor_dialog(); return
         win = tk.Toplevel(self)
-        win.title('NXNative Toolchain Check'); win.configure(bg=BG); win.geometry('720x520'); win.minsize(560, 380)
+        win.title('NXNative Toolchain Check'); win.configure(bg=BG); win.geometry('820x540'); win.minsize(700, 380)
         self._doctor_win = win
         dark_title_bar(win)
         top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
         tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(side='left')
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
+        if os.name == 'nt':
+            Ghost(btns, 'Install missing', self._setup, bg=BG, height=30).pack(side='left', padx=(0, 8))
+        automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
+        def toggle():
+            self.s['check_updates'] = automatic.get()
+            save_settings(self.s)
+        tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
+                       bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                       font=(FONT, 10)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
         Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 
@@ -789,21 +1147,14 @@ class App(tk.Tk):
         if not self.details: self._toggle_details()
         self._write(f'\nExtracting iPhoneOS.sdk from {xip}…\n', 'pink')
         cmd = [console_python(), '-u', str(WIN / 'sdk/extract_xip.py'), xip]
-        env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
-        def _run():
-            kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}
-            p = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, encoding='utf-8', errors='replace', **kw)
-            for line in p.stdout:
-                self.q.put(('line', line.rstrip('\n')))
-            rc = p.wait()
-            self.q.put(('line', 'iPhoneOS.sdk extracted. Re-checking tools…' if rc == 0 else f'[RED] extract_xip.py failed (exit {rc})'))
-            self._doctor()
-        threading.Thread(target=_run, daemon=True).start()
+        self._maintenance(cmd)
 
     # ---- build ----
     def _save_prefs(self):
         self.s.update(
             files=self.files, keys=self.keys,
+            split=self.split, iml=self.iml, out=self.out,
+            achievements=self.achievements_var.get(), mods_enabled=self.mods_enabled_var.get(),
             app_name=self.app_name_var.get().strip(),
             lang=self.lang_var.get(),
             bundle_id=self.bundle_id_var.get().strip(),
@@ -814,18 +1165,35 @@ class App(tk.Tk):
         )
         save_settings(self.s)
 
-    def _start(self):
+    def _start(self, queued=False):
+        if self.maintenance or self.proc or (self.running_queue and not queued): return
+        if not self.files or any(not Path(f).is_file() for f in self.files):
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
         is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
-        if self.proc or not self.files or (not is_nup and not self.keys): return
-        if self.keys and not Path(self.keys).is_file(): messagebox.showwarning('prod.keys', 'The prod.keys file is gone. Choose it again.'); return
+        if not is_nup and not Path(self.keys).is_file():
+            messagebox.showwarning('prod.keys', 'Choose your prod.keys file before starting.'); return
+        self._save_prefs()
+        try:
+            game = library.selection(self.files, self.s)
+            if not queued: self.library.remember(game)
+            elif game['id'] in self.library.games:
+                # Preserve the resolved title and work folder when resuming an existing build.
+                prior = self.library.games[game['id']]
+                for field in ('name', 'title_id', 'build', 'cover', 'version'):
+                    if prior.get(field): game[field] = prior[field]
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('Game files', str(exc)); return
         if self.icon_var.get().strip() and not Path(self.icon_var.get().strip()).is_file():
             messagebox.showwarning('Custom icon', 'The selected icon file does not exist.'); return
         if is_nup and len(self.files) == 1:
             folder, copied = Path(self.files[0]), None
         else:
-            try: folder, copied = stage_folder(self.files)
-            except OSError as e: messagebox.showerror('Game files', str(e)); return
+            try: folder, copied = library.stage_folder(self.files)
+            except (OSError, ValueError) as e: messagebox.showerror('Game files', str(e)); return
         mods = self._active_mods_dir() or next((d for d in (Path(folder) / 'mods', Path(self.files[0]).parent / 'mods') if d.is_dir()), None)
+        if not self.mods_enabled_var.get(): mods = None
+        elif self.mods_var.get().strip() and not Path(self.mods_var.get().strip()).is_dir():
+            messagebox.showwarning('Mods', 'Choose an existing mods folder or disable mods.'); return
         cmd = build_cli_args(
             folder, keys=self.keys, is_nup=is_nup, out=self.out, split=self.split, iml=self.iml,
             app_name=self.app_name_var.get(), lang=self.lang_var.get(), bundle_id=self.bundle_id_var.get(),
@@ -834,12 +1202,13 @@ class App(tk.Tk):
             clean_obj=bool(self.clean_obj_var.get()),
         )
         self.clean_obj_var.set(False)
-        self._save_prefs()
         self._clear_log()
-        self._write(f'Game folder  {folder}' + ('  (hard links to your files)' if folder != Path(self.files[0]).parent else '') + '\n', 'dim')
+        self._write(f'Game input  {folder}\n', 'dim')
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
         self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+        env['NXW_MODS_ENABLED'] = '1' if self.mods_enabled_var.get() else '0'
+        env['NXW_ACHIEVEMENTS'] = '1' if self.achievements_var.get() else '0'
         if mods: env['NXW_MODS_DIR'] = str(mods); self._write(f'Mods  {mods}\n', 'dim')
         popen_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {'start_new_session': True}
         try:
@@ -847,9 +1216,12 @@ class App(tk.Tk):
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
         except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return
         self.result.pack_forget(); self.cap_card.pack_forget()
+        self.current, self.stages, self.queued_job, self.cancelled = game, [], queued, False
+        self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
         self.cancel.pack(side='right', padx=(14, 0))
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        return True
 
     def _reader(self, p):
         for line in p.stdout:
@@ -860,6 +1232,7 @@ class App(tk.Tk):
         self.q.put(('exit', p.wait()))
 
     def _cancel(self):
+        self.running_queue = False
         if self.proc and self.proc.poll() is None:
             if os.name == 'nt':
                 subprocess.run(['taskkill', '/PID', str(self.proc.pid), '/T', '/F'], capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -877,9 +1250,19 @@ class App(tk.Tk):
                     if v.strip():
                         cap = parse_capture_ipa(v)
                         if cap: self.cap_info = cap
+                        if self.proc and ('[RED]' in v or 'Error' in v): self.warn.append(v.strip())
                         self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
                 elif kind == 'exit': self._done(v)
                 elif kind == 'doctor': self._doctor_done(v)
+                elif kind == 'updates': self._update_result(*v)
+                elif kind == 'maintenance':
+                    self.maintenance = False
+                    self._write('Setup complete.\n' if not v else f'Setup needs attention (exit {v}). See details above.\n', 'ok' if not v else 'red')
+                    import importlib, toolchain
+                    importlib.invalidate_caches()
+                    toolchain._TOOL_CACHE.clear()
+                    toolchain._VULKAN_CACHE = None
+                    self._recheck_doctor()
         except queue.Empty: pass
         self.after(80, self._pump)
 
@@ -889,7 +1272,11 @@ class App(tk.Tk):
 
     def _event(self, ev):
         e = ev.get('ev')
-        if e == 'stage':
+        if e == 'game':
+            for field in ('name', 'title_id', 'version', 'build'):
+                if ev.get(field): self.current[field] = ev[field]
+            if ev.get('icon'): self.current['cover'] = ev['icon']
+        elif e == 'stage':
             k, self.n = ev.get('k', 0), max(ev.get('n', 1), 1); self.k = k
             self.btn.set('running', self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
         elif e == 'step':
@@ -906,11 +1293,15 @@ class App(tk.Tk):
             self.status.configure(text='   ·   '.join(parts))
         elif e == 'stage_end':
             ok = ev.get('ok', True)
+            self.stages.append(dict(name=ev.get('name', ''), seconds=float(ev.get('elapsed') or 0),
+                                    reused='reused' in (ev.get('summary') or ''), ok=ok))
             self._write(f'{"✓" if ok else "✗"}  {ev.get("name", "")}', 'ok' if ok else 'red')
             self._write(f'   {ev.get("elapsed", 0):.0f} s' + (f' · {ev["summary"]}' if ev.get('summary') else '') + '\n', 'dim')
             self.btn.set('running', frac=ev.get('k', 0) / self.n)
         elif e == 'say':
             msg = ev.get('msg', '')
+            if msg.startswith('work folder (') and '): ' in msg:
+                self.current['build'] = msg.split('): ', 1)[1]
             m = re.search(r'done: (.+?\.ipa)\b', msg)
             if m: self.out_ipa = m.group(1)
             cap = parse_capture_ipa(msg)
@@ -921,7 +1312,22 @@ class App(tk.Tk):
     def _done(self, rc):
         self.proc = None; self.cancel.pack_forget()
         took = time.time() - self.started
-        if rc == 0 and self.out_ipa:
+        capture = self.cap_info and Path(self.cap_info[0]).is_file()
+        status = ('Cancelled' if self.cancelled else 'Ready' if rc == 0 and self.out_ipa
+                  else 'Capture' if capture else 'Failed')
+        output = self.out_ipa if status == 'Ready' else self.cap_info[0] if status == 'Capture' else ''
+        if status == 'Failed':
+            self.current['error'] = self.warn[-1][:500] if self.warn else f'Builder exit {rc}. Check the stage logs.'
+        try:
+            self.library.finish(self.current, status, took, self.stages, output, self.queued_job)
+        except OSError as exc:
+            self.running_queue = False
+            messagebox.showerror('Build history', str(exc))
+        self.live.configure(text=f'{self.current["name"]}   ·   {status}   ·   {duration(took)}')
+        self.current, self.queued_job = None, False
+        self._queue_label()
+        if self.running_queue: self.after_idle(self._next)
+        if status == 'Ready':
             self.btn.set('done', 'Build again'); self.btn.frac = 0
             self.status.configure(text=f'Finished in {int(took) // 60}:{int(took) % 60:02d}' + (f'   ·   {len(self.warn)} warning(s), see details' if self.warn else ''),
                                   fg=MUTED)
@@ -934,7 +1340,7 @@ class App(tk.Tk):
             self.result.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nIPA ready  →  {self.out_ipa}\n', 'ok')
             self.after_idle(self._fit_all)
-        elif self.cap_info and Path(self.cap_info[0]).is_file():
+        elif status == 'Capture':
             cap_ipa, dev_dir, dst_dir = self.cap_info
             self._refresh()
             self.status.configure(text=f'Capture IPA ready in {int(took) // 60}:{int(took) % 60:02d} — capture shaders on your iPhone, then press Build IPA again', fg=PINK_HI)
@@ -989,6 +1395,8 @@ class App(tk.Tk):
         self.log.configure(state='normal'); self.log.delete('1.0', 'end'); self.log.configure(state='disabled')
 
     def _close(self):
+        if self.maintenance:
+            messagebox.showinfo('Setup running', 'Let setup finish before closing the builder.'); return
         if self.proc and self.proc.poll() is None:
             if not messagebox.askyesno('Build running', 'Stop the build and close?'): return
             self._cancel()

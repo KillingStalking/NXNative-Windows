@@ -1,7 +1,7 @@
 # nxnative
 
 > **Windows & Linux fork (no Mac or Xcode required):** Build unsigned iOS IPAs from your Nintendo Switch / Switch 2 game dumps directly on Windows 10/11 (GUI via [Build-IPA-GUI.bat](Build-IPA-GUI.bat) or CLI via `win/build_ipa_windows.py`) or Linux.
-> - **Getting started (step-by-step):** [win/TUTORIAL.md](win/TUTORIAL.md)
+> - Run [Windows setup](Setup-Windows.bat) and follow the [walkthrough](win/TUTORIAL.md) for Apple tools, the game library and batch builds.
 > - **Technical overview & prerequisites:** [win/README.md](win/README.md)
 > - **Linux guide:** [win/LINUX.md](win/LINUX.md)
 

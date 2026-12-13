@@ -843,6 +843,10 @@ def main():
         shutil.copy2(vdir / 'env.txt', dst_var / 'env.txt')
         shutil.copytree(vdir / 'romfs', dst_var / 'romfs', dirs_exist_ok=True)
 
+    if env.get('NXW_ACHIEVEMENTS') == '0':
+        with (dmres / 'env.txt').open('a', encoding='utf-8') as fp:
+            fp.write('\nDM_ACHIEVEMENTS=0\n')
+
     # Shared fonts (make_shared_fonts.py: all 6 Switch shared font stand-ins, cached across builds)
     font = tc.std_font() or die('no standard font: set STD_FONT to a TTF with broad Unicode coverage')
     lfont = tc.letter_font() or die('no bold TTF for the button icons: set LETTER_FONT')

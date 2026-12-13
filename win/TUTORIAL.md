@@ -10,23 +10,26 @@ This guide walks you through building an unsigned `.ipa` on a regular Windows PC
 
 ## 1. Install the Tools (One-Time Setup)
 
-Open **PowerShell** (Start menu → type `PowerShell` → Enter) and run:
+Extract the Windows ZIP into a writable folder such as `C:\nxnative`, or use your checkout. Double-click **Setup-Windows.bat**. Confirm the WinGet agreements to install missing tools and Python packages, prepare the native helpers and check your setup. The first run will report missing Apple downloads until you complete the steps below. You can repeat setup or click **Install missing** in the GUI tool check.
+
+To preview the steps with Python 3.14 installed, run `py -3.14 scripts/setup_windows.py --arm32`. To install the dependencies manually, use PowerShell with Python 3.14 and WinGet.
 
 ```powershell
 winget install --id LLVM.LLVM -e
 winget install --id Microsoft.DotNet.SDK.10 -e
 winget install --id KhronosGroup.VulkanSDK -e
 winget install --id Meta.Zstandard -e
-python -m pip install lz4 capstone fonttools pillow
+py -3.14 -m pip install lz4 capstone fonttools pillow zbic unicorn
+py -3.14 win/build_ipa_windows.py --prepare-tools
 ```
 
-Python 3.10 or newer must already be installed (from [python.org](https://www.python.org/)). Two Apple tools require signing in with a free Apple ID at [developer.apple.com/download](https://developer.apple.com/download/):
+Download two Apple tools separately with a free Apple ID at [developer.apple.com/download](https://developer.apple.com/download/).
 
 1. **Metal Developer Tools for Windows.** Install it and note its installation folder (for example, `C:\Program Files\Metal Developer Tools`).
 2. **Xcode 26 or 27** (`.xip` file). Extract the iPhoneOS SDK from it once (takes about 1–2 minutes):
    ```powershell
    cd C:\nxnative
-   python win\sdk\extract_xip.py C:\path\to\Xcode_27.1.xip
+   py -3.14 win\sdk\extract_xip.py C:\path\to\Xcode_27.1.xip
    ```
 
 If any tool is not auto-detected, copy `win\toolchain.example.json` to `win\toolchain.json` and update its paths.
@@ -37,7 +40,7 @@ Always run commands from the repository folder:
 
 ```powershell
 cd C:\nxnative
-python win\doctor.py
+py -3.14 win\doctor.py
 ```
 
 Every line should show `[ok ]`, ending with `everything a build needs is there`. If anything is marked `MISSING`, the `get it:` line below it explains how to install it.
@@ -78,7 +81,17 @@ The GUI defaults to:
 
 Full logs are visible under *Details*.
 
-If a folder contains multiple games, the GUI isolates the selected files into a `<TitleID>_nxw` subfolder using hard links, which takes no extra disk space.
+If a folder contains multiple games, the GUI gives each selection a separate folder ending in `_nxw`. Where hard links are unavailable, it copies the selected files and reuses unchanged copies. These copies need extra disk space.
+
+### Library and batch builds
+
+1. Select one game and its updates. In **Advanced**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
+2. Open **Library** to search by name or title ID, see the version and build status, and load saved options. The cover comes from a custom icon, an extracted icon or a local `cover.jpg`, `cover.png` or `icon.jpg`. Ctrl-click multiple games and click **Add to queue** to batch them.
+3. Open **Queue** and choose **Run queue**. Each job keeps the options it had when added. Remove and add it again to change them. Missing inputs pause the queue. Failed builds and capture IPAs are recorded before the next game starts. **Pause after current** finishes the active job. Cancelling stops it and leaves the remaining jobs waiting.
+4. **History** shows results, the slowest stages, and shortcuts to the IPA and logs. Estimated time remaining uses up to three recent successful builds of the same selection.
+5. **Cache** lists disposable compiler files by size. Select groups and confirm to reclaim space. Extracted game files, IPAs, saves and SDKs stay in place.
+
+**Updates** checks the Windows fork. Turn off startup checks in the tool check window. Updates require a manual download. For a release, compare `Get-FileHash .\NXNative-win-v2.0.0.zip` with the matching `.sha256` file, substituting the downloaded version. Extract into a fresh folder and run setup there. The library persists under `%LOCALAPPDATA%\NXNative`.
 
 ### Command line
 
