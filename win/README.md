@@ -1,9 +1,8 @@
-# nxnative on Windows
+# NXNative Windows technical guide
 
-This folder builds the same IPA as `scripts/build_ipa_from_nsp.py` on a Windows 10/11 PC, with no Mac or Xcode.
-The pipeline itself is unchanged: the upstream script runs as-is. Only the steps that call macOS tools are replaced, at the subprocess boundary.
+New here? Start with [your first IPA on Windows](TUTORIAL.md) or the [Linux guide](LINUX.md).
 
-Status: **builds playable unsigned iOS IPAs on Windows 10/11 and Linux** (see [TUTORIAL.md](TUTORIAL.md) for the Windows walkthrough and [LINUX.md](LINUX.md) for Linux). The player-facing guide is the repository's [README.md](../README.md).
+The Windows builder runs the upstream packing script with Windows tools in place of its macOS build commands. It extracts the iPhoneOS SDK from an Xcode archive on Windows. The desktop Xcode app and a Mac are unnecessary for the standard build.
 
 Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (`metal 32023.850`) and the iPhoneOS 27.1 SDK from `Xcode_27.1.xip`:
 

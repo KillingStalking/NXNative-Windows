@@ -1,12 +1,10 @@
-name: Game request or bring-up report
-description: Ask for a game, or report how far a game without a profile gets
+name: Game compatibility
+description: Request a game profile or share how far a game gets on your device.
 body:
   - type: markdown
     attributes:
       value: |
-        A game without a profile can be tried as it is: run `scripts/build_ipa_from_nsp.py` on its NSP folder. It writes a survey of the game
-        (`<title ID>_survey/survey.md`), a provisional profile and a best-effort build ([Port another game](https://github.com/seedds/nxnative/blob/main/docs/development.md#port-another-game)).
-        The survey tells whoever picks the game up most of what they need. Never attach game files, keys or anything extracted from a game.
+        Check the [games table](https://github.com/chillsam0/NXNative-Windows/blob/main/dm/games/README.md#games) for a tested version. If you have tried the game, include the Windows builder release and your results. Never attach keys, IPAs, games or extracted data.
   - type: input
     id: game
     attributes:
@@ -25,7 +23,7 @@ body:
     id: survey
     attributes:
       label: Survey and what happened
-      description: Attach `survey.md` if you ran the NSP script, and say how far the game got (it boots, shows a title, crashes at ..., draws wrong). Attach the log of a run if there was one.
+      description: Describe the last working step and the first error. Remove personal paths from any log excerpts.
     validations:
       required: false
   - type: input

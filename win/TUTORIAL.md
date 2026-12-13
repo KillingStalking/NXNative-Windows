@@ -1,162 +1,110 @@
-# Tutorial: Build an IPA from NSP/XCI on Windows
+# Your first IPA on Windows
 
-This guide walks you through building an unsigned `.ipa` on a regular Windows PC and sideloading it onto your iPhone or iPad—no Mac or Xcode required.
+An IPA is an app package for iPhone or iPad. NXNative Windows builds it on your PC. A sideloading tool signs it and installs it on your device.
 
-## 0. Requirements
+[Setup](#setup) · [Apple tools](#apple-tools) · [Build](#build-your-game) · [Install](#install-on-your-device) · [Troubleshooting](#troubleshooting) · [Updating](#updating)
 
-- **PC:** Windows 10/11 64-bit, with free disk space of roughly 2× the NSP size + 10 GB.
-- **iPhone / iPad:** iOS / iPadOS 26 or later, with an **A17 Pro or newer** chip (iPhone 15 Pro and newer) or an **M1 or newer** iPad. *(Older chips without BC texture support may still run some games via automatic ASTC conversion, subject to RAM limits.)*
-- **Your own files:** A game dump (NSP/XCI, plus updates and DLC if applicable) and your own `prod.keys`.
+## Setup
 
-## 1. Install the Tools (One-Time Setup)
+1. Check the [PC and device requirements](../README.md#before-you-start) and look up your [game and update version](../dm/games/README.md#games). Open the game’s note to see which devices have been tested.
+2. Open the [latest Windows release](https://github.com/chillsam0/NXNative-Windows/releases/latest). Under **Assets**, download the ZIP beginning with `NXNative-win-`. The `.sha256` file is a checksum.
+3. Right-click the ZIP, choose **Extract All** and open the extracted folder. Keep your games in a separate location such as `C:\Games`.
+4. Double-click **Setup-Windows.bat**. Review the WinGet prompt and press **Y** to install missing dependencies. If Windows requests a restart, run setup again afterward.
 
-Extract the Windows ZIP into a writable folder such as `C:\nxnative`, or use your checkout. Double-click **Setup-Windows.bat**. Confirm the WinGet agreements to install missing tools and Python packages, prepare the native helpers and check your setup. The first run will report missing Apple downloads until you complete the steps below. You can repeat setup or click **Install missing** in the GUI tool check.
+**Setup stopped at the Apple downloads?** That’s expected on a new PC. Complete the next section. If a different tool failed, read the first error in the setup window.
 
-To preview the steps with Python 3.14 installed, run `py -3.14 scripts/setup_windows.py --arm32`. To install the dependencies manually, use PowerShell with Python 3.14 and WinGet.
+## Apple tools
 
-```powershell
-winget install --id LLVM.LLVM -e
-winget install --id Microsoft.DotNet.SDK.10 -e
-winget install --id KhronosGroup.VulkanSDK -e
-winget install --id Meta.Zstandard -e
-py -3.14 -m pip install lz4 capstone fonttools pillow zbic unicorn
-py -3.14 win/build_ipa_windows.py --prepare-tools
-```
+Sign in to [Apple Developer Downloads](https://developer.apple.com/download/all/) with your Apple Account. You need two downloads.
 
-Download two Apple tools separately with a free Apple ID at [developer.apple.com/download](https://developer.apple.com/download/).
+| Download | What to do on Windows |
+| --- | --- |
+| [Metal Developer Tools for Windows](https://developer.apple.com/download/all/?q=Metal%20Developer%20Tools%20for%20Windows) | Install the Windows package. It compiles the graphics shaders. |
+| [Xcode 26 or 27](https://developer.apple.com/download/all/?q=Xcode) | Save the full `.xip` file. Leave it unopened. The builder extracts the iPhoneOS SDK from it. |
 
-1. **Metal Developer Tools for Windows.** Install it and note its installation folder (for example, `C:\Program Files\Metal Developer Tools`).
-2. **Xcode 26 or 27** (`.xip` file). Extract the iPhoneOS SDK from it once (takes about 1–2 minutes):
-   ```powershell
-   cd C:\nxnative
-   py -3.14 win\sdk\extract_xip.py C:\path\to\Xcode_27.1.xip
-   ```
+1. Double-click **Build-IPA-GUI.bat**. Click the tool status in the upper-right corner, which may say **2 tools missing**.
+2. Click **Extract Xcode.xip…**, select your downloaded archive and let extraction finish. Follow progress under **Details**.
+3. Open the tool status again and click **Re-check**. **All tools ready** means you can build. If you see `[MISS]`, follow the instruction under that tool. `[opt ]` marks an optional dependency.
 
-If any tool is not auto-detected, copy `win\toolchain.example.json` to `win\toolchain.json` and update its paths.
+## Build your game
 
-## 2. Verify Your Setup
+![The Windows builder with All tools ready, the drop area, Browse for keys and the two package options](builder.png)
 
-Always run commands from the repository folder:
+| Game files | What to select |
+| --- | --- |
+| Switch NSP or XCI | Put one base game, its update and any DLC together. Drop the files onto **Game files**, then click **Browse** to select your own `prod.keys`. |
+| Switch 2 NUP | Drop a single `.nup` file onto **Game files**. Skip the keys picker. |
+| Compressed NSZ or XCZ | Install the optional `nsz` tool first with `py -3.14 -m pip install nsz`. Select the files and your keys as for NSP or XCI. |
 
-```powershell
-cd C:\nxnative
-py -3.14 win\doctor.py
-```
+Keep **Single IPA** selected for your first build. Scroll down and click **Build IPA**. The first run extracts the game and compiles shaders, so it usually takes longer than a rebuild. **Details** shows the current step.
 
-Every line should show `[ok ]`, ending with `everything a build needs is there`. If anything is marked `MISSING`, the `get it:` line below it explains how to install it.
+Click **Show in folder** when the build finishes. The `.ipa` is usually beside the game files. Keep the `<TitleID>_build` folder for faster rebuilds. If you received a `-capture.ipa`, follow [shader capture](#shader-capture) first.
 
-## 3. Prepare Your Game Folder
+## Install on your device
 
-Use **one folder per game** containing:
+1. Connect the iPhone or iPad to your PC. Open a sideloading tool such as [Sideloadly](https://sideloadly.io/) and select your device.
+2. Drag the finished `.ipa` into Sideloadly. Enable **Increased Memory Limit** if available and follow its signing and installation prompts.
+3. If prompted on the device, enable **Developer Mode** in **Settings → Privacy & Security** and trust your signing account under **Settings → General → VPN & Device Management**.
+4. Open the installed app and tap **Play**. For a split build, first [transfer the data folder](#large-games).
 
-- Base game NSP or XCI (required)
-- Update and DLC NSPs (optional; the newest update in the folder is used automatically)
-- `prod.keys` (can also live in another folder)
+## Troubleshooting
 
-Example:
+| What you see | First thing to try |
+| --- | --- |
+| Setup cannot find WinGet | Install or update **App Installer** in the Microsoft Store, then reopen setup. |
+| A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json` and edit the relevant paths. |
+| Build stopped | Open **History**, select the failed job and click **Show logs**. Check the first `[RED]` line. Stage logs are in `<TitleID>_build\logs\`. |
+| A game version warning | Compare your installed update with the [games table](../dm/games/README.md#games). Untested builds may miss fixes. |
+| The IPA is too big to install | Rebuild with [App + data folder](#large-games). |
+| The app closes on launch | In **Files → On My iPhone/iPad → the game**, check `log.txt` and `log.prev.txt`. Try a build with mods disabled. |
 
-```text
-C:\Games\Balatro\
-  Balatro [0100CD801CE5E000][v0].nsp
-  Balatro [0100CD801CE5E800][v851968].nsp     <- update 1.1.3, the upstream-tested version (recommended)
-  prod.keys
-```
+Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Windows/issues/new/choose) with your version and the relevant error. Remove personal paths. Never upload keys, games, extracted data or IPAs.
 
-## 4. Build the IPA
+## Updating
 
-### Easy way: GUI
+**Updates** checks the Windows fork at startup and on demand. A release checks for a newer stable Windows version. A Git checkout checks for new commits on the fork’s main branch. Both ask before opening a browser. Installation is manual.
 
-Double-click **`Build-IPA-GUI.bat`** in the repository root (`C:\nxnative`). Then:
+1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.0.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
+2. Close the builder, extract the new ZIP into a fresh folder and run **Setup-Windows.bat** there. Keep your previous folder until the new tool check passes. If the SDK lives in the previous folder, extract it again or point the new tool configuration to it.
+3. Open **Build-IPA-GUI.bat** in the new folder. Your library and preferences live in `%LOCALAPPDATA%\NXNative`. Leave game folders in place so saved paths still work.
 
-1. **Game files:** Click the dashed box to pick the NSP/XCI files (base, update, DLC for one game), or click *Choose folder*.
-2. **prod.keys:** Click *Browse*.
-3. Click **Build IPA**. The button turns into a progress bar. Once finished, a green card displays the IPA path with a *Show in folder* button.
+## Library and batch builds
 
-The GUI defaults to:
-
-- App name = game title
-- Bundle ID = `org.nxnativewindows.<title ID>`
-- Language = game default
-- Output location = next to the game files (can be changed with *Change*)
-
-Full logs are visible under *Details*.
-
-If a folder contains multiple games, the GUI gives each selection a separate folder ending in `_nxw`. Where hard links are unavailable, it copies the selected files and reuses unchanged copies. These copies need extra disk space.
-
-### Library and batch builds
-
-1. Select one game and its updates. In **Advanced**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
+1. Select one game and its updates. In **Advanced options**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
 2. Open **Library** to search by name or title ID, see the version and build status, and load saved options. The cover comes from a custom icon, an extracted icon or a local `cover.jpg`, `cover.png` or `icon.jpg`. Ctrl-click multiple games and click **Add to queue** to batch them.
 3. Open **Queue** and choose **Run queue**. Each job keeps the options it had when added. Remove and add it again to change them. Missing inputs pause the queue. Failed builds and capture IPAs are recorded before the next game starts. **Pause after current** finishes the active job. Cancelling stops it and leaves the remaining jobs waiting.
 4. **History** shows results, the slowest stages, and shortcuts to the IPA and logs. Estimated time remaining uses up to three recent successful builds of the same selection.
 5. **Cache** lists disposable compiler files by size. Select groups and confirm to reclaim space. Extracted game files, IPAs, saves and SDKs stay in place.
 
-**Updates** checks the Windows fork. Turn off startup checks in the tool check window. Updates require a manual download. For a release, compare `Get-FileHash .\NXNative-win-v2.0.0.zip` with the matching `.sha256` file, substituting the downloaded version. Extract into a fresh folder and run setup there. The library persists under `%LOCALAPPDATA%\NXNative`.
+## Large games
 
-### Command line
+Choose **App + data folder** in the **Package** section, then rebuild. You get a small IPA and a separate `<GameName>-data` folder.
 
-```powershell
-cd C:\nxnative
-python win\build_ipa_windows.py "C:\Games\Balatro" -k "C:\Games\Balatro\prod.keys"
-```
+1. Sideload the small IPA and launch the app once. The **Game data needed** screen shows the expected folder.
+2. Use **Apple Devices → Files** on Windows to copy the entire data folder into the app’s Documents. You can also copy the folder into the app’s directory under **On My iPhone/iPad** in Files.
+3. Tap **Check again** after the transfer. When the data is found, close the app and reopen it.
 
-Build stages:
+<details>
+<summary>Transfer as a ZIP instead</summary>
 
-1. Build `nx_extract`
-2. Extract NSP/XCI
-3. Rewrite game modules
-4. Translate & compile shaders
-5. Build the iOS app (`clang` + `ld64.lld`)
-6. Pack the IPA
+Create an uncompressed ZIP of the data folder with 7-Zip’s **Store** setting. Transfer it to your device and tap **Import ZIP…** on the **Game data needed** screen. Allow room for both the ZIP and its extracted contents. After the import finishes, close and reopen the app.
 
-The finished file appears in the game folder (for example, `C:\Games\Balatro\Balatro.ipa`). The `<TitleID>_build\` work folder is cached to speed up subsequent builds, and per-stage logs are saved in `<TitleID>_build\logs\`.
+</details>
 
-Useful options (run with `-h` to see all):
+## Shader capture
 
-| Option | Description |
-|---|---|
-| `-o D:\out\Game.ipa` | Custom output path for the IPA |
-| `--app-name "Name"` | App name shown on the Home Screen |
-| `-l ja` | Game language |
-| `--no-show-fps` | Disable the FPS overlay |
+Some games generate graphics shaders while running. If the builder creates a capture IPA, follow its on-screen instructions.
 
-## 4b. Split Mode: Small IPA + Data Folder
+1. Sideload the `-capture.ipa` and let it run to the title screen. The screen may stay blank during capture.
+2. Open the capture app’s folder in **Files**. Copy `glslc_capture` or `vk_capture` to the Windows folder named in the builder.
+3. Click **Build IPA** again to make the playable package.
 
-Choose **03 Package → App + data folder** in the GUI, or pass `--split-data` on the command line. In the same card you can toggle **Increased Memory Limit On / Off** (default On; pass `--no-entitlements` on the CLI to disable). This produces two items:
+## Advanced options
 
-- `<GameName>.ipa`: App binary only (tens of MB), so signing and installing in Sideloadly takes just seconds.
-- `<GameName>-data\`: Contains `romfs`, `msl` (shaders), and `aoc` (DLC), created via hard links so it uses no extra disk space on your PC.
+<details>
+<summary>Mods and achievements</summary>
 
-How to install on iPhone / iPad:
-
-1. Install `<GameName>.ipa` with Sideloadly as usual (Step 5).
-2. Launch the app once. A **Game data needed** screen appears showing the folder name, size, and instructions.
-3. Copy the entire `<GameName>-data` folder into the app's Documents folder:
-   - **From Windows:** Open the **Apple Devices** app (or iTunes), select your device → **Files** → the app name → drag `<GameName>-data` into it.
-   - **On iPhone / iPad:** Open the **Files** app → *On My iPhone/iPad* → the app name, and paste the folder from a USB drive, network share, or iCloud Drive.
-4. Wait for the copy to finish (large games like TotK can take 10–30 minutes), then tap **Check again**. Once it shows "Found", force-close the app from the app switcher and relaunch it.
-5. The launcher opens. Tap **Play**.
-
-**Easiest method: Import ZIP.** On your PC, pack the data folder into an uncompressed ZIP using 7-Zip (*Store* level for speed): `7z a -tzip -mx=0 <GameName>-data.zip <GameName>-data`. Transfer the ZIP to your device (Files, USB drive, or cloud). On the **Game data needed** screen, tap **Import ZIP…** and select it. The app extracts it directly into its Documents directory:
-
-- The progress bar shows GB copied, file count, and estimated time remaining, with a **Cancel** button.
-- On iOS/iPadOS 26+, extraction continues in the background with Live Activity progress on the Lock Screen and a "Game data imported" notification when done (allow notifications when prompted).
-- The ZIP is streamed in place, so you only need enough free space for the extracted data plus the ZIP itself (you can delete the ZIP afterward).
-- When finished, tap **Close the app** and relaunch it.
-
-You do not need to rename the folder—the app looks for `romfs` in Documents and in every immediate subfolder. When re-signing every 7 days, you only need to reinstall the small IPA; your data folder in Documents stays intact. Only re-copy the data folder after rebuilding the same game.
-
-## 4c. The Legend of Zelda: Tears of the Kingdom
-
-- **Version:** Use **1.4.3** (update `v720896`). Place the base XCI/NSP and the 1.4.3 update NSP in the same folder. The official profile targets 1.4.3; other versions do not receive the 60 fps and render scale patches.
-- **Split mode is strongly recommended.** Game data is ~17 GB, so a single monolithic IPA takes a very long time to sign and install.
-- **Free space on device:** At least ~25 GB (game data plus shader cache and saves).
-- **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
-- **Slow first launch:** "Preparing shaders" on first launch is normal—wait for it to complete without closing the app.
-- **Automatic memory saving:** On A16 and older, BC textures are converted to ASTC 4×4 (¼ the memory of RGBA8). The memory guard lowers the cap to 30 fps below 600 MB free and trims caches below 300 MB (HUD displays `GUARD`). On 6 GB devices, *Metal 4 pipelines* and *Pipeline prebuild* are off by default so there is no long "Preparing pipelines" wait, and shader compilation runs in the background.
-- **If it crashes:** Retrieve `log.txt` and `log.prev.txt` from Files → *On My iPhone/iPad* → the TotK app folder.
-
-## 4d. Mods (Performance Patches, Textures, etc.)
+In **Advanced options**, select a mods folder or let the builder find `mods` beside your game. Use **Apply mods** and **Enable achievements** to set your preferences. **View catalog** shows bundled achievements when available. Choose **Save to library** to keep those settings.
 
 Windows builds support standard emulator (Yuzu/Ryujinx/Eden) and Atmosphère mod layouts. Create a `mods` folder next to your game files, with one subfolder per mod:
 
@@ -173,38 +121,47 @@ C:\Games\TotK\
 - Match your mods to your exact game version (e.g., 1.4.2 mods will not work on 1.4.3).
 - After adding or removing mods, rebuild and reinstall the IPA. If a mod modifies `romfs`, also re-copy the data folder or ZIP.
 
-## 5. Sideload onto iPhone / iPad
+</details>
 
-1. Install **Sideloadly** ([sideloadly.io](https://sideloadly.io/)) on Windows. If prompted, install the Apple-website versions of iTunes and iCloud (not the Microsoft Store versions).
-2. Connect your iPhone/iPad, open Sideloadly, drag the `.ipa` file into the window, enter your Apple ID, and click **Start**.
-3. Under **Advanced options**, enable *Increased Memory Limit* if available (required for large games).
-4. On your device, enable *Settings → Privacy & Security → Developer Mode* and restart. Then go to *Settings → General → VPN & Device Management* and trust your Apple ID.
-5. Open the app. The settings launcher appears—tap **Play**.
+<details>
+<summary>Large-game example · Tears of the Kingdom</summary>
 
-With a free Apple ID, apps must be re-signed every 7 days.
+- **Version:** Use **1.4.3** (update `v720896`). Place the base XCI/NSP and the 1.4.3 update NSP in the same folder. The official profile targets 1.4.3; other versions do not receive the 60 fps and render scale patches.
+- **Split mode is strongly recommended.** Game data is ~17 GB, so a single monolithic IPA takes a very long time to sign and install.
+- **Free space on device:** At least ~25 GB (game data plus shader cache and saves).
+- **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
+- **Slow first launch:** "Preparing shaders" on first launch is normal—wait for it to complete without closing the app.
+- **Automatic memory saving:** On A16 and older, BC textures are converted to ASTC 4×4 (¼ the memory of RGBA8). The memory guard lowers the cap to 30 fps below 600 MB free and trims caches below 300 MB (HUD displays `GUARD`). On 6 GB devices, *Metal 4 pipelines* and *Pipeline prebuild* are off by default so there is no long "Preparing pipelines" wait, and shader compilation runs in the background.
+- **If it crashes:** Retrieve `log.txt` and `log.prev.txt` from Files → *On My iPhone/iPad* → the TotK app folder.
 
-## 6. Troubleshooting
+</details>
 
-- **Build fails:** The `[RED] ...` error line and the last 40 lines of the log are printed. Full logs are in `<TitleID>_build\logs\`.
-- **App crashes on iPhone/iPad:** Open the **Files** app → *On My iPhone/iPad → \<GameName\>* and inspect `log.txt`.
-- **"this IPA uses vX, which game profile ... was not brought up on":** That game version has not been tested upstream. Use the update version listed in the upstream README (for example, Balatro 1.1.3).
-- **Games that need a Mac:** The build stops with a message mentioning the Mac host for games that require runtime shader capture. LÖVE games such as Balatro are *not* affected—their shaders are assembled offline on Windows by `win\love_shaders.py`.
+<details>
+<summary>PowerShell setup and command-line builds</summary>
 
-## 6b. Games with Runtime Shaders (Portal, Fire Emblem: Three Houses, Super Mario Galaxy)
-
-Some games compile shaders at runtime. Upstream captures them on a Mac; on Windows, you capture them directly on your iOS device:
-
-1. The first build stops with a message and creates `<GameName>-capture.ipa` in your game folder.
-2. Sideload that IPA, play until the title screen, and wait about one minute (the screen may stay black or blank because shaders are not built yet).
-3. Open **Files** → *On My iPhone/iPad* → `<GameName> (capture)` and copy the `glslc_capture` (or `vk_capture`) folder back to your game folder on Windows, next to the NSP files.
-4. Run the build again. It detects the capture folder, matches it against the profile table, and builds the playable IPA.
-
-Oodle/Unreal games (Octopath Traveler, Bayonetta 3, Pokémon Legends: Z-A, DRAGON QUEST XI S, etc.) do not need this step: their decoders run locally via the built-in ARM64 emulator on your PC.
-
-## 7. Updating the Repository
+Open PowerShell in the extracted folder. With Python 3.14 installed, preview the setup commands before applying them.
 
 ```powershell
-cd C:\nxnative
-git fetch upstream
-git merge upstream/main
+py -3.14 scripts/setup_windows.py --arm32
+py -3.14 scripts/setup_windows.py --arm32 --apply
 ```
+
+Install the Apple tools as described [above](#apple-tools). Substitute your own paths in these commands.
+
+```powershell
+py -3.14 win/sdk/extract_xip.py "C:\Downloads\Xcode_27.1.xip"
+py -3.14 win/doctor.py
+py -3.14 win/build_ipa_windows.py "C:\Games\Example" -k "C:\Keys\prod.keys"
+```
+
+| Option | Description |
+|---|---|
+| `-o D:\out\Game.ipa` | Custom output path for the IPA |
+| `--app-name "Name"` | App name shown on the Home Screen |
+| `-l ja` | Game language |
+| `--no-show-fps` | Disable the FPS overlay |
+| `--romfs separate` | Small IPA plus a separate data folder |
+
+See the [technical guide](README.md#prerequisites) for individual dependencies and custom tool paths.
+
+</details>

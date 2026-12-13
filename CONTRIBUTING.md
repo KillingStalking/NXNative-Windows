@@ -1,18 +1,18 @@
-# Contributing
+# Contributing to NXNative Windows
 
-Issues and pull requests are welcome. This page says how a change gets in; what the code does and where things are is in [AGENTS.md](AGENTS.md) and [docs/development.md](docs/development.md).
+Use this fork for the Windows builder, setup tools and Windows-specific packaging. For changes to the shared engine, see the [upstream contribution guide](https://github.com/seedds/nxnative/blob/main/CONTRIBUTING.md).
 
 ## Reporting a problem
 
-Open an issue with the bug report form. It asks for what a problem is traced with: the nxnative commit, the shader chain version, the game's title ID and version, the device and OS, how the game was built and run, environment overrides, and the whole log of the run. [Playing](docs/playing.md) says where the iPhone app's log is; a Mac app writes `~/Library/Logs/nxnative/<title ID>.log`.
-
-`python3 scripts/bug_report.py <title ID | path to the .app | NSP folder>` collects most of this into one zip to attach: `report.md` with the game, commit, chain version, device, settings and the list of files, plus the Mac app's logs, the NSP script's logs under `<title ID>_build/logs` and recent crash reports. Add `--ios-log log.txt` for an iPhone log. It reads only text logs and settings, never game files or keys; it writes your home folder as `~` and drops lines that look like key material. Look at the zip before you attach it.
+Check the [troubleshooting guide](win/TUTORIAL.md#troubleshooting), then use the [issue forms](https://github.com/chillsam0/NXNative-Windows/issues/new/choose). Include your Windows version, release or commit, the steps you took and the first error. For a build failure, use **History → Show logs**. For a crash on a device, check `log.txt` under the app’s name in Files.
 
 ## Never game files or keys
 
 Never commit or attach game files, keys, title keys or anything extracted from a game: RomFS, code modules, shaders, dumps. Game files and their extractions stay in the game's NSP folder ([AGENTS.md](AGENTS.md)). Logs, screenshots, title IDs, build IDs and offsets are fine.
 
 ## Before you start
+
+Work from this fork’s main branch. For Windows changes, run `py -3.14 -m unittest discover -s win/tests -v` from the repository root. See the [technical guide](win/README.md#prerequisites) for build dependencies.
 
 - Read [AGENTS.md](AGENTS.md): it lists where to start for each kind of task, and the rules for profiles, per-build knowledge and the shader translation chain.
 - A crash, a hang or a wrong picture: search the [symptom index](docs/agents/symptoms.md) for the text in the log first.
@@ -34,13 +34,11 @@ Never commit or attach game files, keys, title keys or anything extracted from a
 
 - **Agree on the scope first.** Open an issue before writing a change that adds a platform or device class, adds a second implementation of an existing path (for example a rendering path for GPUs without Metal 4), or runs to more than about 1,000 lines. A large PR built on an older `main` can rarely be reviewed or merged, however well it was tested.
 - **One concern per PR.** A new front end, a platform baseline and one game's fixes are separate PRs, each on current `main`.
-- **Supported devices** are the ones [README.md](README.md) names: iOS / iPadOS 26 or later on an iPhone with an A17 Pro chip or later or an iPad with an M1 chip or later, and Macs with Apple silicon. Supporting older devices or Intel Macs is the maintainer's decision, so ask in an issue first: it would add code paths that every later change has to keep working and that few contributors can test.
+- Check the [device requirements](README.md#before-you-start) before proposing a change to the minimum supported device or OS.
 
 ## Graphical front ends
 
-An app that packs games, lists them or starts them (a build window, a game library) is a separate project that builds on nxnative, not a part of this repository. [NX2Apple](https://github.com/LNPANDY/NX2Apple) is one, and [README.md](README.md) points players to it. Such an app needs no changes here to work: the NSP script reports its stages as JSON lines (`--progress json`), a built Mac app or IPA carries the list of its game's settings (`dm/launcher.json`, from `dm/games/settings.tsv`), and the app takes those settings as environment switches or as saved choices in its preferences, which every start reads ([Front ends](docs/frontends.md)). When a front end needs more from nxnative (a new event, a field in the settings list), open an issue or a small PR for that piece.
-
-The settings screen inside the iPhone and iPad app and the settings window inside a Mac app are part of nxnative ([Settings](docs/settings.md)): they draw the same list and keep the same saved choices as any front end.
+The [Windows builder](win/gui.pyw) uses JSON progress events from the packing script. Keep the command line and GUI consistent when adding new options. For changes to shared events and game settings, see [Front ends](docs/frontends.md) and [Settings](docs/settings.md).
 
 ## How changes get in
 

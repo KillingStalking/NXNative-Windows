@@ -1,11 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: A graphical app to pack and play games
-    url: https://github.com/LNPANDY/NX2Apple
-    about: NX2Apple, a community project with a Mac app that packs your games, keeps a library and starts them with their settings. Graphical front ends are separate projects; please don't open an issue or PR for a new one here.
-  - name: Building, packing and playing
-    url: https://github.com/seedds/nxnative/blob/main/README.md
-    about: How to pack an IPA or a Mac app, where saves and logs are, and the known issues.
-  - name: Development, porting a game and debugging
-    url: https://github.com/seedds/nxnative/blob/main/docs/development.md
-    about: The internals, the script's options, building by hand, and how to port another game.
+  - name: Download NXNative Windows
+    url: https://github.com/chillsam0/NXNative-Windows/releases/latest
+    about: Get the Windows ZIP and its checksum.
+  - name: Setup and troubleshooting
+    url: https://github.com/chillsam0/NXNative-Windows/blob/main/win/TUTORIAL.md
+    about: Install the Apple tools, build your first IPA and find the logs.
+  - name: Game compatibility
+    url: https://github.com/chillsam0/NXNative-Windows/blob/main/dm/games/README.md#games
+    about: Check tested game versions and known limitations before filing a report.
