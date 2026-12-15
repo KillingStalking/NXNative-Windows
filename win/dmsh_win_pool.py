@@ -174,6 +174,7 @@ def _win_worker_init(init_pkl_path):
     remote = shader_cache.BufferedRemote.connect(init['serve_info'])
     dmsh_pch._headers.update(init['pch_headers'])
     dmsh_pch._frontends.update(init['pch_frontends'])
+    dmsh_pch._pch_flags.update(init.get('pch_flags', {}))
     ns = init['globals']
     ns.update(__file__=init['dmsh_build_path'], __name__='_dmsh_build_win_worker', STORE=remote)
     # spawn always uses this build's interpreter. The code lives only in
@@ -223,10 +224,13 @@ def _win_worker_fin(key, wb, job, err):
 
 
 class _WarmupFuture:
-    def __init__(self, futs):
+    def __init__(self, futs, blocking=True):
         self._futs = futs
+        self._blocking = blocking
 
     def result(self, timeout=None):
+        if not self._blocking:
+            return 0
         last = 0
         for f in self._futs:
             last = f.result(timeout=timeout)
@@ -241,12 +245,14 @@ class _WinSpawnPool:
         self._g = caller_globals
         self._real = None
         self._pkl_path = None
+        self._warmup = None
         # dmsh_build has already sized BATCH and the finishing pool. Its next
         # NJ controls how many .NET translators divide each batch. Four jobs
-        # per process spend more time loading the CLR than translating. Give
-        # each translator about 32 jobs while keeping Metal fully parallel.
+        # per process spend too much time loading the CLR, while a single
+        # translator stalls batch 0 on 8+ thread CPUs. Give each translator
+        # ~16 jobs (2-4 parallel translators) while keeping Metal fully parallel.
         self._jobs = caller_globals['NJ']
-        caller_globals['NJ'] = max(1, self._jobs // 8)
+        caller_globals['NJ'] = max(1, min(4, self._jobs // 4))
 
     def _ensure_started(self):
         if self._real is not None:
@@ -272,6 +278,7 @@ class _WinSpawnPool:
             'old_image': {k: str(v) for k, v in g.get('OLD_IMAGE', {}).items()},
             'pch_headers': dict(dmsh_pch._headers),
             'pch_frontends': dict(dmsh_pch._frontends),
+            'pch_flags': dict(dmsh_pch._pch_flags),
         }
         self._pkl_path = os.path.join(g['w'], '_win_worker_init.pkl')
         with open(self._pkl_path, 'wb') as f:
@@ -297,8 +304,11 @@ class _WinSpawnPool:
     def submit(self, fn, *args, **kwargs):
         self._ensure_started()
         if fn is int and not args and not kwargs:
-            # Warm up all worker processes in parallel right after PCH creation
-            return _WarmupFuture([self._submit_safe(_win_worker_noop) for _ in range(self._max_workers)])
+            # Spawn all worker processes now without blocking batch 0 translation:
+            # Windows uses spawn (not fork) and Served is already listening, so
+            # workers initialize in parallel while dmsh_xlate runs on batch 0.
+            self._warmup = [self._submit_safe(_win_worker_noop) for _ in range(self._max_workers)]
+            return _WarmupFuture(self._warmup, blocking=False)
         if getattr(fn, '__name__', None) == 'fin_worker':
             return self._submit_safe(_win_worker_fin, *args)
         return self._submit_safe(fn, *args, **kwargs)

@@ -77,10 +77,19 @@ class Cache:
         """msl → lib for target: a clone of the library that the same source compiled to before, or a compile (then kept). Raises CalledProcessError as the compile does"""
         p = self.path(target, open(msl, 'rb').read())
         if self.store.to_file(p, lib): self.count((target, 'reused')); return
-        tmp = f'{lib}.tmp-{os.getpid()}-{threading.get_ident()}'
-        self._compile(target, msl, tmp)
-        os.replace(tmp, lib)
-        self.store.put_file(p, lib); self.count((target, 'compiled'))
+        acquire = getattr(self.store, 'inflight_acquire', None)
+        release = getattr(self.store, 'inflight_release', None)
+        while acquire is not None:
+            if acquire(p): break
+            if self.store.to_file(p, lib): self.count((target, 'reused')); return
+        try:
+            if acquire is not None and self.store.to_file(p, lib): self.count((target, 'reused')); return
+            tmp = f'{lib}.tmp-{os.getpid()}-{threading.get_ident()}'
+            self._compile(target, msl, tmp)
+            os.replace(tmp, lib)
+            self.store.put_file(p, lib); self.count((target, 'compiled'))
+        finally:
+            if release is not None: release(p)
 
     def compile_split(self, target, msl, libs, split):
         """msl → the libraries libs cut from its one compile, split(the library's bytes) → their bytes, in order: clones of what the same source gave before, or a compile (then the pieces
@@ -88,27 +97,36 @@ class Cache:
         one source always splits the same way. Raises CalledProcessError as the compile does, and what split raises"""
         p = self.path(target, open(msl, 'rb').read())
         paths = [p] + [f'{p[:-len(".metallib")]}_x{i if i > 1 else ""}.metallib' for i in range(1, len(libs))]
-        if restore_group := getattr(self.store, 'restore_group', None):
-            restored = restore_group(paths, libs)
-        else:
-            restored = all(self.store.has(x) for x in paths) and all(self.store.to_file(src, dst) for src, dst in zip(paths, libs))
-        if restored:
+        def try_restore():
+            if restore_group := getattr(self.store, 'restore_group', None):
+                return restore_group(paths, libs)
+            return all(self.store.has(x) for x in paths) and all(self.store.to_file(src, dst) for src, dst in zip(paths, libs))
+        if try_restore():
             self.count((target, 'reused')); return
-        whole = f'{libs[0]}.tmp-{os.getpid()}-{threading.get_ident()}'
-        self._compile(target, msl, whole)
+        acquire = getattr(self.store, 'inflight_acquire', None)
+        release = getattr(self.store, 'inflight_release', None)
+        while acquire is not None:
+            if acquire(p): break
+            if try_restore(): self.count((target, 'reused')); return
         try:
-            with open(whole, 'rb') as f: pieces = split(f.read())
-        finally: os.unlink(whole)
-        if len(pieces) != len(libs): raise ValueError(f'the split gave {len(pieces)} libraries, not {len(libs)}')
-        for lib, data in zip(libs, pieces):
-            with open(whole, 'wb') as f: f.write(data)
-            os.replace(whole, lib)
-        if hasattr(self.store, 'put_many'):
-            self.store.put_many(list(zip(paths, pieces)))
-        else:
-            with self.store.batch():
-                for path, lib in zip(paths, libs): self.store.put_file(path, lib)
-        self.count((target, 'compiled'))
+            if acquire is not None and try_restore(): self.count((target, 'reused')); return
+            whole = f'{libs[0]}.tmp-{os.getpid()}-{threading.get_ident()}'
+            self._compile(target, msl, whole)
+            try:
+                with open(whole, 'rb') as f: pieces = split(f.read())
+            finally: os.unlink(whole)
+            if len(pieces) != len(libs): raise ValueError(f'the split gave {len(pieces)} libraries, not {len(libs)}')
+            for lib, data in zip(libs, pieces):
+                with open(whole, 'wb') as f: f.write(data)
+                os.replace(whole, lib)
+            if hasattr(self.store, 'put_many'):
+                self.store.put_many(list(zip(paths, pieces)))
+            else:
+                with self.store.batch():
+                    for path, lib in zip(paths, libs): self.store.put_file(path, lib)
+            self.count((target, 'compiled'))
+        finally:
+            if release is not None: release(p)
 
     def _check(self, target, d, stems, mac_dir):
         """Return the standalone libraries in d and any reason to reject the folder."""

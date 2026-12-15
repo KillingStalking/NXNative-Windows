@@ -896,7 +896,7 @@ class WinSpawnShaderPool(unittest.TestCase):
         import dmsh_win_pool as pool
         state = {'NJ': 12, 'BATCH': 48}
         workers = pool._WinSpawnPool(8, state)
-        self.assertEqual((state['BATCH'], state['NJ'], workers._max_workers), (48, 1, 8))
+        self.assertEqual((state['BATCH'], state['NJ'], workers._max_workers), (48, 3, 8))
         workers.shutdown()
         self.assertEqual(state['NJ'], 12)
 
@@ -948,12 +948,33 @@ class WinSpawnShaderPool(unittest.TestCase):
                     r1.put('metallib/ios/a.metallib', b'MTLB' + b'x' * 200)
                     self.assertTrue(r2.has('metallib/ios/a.metallib'))
                     self.assertEqual(r2.get('metallib/ios/a.metallib'), b'MTLB' + b'x' * 200)
-                    with mock.patch.object(store, 'put_many', wraps=store.put_many) as writes:
+                    with mock.patch.object(store, 'put_many_prepared', wraps=store.put_many_prepared) as writes:
                         with r2.batch():
                             r2.put('stage/k/1', b'one' * 40)
                             with r2.batch(): r2.put('stage/k/2', b'two' * 40)
                             self.assertFalse(store.db.in_transaction)
                         writes.assert_called_once()
+                    # Second write of an already-stored blob links by digest (payload=None) without resending bytes.
+                    with mock.patch.object(store, 'put_many_prepared', wraps=store.put_many_prepared) as writes2:
+                        with r2.batch():
+                            r2.put('stage/k/1_dup', b'one' * 40)
+                        writes2.assert_called_once()
+                        sent_items = writes2.call_args.args[0]
+                        self.assertEqual(len(sent_items), 1)
+                        self.assertIsNone(sent_items[0][3])
+                    self.assertEqual(r1.get('stage/k/1_dup'), b'one' * 40)
+                    # Cross-worker in-flight deduplication: a second worker waits for the owner until release.
+                    import threading, time
+                    self.assertTrue(r1.inflight_acquire('metallib/ios/shared.metallib'))
+                    got = []
+                    def waiter():
+                        got.append(r2.inflight_acquire('metallib/ios/shared.metallib'))
+                    t = threading.Thread(target=waiter); t.start()
+                    time.sleep(0.05)
+                    self.assertEqual(got, [])
+                    r1.inflight_release('metallib/ios/shared.metallib')
+                    t.join(timeout=5)
+                    self.assertEqual(got, [False])
                     for read in (False, True):
                         with self.assertRaises(RuntimeError), r2.batch():
                             r2.put('stage/k/1', b'changed')

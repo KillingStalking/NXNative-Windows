@@ -196,6 +196,7 @@ class Store(_Files):
         older: the files of earlier generations of this one (for_chain), whose Metal compiles are copied into this file when they are read"""
         self.path, self.say = os.fspath(path), say
         self.lock = threading.RLock()   # one connection, for dmsh_build.py's threads: a read or a write of an entry takes microseconds next to a compile
+        self._inflight, self._inflight_cv = {}, threading.Condition(threading.Lock())
         self.readers, self.wal, self.opener, self.v2 = {}, False, threading.get_ident(), True   # each other thread's own connection for get, read-only (_reader), where the file's log lets a reader stand beside the writer
         self.full = False   # set by the first write that fails (a full drive): no later write is tried, and the batch it was part of is rolled back
         self.resets = 0   # incremented whenever _damage() wipes and recreates the database file
@@ -387,6 +388,69 @@ class Store(_Files):
             except sqlite3.OperationalError as e: self._unwritable(e)
             except sqlite3.DatabaseError as e:
                 if not self._damage(e): raise
+
+    def inflight_acquire(self, key, owner=None):
+        """Claim an in-flight compile key. Returns True if this caller should compile it,
+        or False after waiting for another owner to finish (caller should re-check the cache)."""
+        who = threading.get_ident() if owner is None else owner
+        with self._inflight_cv:
+            if key not in self._inflight:
+                self._inflight[key] = who
+                return True
+            while key in self._inflight:
+                self._inflight_cv.wait()
+            return False
+
+    def inflight_release(self, key, owner=None):
+        who = threading.get_ident() if owner is None else owner
+        with self._inflight_cv:
+            if self._inflight.get(key) == who:
+                del self._inflight[key]
+                self._inflight_cv.notify_all()
+
+    def inflight_release_owner(self, owner):
+        with self._inflight_cv:
+            gone = [k for k, v in self._inflight.items() if v == owner]
+            for k in gone:
+                del self._inflight[k]
+            if gone:
+                self._inflight_cv.notify_all()
+
+    def put_many_prepared(self, items, when=None):
+        """Insert [(name, digest, codec_or_None, payload_or_None), ...] in one transaction.
+        Returns digests whose payload was omitted (None) and not yet in the blob table; when
+        non-empty, nothing was written so the caller can supply those payloads atomically."""
+        if self.full or not items: return []
+        ts = time.time() if when is None else when
+        with self.lock:
+            try:
+                provided = {d for _, d, _, p in items if p is not None}
+                missing = []
+                need_check = {d for _, d, _, p in items if p is None and d not in provided}
+                if need_check:
+                    for d in need_check:
+                        if not self.db.execute('SELECT 1 FROM blob WHERE hash=?', (d,)).fetchone():
+                            missing.append(d)
+                if missing: return missing
+                with self.batch():
+                    seen_ids = {}
+                    for name, digest, codec, payload in items:
+                        blob = seen_ids.get(digest)
+                        if blob is None:
+                            row = self.db.execute('SELECT id FROM blob WHERE hash=?', (digest,)).fetchone()
+                            if row: blob = row[0]
+                            elif self.v2:
+                                blob = self.db.execute('INSERT INTO blob(hash, codec, payload) VALUES(?, ?, ?)', (digest, codec, payload)).lastrowid
+                            else:
+                                data = payload if codec == RAW else _decode(codec, payload)
+                                blob = self.db.execute('INSERT INTO blob(hash, data) VALUES(?, ?)', (digest, data)).lastrowid
+                            seen_ids[digest] = blob
+                        self.db.execute('INSERT OR REPLACE INTO entry(name, blob, mtime) VALUES(?, ?, ?)', (name, blob, ts))
+                return []
+            except sqlite3.OperationalError as e: self._unwritable(e); return []
+            except sqlite3.DatabaseError as e:
+                if not self._damage(e): raise
+                return []
 
     def put_many(self, items, when=None):
         """Insert [(name, bytes), ...] in one transaction while hashing and zstd-compressing blobs outside self.lock."""
@@ -628,7 +692,7 @@ class Served:
     where that worker's thread stood when the build finished its shaders in threads, on the one connection and under its lock. A worker's batch is that thread's batch, so it is whole
     or absent as before, and is rolled back when the worker dies inside it.
     Made before the fork; start() here once every worker is forked (it starts threads); worker() in each worker gives its store (get, has, names, put, put_file, to_file, delete_prefix, batch, full)"""
-    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_many', 'put_link', 'put_blob', 'delete_prefix')
+    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_many', 'put_many_prepared', 'put_link', 'put_blob', 'delete_prefix')
 
     def __init__(self, store, n):
         self.store = store
@@ -680,13 +744,15 @@ class Served:
         return Remote(self.pipes[i][1], self.store.v2, self.store.resets)
 
     def _serve(self, conn):
+        owner = id(conn)
         try:
-            with contextlib.suppress(_Gone, EOFError, OSError): self._calls(conn, False)
+            with contextlib.suppress(_Gone, EOFError, OSError): self._calls(conn, False, owner)
         finally:
+            self.store.inflight_release_owner(owner)
             with contextlib.suppress(OSError): conn.close()
             self.store.forget()
 
-    def _calls(self, conn, inside):   # answers a worker's calls: until its end closes, or inside its batch until the batch ends
+    def _calls(self, conn, inside, owner=None):   # answers a worker's calls: until its end closes, or inside its batch until the batch ends
         s = self.store
         while True:
             try: op, args = conn.recv()
@@ -698,9 +764,11 @@ class Served:
             try:
                 if op == 'begin' and not inside:
                     try:
-                        with s.batch(): conn.send((True, None, s.full, s.resets)); self._calls(conn, True)
+                        with s.batch(): conn.send((True, None, s.full, s.resets)); self._calls(conn, True, owner)
                     except _Abort: pass
                     value = None   # the answer to the batch's end, once it is committed or rolled back
+                elif op == 'inflight_acquire': value = s.inflight_acquire(args[0], owner=owner)
+                elif op == 'inflight_release': value = s.inflight_release(args[0], owner=owner)
                 elif op in self.OPS: value = getattr(s, op)(*args)
                 else: raise ValueError(f'shader cache: no call {op!r}')
             except _Gone: raise
@@ -750,6 +818,8 @@ class Remote(_Files):
     def has(self, name): return self._call('has', name)
     def names(self, prefix): return self._call('names', prefix)
     def blob_ids(self, prefix): return self._call('blob_ids', prefix)
+    def inflight_acquire(self, key): return self._call('inflight_acquire', key)
+    def inflight_release(self, key): return self._call('inflight_release', key)
 
     def put_many(self, items, when=None):
         if self.full or not items: return
@@ -776,13 +846,55 @@ class Remote(_Files):
 
 
 class BufferedRemote(Remote):
-    """Windows workers send a shader's writes together. The SQLite writer
-    stays available while a worker walks the staging directory and reads
-    the files. A read inside the batch needs a live transaction instead."""
+    """Windows workers hash, zstd-compress, deduplicate and send a shader's writes
+    together. The SQLite writer stays available while a worker walks the staging
+    directory and prepares its blobs, and already-stored blobs are linked by digest
+    without resending bytes over TCP. A read inside a batch opens a live transaction."""
 
     def __init__(self, conn, v2=True, resets=0):
         super().__init__(conn, v2, resets)
         self.pending = None
+        self._known = set()
+        self._known_resets = resets
+
+    def _sync_known(self):
+        if self.resets != self._known_resets:
+            self._known.clear()
+            self._known_resets = self.resets
+
+    def _flush_prepared(self, items, when=None):
+        if self.full or not items: return
+        self._sync_known()
+        resets_before = self.resets
+        raw_by_digest = {}
+        digests = []
+        for name, data in items:
+            d = hashlib.blake2b(data, digest_size=16).digest()
+            digests.append((name, d))
+            if d not in raw_by_digest:
+                raw_by_digest[d] = data
+
+        def build_payload(force_digests):
+            sent = set()
+            prepared = []
+            for name, d in digests:
+                if d in sent or (d in self._known and d not in force_digests):
+                    prepared.append((name, d, None, None))
+                else:
+                    sent.add(d)
+                    codec, payload = _encode(raw_by_digest[d]) if self.v2 else (RAW, raw_by_digest[d])
+                    prepared.append((name, d, codec, payload))
+            return prepared
+
+        missing = super()._call('put_many_prepared', build_payload(set()), when)
+        if missing:
+            self._sync_known()
+            self._known.difference_update(missing)
+            super()._call('put_many_prepared', build_payload(set(missing)), when)
+        if not self.full and self.resets == resets_before:
+            if len(self._known) > 8192:
+                self._known.clear()
+            self._known.update(raw_by_digest)
 
     def _call(self, op, *args):
         with self.lock:
@@ -790,8 +902,18 @@ class BufferedRemote(Remote):
                 # Preserve read-after-write and rollback for mixed batches.
                 super()._call('begin')
                 items, self.pending = self.pending, None
-                if items: super()._call('put_many', items)
+                if items: self._flush_prepared(items)
             return super()._call(op, *args)
+
+    def put_many(self, items, when=None):
+        with self.lock:
+            if self.full or not items: return
+            if self.pending is not None and when is None:
+                for name, data in items: self.pending.append((name, bytes(data)))
+            elif not self.inside:
+                self._flush_prepared([(name, bytes(data)) for name, data in items], when)
+            else:
+                self._flush_prepared([(name, bytes(data)) for name, data in items], when)
 
     def put(self, name, data, when=None):
         with self.lock:
@@ -812,7 +934,7 @@ class BufferedRemote(Remote):
                 raise
             else:
                 if self.pending is None: super()._call('end')
-                elif self.pending: super()._call('put_many', self.pending)
+                elif self.pending: self._flush_prepared(self.pending)
             finally:
                 self.inside, self.pending = False, None
 

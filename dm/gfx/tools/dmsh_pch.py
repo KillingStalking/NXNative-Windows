@@ -26,6 +26,7 @@ fragment float4 main0(main0_in in [[stage_in]], constant set0& t [[buffer(0)]])
 '''
 _lock, _headers = threading.Lock(), {}
 _frontends = {}  # verified Windows compiler arguments, valid only for the lifetime of this PCH
+_pch_flags = {}  # extra driver flags required by a PCH (e.g. ('-fno-modules',) on Windows)
 _spawn_lock = threading.Lock()
 if hasattr(os, 'register_at_fork'):
     def _reset_spawn_lock():
@@ -89,7 +90,7 @@ def _frontend_args(exe, pch, trace):
     return [exe, *args[1:-5]]
 
 
-def _windows_frontend(metal, pch, src, plain):
+def _windows_frontend(metal, pch, src, plain, extra=()):
     # The Windows driver repeatedly resolves the SDK, resource paths and
     # target. Let this installed driver expand the exact command once.
     if os.name != 'nt' or os.environ.get('NXW_METAL_CC1') == '0': return
@@ -100,16 +101,24 @@ def _windows_frontend(metal, pch, src, plain):
             if found.returncode: return
             exe = found.stdout.strip()
         if os.path.basename(exe).lower() != 'metal.exe' or not os.path.isabs(exe): return
-        trace = spawn_run([*metal, '-include-pch', pch, '-###', '-x', 'metal', '-', '-o', 'dmsh.air'],
+        trace = spawn_run([*metal, *extra, '-include-pch', pch, '-###', '-x', 'metal', '-', '-o', 'dmsh.air'],
                           input=b'', capture_output=True)
         if trace.returncode: return
         args = _frontend_args(exe, pch, trace.stderr.decode('utf-8'))
         if not args: return
+        # Skip per-compile PCH/system-header re-validation and warning formatting on the verified
+        # fast path; if the tuned flags fail or alter a single byte, fall back to the raw -cc1 args.
+        tuned = [a for a in args if a != '-fmodules-validate-system-headers']
+        for flag in ('-fno-validate-pch', '-w'):
+            if flag not in tuned: tuned.append(flag)
         air = os.path.join(os.path.dirname(pch), 'frontend.air')
-        result = _run_frontend(args, src, air)
-        if result.returncode: return
-        with open(air, 'rb') as f:
-            if f.read() == plain: _frontends[pch] = args
+        for cand in (tuned, args):
+            result = _run_frontend(cand, src, air)
+            if result.returncode: continue
+            with open(air, 'rb') as f:
+                if f.read() == plain:
+                    _frontends[pch] = cand
+                    return
     except (OSError, ValueError):
         return  # unsupported driver format or command line
 
@@ -126,22 +135,46 @@ def make(metal):
     h, pch, src = os.path.join(d, 'prefix.h'), os.path.join(d, 'prefix.pch'), os.path.join(d, 'probe.metal')
     with open(h, 'w') as f: f.write(HEADER)
     with open(src, 'w') as f: f.write(PROBE)
-    r = spawn_run([*(a for a in metal if a != '-c'), '-x', 'metal-header', h, '-o', pch], capture_output=True, text=True)
-    if r.returncode: return None, f'it does not build: {r.stderr.strip()[:200]}'
-    outs = []
-    for extra, name in (((), 'plain.air'), (('-include-pch', pch), 'header.air')):
-        out = os.path.join(d, name)
+    # On Windows, a self-contained -fno-modules PCH avoids Clang's shared ModuleCache locking
+    # and per-compile system-header stat validation while producing byte-identical AIR.
+    # Fall back to the ordinary module-backed PCH if -fno-modules fails or differs on PROBE.
+    plain_air = os.path.join(d, 'plain.air')
+    if os.name == 'nt' and os.environ.get('NXW_METAL_CC1') != '0':
+        variants = (('-fno-modules',), ())
+    else:
+        variants = ((),)
+    plain = None
+    last_why = 'it does not build'
+    for extra in variants:
+        r = spawn_run([*(a for a in metal if a != '-c'), *extra, '-x', 'metal-header', h, '-o', pch], capture_output=True, text=True)
+        if r.returncode:
+            last_why = f'it does not build: {r.stderr.strip()[:200]}'
+            continue
+        if plain is None:
+            if os.name == 'nt':
+                # The input name affects AIR. Test all paths with the same stdin
+                # convention as the real compiler invocation.
+                r = _run(metal, src, plain_air, capture_output=True, text=True)
+            else:
+                r = spawn_run([*metal, src, '-o', plain_air], capture_output=True, text=True)
+            if r.returncode: return None, f'a test shader does not compile: {r.stderr.strip()[:200]}'
+            with open(plain_air, 'rb') as f: plain = f.read()
+        header_air = os.path.join(d, 'header.air')
         if os.name == 'nt':
-            # The input name affects AIR. Test all paths with the same stdin
-            # convention as the real compiler invocation.
-            r = _run([*metal, *extra], src, out, capture_output=True, text=True)
+            r = _run([*metal, *extra, '-include-pch', pch], src, header_air, capture_output=True, text=True)
         else:
-            r = spawn_run([*metal, *extra, src, '-o', out], capture_output=True, text=True)
-        if r.returncode: return None, f'a test shader does not compile: {r.stderr.strip()[:200]}'
-        with open(out, 'rb') as f: outs.append(f.read())
-    if outs[0] != outs[1]: return None, 'a test shader compiled with it differs'
-    _windows_frontend(metal, pch, src, outs[0])
-    return pch, None
+            r = spawn_run([*metal, *extra, '-include-pch', pch, src, '-o', header_air], capture_output=True, text=True)
+        if r.returncode:
+            last_why = f'a test shader does not compile: {r.stderr.strip()[:200]}'
+            continue
+        with open(header_air, 'rb') as f:
+            if f.read() != plain:
+                last_why = 'a test shader compiled with it differs'
+                continue
+        if extra: _pch_flags[pch] = extra
+        _windows_frontend(metal, pch, src, plain, extra)
+        return pch, None
+    return None, last_why
 
 
 def header(metal):   # the path of the convention's header, None when it is not used (said once)
@@ -168,7 +201,7 @@ def compile(metal, msl, air):
         try: r = _run_frontend(args, msl, air) if args else None
         except (OSError, ValueError): r = None
         if r is None or r.returncode:
-            r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True, text=False)
+            r = _run([*metal, *_pch_flags.get(pch, ()), '-include-pch', pch], msl, air, capture_output=True, text=False)
         if not r.returncode:
             sys.stderr.buffer.write(cast(bytes, r.stderr)); sys.stderr.flush()
             return

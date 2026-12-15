@@ -438,6 +438,28 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                         except SystemExit: val = None
                         if val is not None:
                             return _completed(args, 0, val + '\n', k)
+                    # Cache immutable `--version` queries for metal / metallib within this process
+                    # (startup checks run them 6-10 times across tool_lock, own_compilers, dmsh_mtlcache).
+                    if len(rem) == 2 and rem[0] in ('metal', 'metallib') and rem[1] == '--version':
+                        x, t = _xc_mods()
+                        exe = x.find(sdk, rem[0])
+                        if exe:
+                            try: st = os.stat(exe); vkey = ('ver', str(exe), st.st_size, st.st_mtime_ns)
+                            except OSError: vkey = None
+                            if vkey is not None:
+                                cached = _XC.get(vkey)
+                                if cached is None:
+                                    r = _run(t.cmd(exe) + ['--version'], capture_output=True, text=True)
+                                    if r.returncode == 0:
+                                        cached = (r.returncode, r.stdout, r.stderr)
+                                        _XC[vkey] = cached
+                                if cached is not None:
+                                    is_txt = bool(k.get('text') or k.get('universal_newlines') or k.get('encoding'))
+                                    return subprocess.CompletedProcess(
+                                        args, cached[0],
+                                        cached[1] if is_txt else cached[1].encode('utf-8'),
+                                        cached[2] if is_txt else cached[2].encode('utf-8'),
+                                    )
         return _run(args, *a, **k)
     subprocess.run = _run_fast
 

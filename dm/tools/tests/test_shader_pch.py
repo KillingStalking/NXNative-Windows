@@ -96,7 +96,7 @@ class Choice(Tmp):
             dmsh_pch._windows_frontend([exe], pch, 'a.metal', b'different')
             self.assertNotIn(pch, dmsh_pch._frontends)
             dmsh_pch._windows_frontend([exe], pch, 'a.metal', b'actual')
-            self.assertEqual(dmsh_pch._frontends[pch], args)
+            self.assertEqual(dmsh_pch._frontends[pch], args + ['-fno-validate-pch', '-w'])
 
     def test_a_good_header_is_used_and_the_compile_runs_once(self):
         with mock.patch.object(dmsh_pch, 'make', return_value=('/p.pch', None)) as make, mock.patch.object(dmsh_pch, 'spawn_run', return_value=self.result()) as run:
