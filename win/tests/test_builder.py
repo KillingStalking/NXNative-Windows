@@ -228,3 +228,205 @@ class Builder(unittest.TestCase):
             self.assertFalse(app.running_queue)
             self.assertEqual(app.library.history[0]['status'], 'Cancelled')
             self.assertEqual(app.library.queue, jobs[3:])
+
+    def _make_gui_app(self):
+        spec = importlib.util.spec_from_loader('gui_test', SourceFileLoader('gui_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
+        library.save(gui.SETTINGS, {'check_updates': False})
+        gui.App._doctor = lambda app: None
+        gui.enable_file_drop = lambda *a: None
+        app = gui.App()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.withdraw()
+        return gui, app
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_start_stages_off_ui_thread_and_handles_error_and_cancel(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'game')
+        keys = self.root / 'prod.keys'
+        keys.write_text('key=0\n')
+        app.files = [str(self.base)]
+        app.keys = str(keys)
+        main_tid = threading.get_ident()
+
+        # 1. Successful off-thread staging -> Popen launched via _pump
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        stage_threads = []
+        staged_dir = self.root / 'staged'
+        staged_dir.mkdir()
+
+        def fake_stage(files):
+            stage_threads.append(threading.get_ident())
+            entered.set()
+            release.wait(5)
+            return staged_dir, [self.base.name]
+
+        popen_cmds = []
+        def fake_popen(cmd, **kwargs):
+            popen_cmds.append(cmd)
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: game.ipa'))]
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=fake_stage), \
+             mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen), \
+             mock.patch.object(gui.messagebox, 'askyesno') as askyesno:
+            started = app._start()
+            self.assertTrue(started)
+            self.assertTrue(app.staging)
+            self.assertIsNone(app.proc)
+            self.assertEqual(app.btn.label, 'Staging game files…')
+            self.assertTrue(entered.wait(2))
+            self.assertNotEqual(stage_threads[-1], main_tid)
+            # Overlapping actions are guarded while staging
+            self.assertIsNone(app._start())
+            app._setup()
+            askyesno.assert_not_called()
+            release.set()
+            deadline = time.monotonic() + 5
+            while (app.staging or not popen_cmds or not app.library.history) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertEqual(len(popen_cmds), 1)
+            self.assertIn(str(staged_dir), popen_cmds[0])
+            self.assertEqual(app.library.history[0]['status'], 'Ready')
+
+        # 2. Staging error pauses queue and shows error without launching Popen
+        app.running_queue = True
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=OSError('disk full')), \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock, \
+             mock.patch.object(gui.messagebox, 'showerror') as showerror:
+            self.assertTrue(app._start(queued=True))
+            deadline = time.monotonic() + 5
+            while app.staging and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertFalse(app.running_queue)
+            popen_mock.assert_not_called()
+            showerror.assert_called_once()
+            self.assertIn('disk full', showerror.call_args[0][1])
+
+        # 3. Cancelling during staging aborts before Popen is launched
+        entered.clear()
+        release.clear()
+        app.running_queue = True
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=fake_stage), \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            self.assertTrue(app._start(queued=True))
+            self.assertTrue(entered.wait(2))
+            app._cancel()
+            self.assertTrue(app.cancelled)
+            self.assertFalse(app.running_queue)
+            release.set()
+            deadline = time.monotonic() + 5
+            while app.staging and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertFalse(app.cancelled)
+            popen_mock.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_cache_async_zero_stat_on_select_and_allowlist_safety(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'keep-me')
+        game = app.library.remember(library.selection([self.base], {}))
+        game['build'] = str(self.root / (game['title_id'] + '_build'))
+        obj1 = self.root / 'build/obj/a-123456abcdef.o'
+        obj2 = self.root / 'build/obj/b-123456abcdef.o'
+        shader = Path(game['build']) / 'shader/cache/cas-abcdef012345.db'
+        for p, size in ((obj1, 1024 * 1024), (obj2, 2 * 1024 * 1024), (shader, 512 * 1024)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'x' * size)
+        missing = self.root / 'build/obj/gone-123456abcdef.o'
+
+        main_tid = threading.get_ident()
+        scan_threads = []
+        clear_threads = []
+        orig_groups = library.cache_groups
+        orig_clear = library.clear_cache
+
+        def wrapped_groups(games, win=self.root):
+            scan_threads.append(threading.get_ident())
+            for title, files in orig_groups(games, win):
+                if title == 'Shared compiler objects' and files:
+                    yield title, files + [missing]
+                else:
+                    yield title, files
+
+        def wrapped_clear(games, selected):
+            clear_threads.append(threading.get_ident())
+            return orig_clear(games, selected + [self.base], self.root)
+
+        with mock.patch.object(gui.library, 'cache_groups', side_effect=wrapped_groups), \
+             mock.patch.object(gui.library, 'clear_cache', side_effect=wrapped_clear):
+            win = app._cache()
+            listbox = next(w for w in win.winfo_children() if w.winfo_class() == 'Listbox')
+            labels = [w for w in win.winfo_children() if w.winfo_class() == 'Label']
+            info_lbl = labels[-1]
+            clear_btn = next(w for w in win.winfo_children() if isinstance(w, gui.Ghost))
+
+            deadline = time.monotonic() + 5
+            while listbox.size() < 2 and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+
+            self.assertEqual(listbox.size(), 2)
+            self.assertTrue(scan_threads and scan_threads[0] != main_tid)
+            self.assertIn('3.5 MB total', info_lbl.cget('text'))
+
+            # Selection clicks must trigger zero Path.stat calls
+            stat_calls = []
+            orig_stat = Path.stat
+            def counting_stat(p, *a, **kw):
+                stat_calls.append(p)
+                return orig_stat(p, *a, **kw)
+
+            with mock.patch.object(Path, 'stat', counting_stat):
+                listbox.selection_set(0)
+                listbox.event_generate('<<ListboxSelect>>')
+                app.update()
+                listbox.selection_set(1)
+                listbox.event_generate('<<ListboxSelect>>')
+                app.update()
+            self.assertEqual(stat_calls, [])
+            self.assertIn('3.5 MB selected', info_lbl.cget('text'))
+
+            # Clear runs off the UI thread, deletes only allowlisted cache files, and rescans
+            with mock.patch.object(gui.messagebox, 'askyesno', return_value=True):
+                clear_btn.command()
+                deadline = time.monotonic() + 5
+                while (not clear_threads or '0.0 MB total' not in info_lbl.cget('text')) and time.monotonic() < deadline:
+                    app.update()
+                    time.sleep(.01)
+            self.assertTrue(clear_threads and clear_threads[0] != main_tid)
+            self.assertFalse(obj1.exists() or obj2.exists() or shader.exists())
+            self.assertTrue(self.base.exists())
+            self.assertIn('0.0 MB total', info_lbl.cget('text'))
+            win.destroy()
+
+        # Closing the cache dialog mid-scan must not raise TclError
+        scan_started = threading.Event()
+        scan_release = threading.Event()
+        self.addCleanup(scan_release.set)
+        def slow_groups(games):
+            scan_started.set()
+            scan_release.wait(5)
+            return [('Shared compiler objects', [self.base])]
+
+        with mock.patch.object(gui.library, 'cache_groups', side_effect=slow_groups):
+            win2 = app._cache()
+            self.assertTrue(scan_started.wait(2))
+            win2.destroy()
+            scan_release.set()
+            time.sleep(.05)
+            app.update()
+
