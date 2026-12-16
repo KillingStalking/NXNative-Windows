@@ -222,6 +222,18 @@ def odc(name, mode, data=b'', ino=1):
 
 
 class Xip(unittest.TestCase):
+    @staticmethod
+    def _build_xip(cpio):
+        half = len(cpio) // 2
+        body = b'pbzx' + struct.pack('>Q', 1 << 24)
+        for part in (cpio[:half], cpio[half:]):
+            c = lzma.compress(part, format=lzma.FORMAT_XZ)
+            body += struct.pack('>QQ', 1 << 24, len(c)) + c
+        toc = (f'<?xml version="1.0"?><xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{len(body)}</length>'
+               '<encoding style="application/octet-stream"/></data></file></toc></xar>').encode()
+        tc_z = zlib.compress(toc)
+        return b'xar!' + struct.pack('>HHQQI', 28, 1, len(tc_z), len(toc), 0) + tc_z + body
+
     def test_extracts_only_the_sdk(self):
         sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
         cpio = (odc('./Xcode.app/Contents/Info.plist', 0o100644, b'skip me') + odc(sdk + 'iPhoneOS.sdk', 0o040755) +
@@ -232,25 +244,87 @@ class Xip(unittest.TestCase):
                 odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/Current', 0o120755, b'A') + odc(sdk + 'iPhoneOS.sdk/F.framework/Headers', 0o120755, b'Versions/Current/Headers') +
                 odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/A/Headers/f.h', 0o100644, b'int f;', ino=10) +
                 odc(sdk + 'iPhoneOS27.3.sdk', 0o120755, b'iPhoneOS.sdk') + odc('TRAILER!!!', 0))
-        half = len(cpio) // 2
-        body = b'pbzx' + struct.pack('>Q', 1 << 24)
-        for part in (cpio[:half], cpio[half:]):
-            c = lzma.compress(part, format=lzma.FORMAT_XZ)
-            body += struct.pack('>QQ', 1 << 24, len(c)) + c
-        toc = (f'<?xml version="1.0"?><xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{len(body)}</length>'
-               '<encoding style="application/octet-stream"/></data></file></toc></xar>').encode()
-        tc_z = zlib.compress(toc)
-        xip = b'xar!' + struct.pack('>HHQQI', 28, 1, len(tc_z), len(toc), 0) + tc_z + body
+        xip = self._build_xip(cpio)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'x.xip'; p.write_bytes(xip); out = Path(d) / 'out'
-            sys.argv = ['extract_xip.py', str(p), str(out)]
-            extract_xip.main()
+            with mock.patch.object(sys, 'argv', ['extract_xip.py', str(p), str(out)]):
+                extract_xip.main()
             self.assertEqual((out / 'iPhoneOS.sdk/SDKSettings.json').read_bytes(), b'{"Version": "27.3"}')
             self.assertEqual((out / 'iPhoneOS.sdk/usr/lib/libz.tbd').read_bytes(), b'tbd')
             self.assertFalse((out / 'Info.plist').exists())
             self.assertFalse((out / 'iPhoneOS27.3.sdk').exists())
             self.assertEqual((out / 'iPhoneOS.sdk/usr/include/canary.h').read_bytes(), b'#define REAL 1\n\0')
             self.assertEqual((out / 'iPhoneOS.sdk/F.framework/Headers/f.h').read_bytes(), b'int f;')
+
+    def test_rejects_path_traversal_and_symlink_escape(self):
+        sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
+        cpio = (
+            odc(sdk + 'iPhoneOS.sdk', 0o040755, b'', ino=1) +
+            odc(sdk + 'iPhoneOS.sdk/SDKSettings.json', 0o100644, b'{"Version": "27.3"}', ino=2) +
+            odc(sdk + '../zipslip_canary.txt', 0o100644, b'zipslip-marker\n', ino=3) +
+            odc(sdk + '../hardlink_canary.txt', 0o100644, b'NULLcanary' + b'\0' * 6, ino=4) +
+            odc('./Xcode.app/Contents/Developer/Platforms/MacOSX.platform/x/carrier.txt', 0o100644, b'hardlink-marker\n', ino=4) +
+            odc(sdk + 'iPhoneOS.sdk/leak_canary.txt', 0o120755, b'../../host_canary.txt', ino=5) +
+            odc(sdk + '../escape_dir', 0o040755, b'', ino=6) +
+            odc(sdk + '/abs_canary.txt', 0o100644, b'abs-marker\n', ino=7) +
+            odc(sdk + '..\\win_canary.txt', 0o100644, b'win-marker\n', ino=8) +
+            odc(sdk + 'C:drive_canary.txt', 0o100644, b'drive-marker\n', ino=9) +
+            odc(sdk + 'iPhoneOS.sdk/root_link', 0o120755, b'..', ino=10) +
+            odc(sdk + 'iPhoneOS.sdk/abs_link', 0o120755, b'/etc/passwd', ino=11) +
+            odc(sdk + 'iPhoneOS.sdk/win_link', 0o120755, b'C:\\Windows\\win.ini', ino=12) +
+            odc(sdk + 'iPhoneOS.sdk/F.framework/Other/up.h', 0o100644, b'int up;', ino=13) +
+            odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/A/Headers/up.h', 0o120755, b'../../../Other/up.h', ino=14) +
+            odc(sdk + 'iPhoneOS27.3.sdk', 0o120755, b'iPhoneOS.sdk', ino=15) +
+            odc('TRAILER!!!', 0, b'', ino=0)
+        )
+        xip = self._build_xip(cpio)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'host_canary.txt').write_bytes(b'host-secret\n')
+            p = root / 'evil.xip'; p.write_bytes(xip); out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['extract_xip.py', str(p), str(out)]):
+                extract_xip.main()
+            self.assertFalse((root / 'zipslip_canary.txt').exists())
+            self.assertFalse((root / 'hardlink_canary.txt').exists())
+            self.assertFalse((root / 'escape_dir').exists())
+            self.assertFalse((root / 'win_canary.txt').exists())
+            self.assertFalse((out / 'abs_canary.txt').exists())
+            self.assertFalse((out / 'C:drive_canary.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/leak_canary.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/root_link').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/abs_link').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/win_link').exists())
+            self.assertFalse((out / 'iPhoneOS27.3.sdk').exists())
+            self.assertEqual((out / 'iPhoneOS.sdk/SDKSettings.json').read_bytes(), b'{"Version": "27.3"}')
+            self.assertEqual((out / 'iPhoneOS.sdk/F.framework/Versions/A/Headers/up.h').read_bytes(), b'int up;')
+
+    def test_safe_child_and_materialize_reject_escaped_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / 'out'; (out / 'iPhoneOS.sdk').mkdir(parents=True)
+            for bad in ('', '.', './', '/', '/etc/passwd', '//host/share', '\\foo', 'a\\..\\b',
+                        'C:foo', 'C:/foo', 'C:\\foo', '../escape', 'iPhoneOS.sdk/../../escape', 'a\x00b'):
+                self.assertIsNone(extract_xip.safe_child(out, bad), f'expected None for {bad!r}')
+            self.assertEqual(extract_xip.safe_child(out, 'iPhoneOS.sdk/a/b'), (out / 'iPhoneOS.sdk/a/b').resolve())
+            host_file = root / 'secret.txt'; host_file.write_bytes(b'secret')
+            links = [
+                ('../outside.txt', 'iPhoneOS.sdk/a'),
+                ('iPhoneOS.sdk/to_root', '..'),
+                ('iPhoneOS.sdk/to_host', '../../secret.txt'),
+                ('iPhoneOS.sdk/to_win_drive', 'C:/secret.txt'),
+                ('iPhoneOS.sdk/to_unc', '\\\\server\\share\\file'),
+            ]
+            if os.name != 'nt':
+                (out / 'iPhoneOS.sdk/preexisting_escape').symlink_to(host_file)
+                links.append(('iPhoneOS.sdk/via_symlink', 'preexisting_escape'))
+            extract_xip.materialize(out, links)
+            self.assertFalse((root / 'outside.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_root').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_host').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_win_drive').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_unc').exists())
+            if os.name != 'nt':
+                self.assertFalse((out / 'iPhoneOS.sdk/via_symlink').exists())
 
 
 class PackIpa(unittest.TestCase):
