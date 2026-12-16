@@ -34743,7 +34743,7 @@ static const char *gk_allowed(uint64_t now, int pressure) {   // NULL when the k
     if (pressure >= kOSThermalPressureLevelHeavy) return GK_WHY_HEAVY;   // macOS is slowing the Mac for heat: spinning would add to it
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     if (pi.thermalState >= NSProcessInfoThermalStateSerious) return GK_WHY_SERIOUS;
-    if (@available(macOS 12.0, *)) { if (pi.lowPowerModeEnabled) return GK_WHY_LOW_POWER; }
+    if (pi.lowPowerModeEnabled) return GK_WHY_LOW_POWER;
     return NULL;
 }
 static int gk_why_held(const char *why) { return why == GK_WHY_HEAVY || why == GK_WHY_SERIOUS || why == GK_WHY_LOW_POWER; }   // heat or Low Power Mode, not the window
