@@ -22,6 +22,8 @@ PSO_TARGETS = ('Auto', '26.0', '27.0')
 BG, CARD, FIELD, FIELD_HI, BORDER = '#09090c', '#131318', '#1b1b22', '#25252f', '#26262f'
 TEXT, MUTED, FAINT = '#f6f4f8', '#a19eaf', '#5f5c6c'
 PINK, PINK_HI, PINK_LO, PINK_DEEP = '#ff2e88', '#ff63a8', '#d81b6e', '#2a0d1d'
+FOCUS_COLOR = PINK_HI
+FOCUS_THICKNESS = 2
 GRAD = ((0xff, 0x2e, 0x88), (0xe8, 0x1c, 0x78))       # the Build button: pink with a slight fall-off, no second hue
 GRAD_HI = ((0xff, 0x4d, 0x9a), (0xf2, 0x2c, 0x86))
 OK, BAD = '#46e0a0', '#ff5c7a'
@@ -154,6 +156,10 @@ def duration(seconds):
     return f'{int(seconds) // 60}:{int(seconds) % 60:02d}'
 
 
+def focus_style(bg=BG, thickness=FOCUS_THICKNESS):
+    return dict(highlightthickness=thickness, highlightbackground=bg, highlightcolor=FOCUS_COLOR)
+
+
 def rounded(c, x1, y1, x2, y2, r, **kw):
     r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
@@ -164,8 +170,8 @@ def rounded(c, x1, y1, x2, y2, r, **kw):
 class Surface(tk.Canvas):
     """A rounded card: the canvas draws the card, self.body (a Frame) holds the content and sets the card's height"""
     def __init__(self, master, pad=18, radius=16, fill=CARD, outline=BORDER, bg=BG):
-        super().__init__(master, bg=bg, highlightthickness=0, bd=0, height=10)
-        self.pad, self.radius, self.fill, self.outline = pad, radius, fill, outline
+        super().__init__(master, bg=bg, highlightthickness=0, bd=0, height=10, takefocus=0)
+        self.pad, self.radius, self.fill, self.outline, self.outline_width = pad, radius, fill, outline, 1
         self.body = tk.Frame(self, bg=fill)
         self.win = self.create_window(pad, pad, window=self.body, anchor='nw')
         self.bind('<Configure>', self._layout); self.body.bind('<Configure>', self._fit)
@@ -173,7 +179,9 @@ class Surface(tk.Canvas):
     def _layout(self, e=None):
         w, h = self.winfo_width(), self.winfo_height()
         self.delete('card'); self.itemconfigure(self.win, width=max(1, w - 2 * self.pad))
-        rounded(self, 1, 1, w - 1, h - 1, self.radius, fill=self.fill, outline=self.outline, tags='card'); self.tag_lower('card')
+        ow = getattr(self, 'outline_width', 1)
+        ins = 2 if ow > 1 else 1
+        rounded(self, ins, ins, w - ins, h - ins, self.radius, fill=self.fill, outline=self.outline, width=ow, tags='card'); self.tag_lower('card')
 
     def _fit(self, e=None):   # the card's height follows its content's requested height (the content of a too-short canvas is unmapped and reports no size)
         self.body.update_idletasks()
@@ -188,30 +196,49 @@ class Surface(tk.Canvas):
 
 
 class Link(tk.Label):
-    def __init__(self, master, text, command, color=PINK, bg=CARD, size=9):
-        super().__init__(master, text=text, fg=color, bg=bg, font=(FONT, size, 'bold'), cursor='hand2')
-        self.base = color
-        self.bind('<Button-1>', lambda e: command()); self.bind('<Enter>', lambda e: self.configure(fg=PINK_HI)); self.bind('<Leave>', lambda e: self.configure(fg=self.base))
+    def __init__(self, master, text, command, color=PINK, bg=CARD, size=9, weight='bold'):
+        style = 'bold underline' if weight == 'bold' else 'underline'
+        super().__init__(master, text=text, fg=color, bg=bg, font=(FONT, size, style), cursor='hand2',
+                         padx=6, pady=4, takefocus=1, **focus_style(bg))
+        self.base, self._focused = color, False
+        self.bind('<Button-1>', lambda e: command())
+        self.bind('<Enter>', lambda e: self.configure(fg=PINK_HI))
+        self.bind('<Leave>', lambda e: self.configure(fg=PINK_HI if self._focused else self.base))
+        self.bind('<FocusIn>', self._on_focus_in)
+        self.bind('<FocusOut>', self._on_focus_out)
+
+    def _on_focus_in(self, e=None):
+        self._focused = True
+        self.configure(fg=PINK_HI)
+
+    def _on_focus_out(self, e=None):
+        self._focused = False
+        self.configure(fg=self.base)
 
 
 class Ghost(tk.Canvas):
     """A small rounded outline button"""
     def __init__(self, master, text, command, bg=CARD, height=32):
         w = int(len(text) * 7.4) + 34
-        super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2')
-        self.text, self.command, self.hover = text, command, False
+        super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
+        self.text, self.command, self.hover, self.focused = text, command, False, False
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False)); self.bind('<ButtonRelease-1>', lambda e: self.command())
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self._draw()
     def _h(self, v): self.hover = v; self._draw()
+    def _f(self, v): self.focused = v; self._draw()
     def _draw(self):
         self.delete('all'); w, h = int(self['width']), int(self['height'])
-        rounded(self, 1, 1, w - 1, h - 1, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=PINK if self.hover else BORDER)
+        ins = 2 if self.focused else 1
+        outline = FOCUS_COLOR if self.focused else (PINK if self.hover else BORDER)
+        width = FOCUS_THICKNESS if self.focused else 1
+        rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=outline, width=width)
         self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=(FONT, 9, 'bold'))
 
 
 class Badge(tk.Canvas):
     def __init__(self, master, text, bg=CARD, size=34, fill=PINK_DEEP, fg=PINK):
-        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0)
+        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0, takefocus=0)
         rounded(self, 1, 1, size - 1, size - 1, 10, fill=fill, outline='')
         self.create_text(size // 2, size // 2, text=text, fill=fg, font=(FONT_D, 8 if len(text) > 2 else 10, 'bold'))
 
@@ -220,18 +247,29 @@ class Choice(Surface):
     """A selectable tile: a radio mark, a title and one line; the selected one has a pink outline"""
     def __init__(self, master, title, sub, command):
         super().__init__(master, pad=14, radius=12, fill=FIELD, outline=BORDER, bg=CARD)
-        self.command = command
+        self.configure(takefocus=1)
+        self.command, self.selected, self.focused = command, False, False
         b = self.body
-        self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
+        self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
         t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
         t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w'); t1.pack(fill='x')
         t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=290); t2.pack(fill='x')
         for w in (self, b, self.mark, t, t1, t2):
             w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self.select(False)
 
+    def _f(self, v):
+        self.focused = v
+        self.outline = FOCUS_COLOR if v else (PINK if self.selected else BORDER)
+        self.outline_width = FOCUS_THICKNESS if v else 1
+        self._layout()
+
     def select(self, on):
-        self.outline = PINK if on else BORDER; self._layout()
+        self.selected = on
+        self.outline = FOCUS_COLOR if self.focused else (PINK if on else BORDER)
+        self.outline_width = FOCUS_THICKNESS if self.focused else 1
+        self._layout()
         m = self.mark; m.delete('all')
         m.create_oval(2, 2, 16, 16, outline=PINK if on else FAINT, width=1.5)
         if on: m.create_oval(6, 6, 12, 12, fill=PINK, outline='')
@@ -241,12 +279,14 @@ class BuildButton(tk.Canvas):
     """The main action: a pink pill that turns into the build's progress bar while it runs"""
     H = 58
     def __init__(self, master, command):
-        super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2')
-        self.command, self.hover, self.state, self.frac, self.label, self.sub = command, False, 'ready', 0.0, 'Build IPA', ''
+        super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
+        self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done') and self.command()); self.bind('<Configure>', lambda e: self.draw())
 
     def _h(self, v): self.hover = v; self.draw()
+    def _f(self, v): self.focused = v; self.draw()
 
     def set(self, state, label=None, frac=None, sub=None):
         self.state = state
@@ -283,15 +323,17 @@ class BuildButton(tk.Canvas):
         h = self.H - 6
         if self.state == 'disabled':
             rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold')); return
-        if self.state == 'running':
+            self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
+        elif self.state == 'running':
             rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
             if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
             self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
             self.create_text(w - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
-            return
-        self._pill(w, w, GRAD_HI if self.hover else GRAD)
-        self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
+        else:
+            self._pill(w, w, GRAD_HI if self.hover else GRAD)
+            self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
+        if self.focused:
+            rounded(self, 2, 2, w - 2, self.H - 2, (self.H - 4) // 2, fill='', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
 
 
 class App(tk.Tk):
@@ -336,8 +378,9 @@ class App(tk.Tk):
     def _ttk(self):
         st = ttk.Style(self); st.theme_use('clam')
         st.configure('Dark.Vertical.TScrollbar', background=FIELD_HI, troughcolor=BG, bordercolor=BG, arrowcolor=FAINT, lightcolor=FIELD_HI, darkcolor=FIELD_HI, gripcount=0)
-        st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
-        st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)])
+        st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=FOCUS_COLOR)
+        st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
+               bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         self.option_add('*TCombobox*Listbox.background', FIELD)
         self.option_add('*TCombobox*Listbox.foreground', TEXT)
         self.option_add('*TCombobox*Listbox.selectBackground', PINK_LO)
@@ -346,7 +389,7 @@ class App(tk.Tk):
     # ---- layout ----
     def _build(self):
         outer = tk.Frame(self, bg=BG); outer.pack(fill='both', expand=True)
-        self._canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+        self._canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0, takefocus=0)
         self._sb = ttk.Scrollbar(outer, orient='vertical', command=self._canvas.yview, style='Dark.Vertical.TScrollbar')
         self._canvas.configure(yscrollcommand=self._sb.set)
         self._sb.pack(side='right', fill='y')
@@ -375,14 +418,17 @@ class App(tk.Tk):
         self.bind_all('<MouseWheel>', _on_wheel)
 
         hdr = tk.Frame(wrap, bg=BG); hdr.pack(fill='x', pady=(0, 18))
-        logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0); logo.pack(side='left')
+        logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
         rounded(logo, 1, 1, 45, 45, 12, fill=PINK_DEEP, outline=PINK, width=1)   # a flat monogram tile
         logo.create_text(23, 23, text='NX', fill=PINK, font=(FONT_D, 15, 'bold'))
         tt = tk.Frame(hdr, bg=BG); tt.pack(side='left', padx=14)
         tk.Label(tt, text='NXNative', bg=BG, fg=TEXT, font=(FONT_D, 20, 'bold')).pack(anchor='w')
         tk.Label(tt, text='Native iPhone & iPad builds, made on Windows', bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w')
-        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2'); self.pill.pack(side='right')
+        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right')
+        self._pill_focused, self._pill_state = False, ('Checking tools…', FAINT)
         self.pill.bind('<Button-1>', lambda e: self._open_doctor())
+        self.pill.bind('<FocusIn>', lambda e: self._set_pill_focus(True))
+        self.pill.bind('<FocusOut>', lambda e: self._set_pill_focus(False))
         self._pill('Checking tools…', FAINT)
         nav = tk.Frame(wrap, bg=BG)
         nav.pack(fill='x', pady=(0, 10))
@@ -400,14 +446,17 @@ class App(tk.Tk):
         self.c1 = Surface(wrap); self.c1.pack(fill='x', pady=(0, 12))
         b = self.c1.body
         top = tk.Frame(b, bg=CARD); top.pack(fill='x')
-        self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
-        self.more = tk.Frame(top, bg=CARD); self.more.pack(side='right')
-        Link(self.more, 'Add files', self._add_files).pack(side='left', padx=(0, 14))
+        more_slot = tk.Frame(top, bg=CARD); more_slot.pack(side='right')
+        self.more = tk.Frame(more_slot, bg=CARD); self.more.pack(side='right')
+        Link(self.more, 'Add files', self._add_files).pack(side='left', padx=(0, 4))
         Link(self.more, 'Choose folder', self._add_folder).pack(side='left')
+        self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
         self.files_box = tk.Frame(b, bg=CARD); self.files_box.pack(fill='x', pady=(14, 0))
-        self.drop = tk.Canvas(self.files_box, height=118, bg=CARD, highlightthickness=0, cursor='hand2')
+        self.drop = tk.Canvas(self.files_box, height=118, bg=CARD, highlightthickness=0, cursor='hand2', takefocus=1)
+        self._drop_hover = self._drop_focused = False
         self.drop.bind('<Configure>', lambda e: self._draw_drop()); self.drop.bind('<Button-1>', lambda e: self._add_files())
         self.drop.bind('<Enter>', lambda e: self._draw_drop(True)); self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
+        self.drop.bind('<FocusIn>', lambda e: self._set_drop_focus(True)); self.drop.bind('<FocusOut>', lambda e: self._set_drop_focus(False))
         self.rows = tk.Frame(self.files_box, bg=CARD)
         actions = tk.Frame(b, bg=CARD)
         actions.pack(fill='x', pady=(10, 0))
@@ -480,7 +529,7 @@ class App(tk.Tk):
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
         self.log = tk.Text(self.det, height=12, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
-                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, bd=0)
+                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, bd=0, **focus_style(BORDER))
         sb = ttk.Scrollbar(self.det, command=self.log.yview, style='Dark.Vertical.TScrollbar'); self.log.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); self.log.pack(fill='both', expand=True)
         for tag, col in (('red', BAD), ('ok', OK), ('dim', FAINT), ('pink', PINK_HI)): self.log.tag_configure(tag, foreground=col)
@@ -494,19 +543,38 @@ class App(tk.Tk):
 
     def _step(self, parent, n, title, sub):
         tk.Label(parent, text=f'{int(n):02d}', bg=CARD, fg=PINK, font=(MONO, 10, 'bold')).pack(side='left', anchor='n', pady=(2, 0))
-        t = tk.Frame(parent, bg=CARD); t.pack(side='left', padx=(10, 12))
+        t = tk.Frame(parent, bg=CARD); t.pack(side='left', padx=(10, 12), fill='x', expand=True)
         tk.Label(t, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(fill='x')
+        sub_lbl = tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); sub_lbl.pack(fill='x')
+        t.bind('<Configure>', lambda e, s=sub_lbl: s.configure(wraplength=max(160, e.width)))
+
+    def _set_pill_focus(self, focused):
+        self._pill_focused = focused
+        self._pill(*self._pill_state)
 
     def _pill(self, text, color):
+        self._pill_state = (text, color)
         c = self.pill; c.delete('all'); w = int(c['width'])
-        rounded(c, 1, 1, w - 1, 29, 14, fill=CARD, outline=BORDER)
+        if self._pill_focused:
+            rounded(c, 2, 2, w - 2, 28, 13, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+        else:
+            rounded(c, 1, 1, w - 1, 29, 14, fill=CARD, outline=BORDER)
         c.create_oval(14, 11, 22, 19, fill=color, outline='')
         c.create_text(30, 15, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=(FONT, 9))
 
-    def _draw_drop(self, hover=False):
+    def _set_drop_focus(self, focused):
+        self._drop_focused = focused
+        self._draw_drop()
+
+    def _draw_drop(self, hover=None):
+        if hover is not None: self._drop_hover = hover
+        hover = self._drop_hover
         c = self.drop; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
-        rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else '#16161c', outline=PINK if hover else '#3a3a48', dash=(6, 4), width=1)
+        if w < 10 or h < 10: return
+        if self._drop_focused:
+            rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else '#16161c', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+        else:
+            rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else '#16161c', outline=PINK if hover else '#3a3a48', dash=(6, 4), width=1)
         c.create_oval(w // 2 - 17, 22, w // 2 + 17, 56, fill=PINK_DEEP, outline='')
         c.create_text(w // 2, 38, text='+', fill=PINK, font=(FONT_D, 18, 'bold'))
         c.create_text(w // 2, 76, text='Drop or click to choose your NSP / XCI / NUP files', fill=TEXT, font=(FONT, 10, 'bold'))
@@ -514,7 +582,7 @@ class App(tk.Tk):
 
     def _entry(self, parent, var, placeholder=''):
         e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
-                     highlightthickness=1, highlightbackground=BORDER, highlightcolor=PINK, font=(FONT, 9))
+                     font=(FONT, 9), **focus_style(BORDER))
         return e
 
     def _build_advanced(self, parent):
@@ -552,25 +620,27 @@ class App(tk.Tk):
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
             tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, selectcolor=FIELD,
-                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), highlightthickness=0,
+                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), **focus_style(CARD),
                            command=self._update_mods_summary).pack(side='left', padx=(0, 18))
         Link(features, 'View catalog', self._catalog).pack(side='right')
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
         tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), highlightthickness=0, bd=0).pack(side='left', padx=(0, 18))
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left', padx=(0, 18))
         tk.Checkbutton(checks, text='Clear shared compile cache (--clean-obj)', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), highlightthickness=0, bd=0).pack(side='left')
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
 
     def _toggle_adv(self):
         self.adv_open = not self.adv_open
         if self.adv_open:
             self.adv.pack(fill='x')
-            self.adv_link.configure(text='Advanced options ▾', fg=PINK)
+            self.adv_link.base = PINK
+            self.adv_link.configure(text='Advanced options ▾', fg=PINK_HI if self.adv_link._focused else PINK)
             self._update_mods_summary()
         else:
             self.adv.pack_forget()
-            self.adv_link.configure(text='Advanced options ▸', fg=MUTED)
+            self.adv_link.base = MUTED
+            self.adv_link.configure(text='Advanced options ▸', fg=PINK_HI if self.adv_link._focused else MUTED)
         self.after_idle(self._fit_all)
 
     def _active_mods_dir(self):
@@ -652,8 +722,11 @@ class App(tk.Tk):
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
                 name = p.name if len(p.name) < 62 else p.name[:58] + '…'
                 tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
-                x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2'); x.pack(side='right', padx=(10, 4))
-                x.bind('<Button-1>', lambda e, i=i: self._remove(i)); x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
+                x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2',
+                             padx=8, pady=4, takefocus=1, **focus_style(FIELD)); x.pack(side='right', padx=(10, 4))
+                x.bind('<Button-1>', lambda e, i=i: self._remove(i))
+                x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
+                x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
                 tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
@@ -821,8 +894,11 @@ class App(tk.Tk):
         dark_title_bar(win)
         head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=18)
         for label in ('Library', 'Queue', 'History'):
-            Link(head, label, lambda page=label: self._browse(page), bg=BG, size=12,
-                 color=PINK_HI if label == tab else MUTED).pack(side='left', padx=(0, 20))
+            active = label == tab
+            tf = tk.Frame(head, bg=BG); tf.pack(side='left', padx=(0, 20))
+            Link(tf, label, lambda page=label: self._browse(page), bg=BG, size=12,
+                 color=PINK_HI if active else MUTED, weight='bold' if active else 'normal').pack(side='top')
+            tk.Frame(tf, height=2, bg=PINK_HI if active else BG).pack(side='top', fill='x', pady=(2, 0))
         query = tk.StringVar(win)
         if tab != 'Queue':
             self._entry(head, query).pack(side='right', ipady=5)
@@ -833,8 +909,9 @@ class App(tk.Tk):
         right.pack(side='right', fill='y', padx=(14, 0)); right.pack_propagate(False)
         sty = ttk.Style(self)
         sty.configure('Games.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, rowheight=39,
-                      font=(FONT, 10), borderwidth=0, relief='flat')
-        sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)])
+                      font=(FONT, 10), borderwidth=FOCUS_THICKNESS, bordercolor=BG, lightcolor=BG, darkcolor=BG, relief='flat')
+        sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)],
+                bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         sty.configure('Games.Treeview.Heading', background=FIELD, foreground=MUTED, relief='flat', font=(FONT, 9))
         columns = ('Game', 'Version', 'Status', 'Duration' if tab != 'History' else 'Built')
         table = ttk.Treeview(body, columns=columns, show='headings', style='Games.Treeview',
@@ -955,7 +1032,8 @@ class App(tk.Tk):
         def action(label, command, primary=False):
             tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
                       activebackground=PINK if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
-                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2').pack(side='left', padx=(0, 10))
+                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
+                      **focus_style(BG)).pack(side='left', padx=(0, 10))
         if tab == 'Queue':
             action('Pause after current' if self.running_queue else 'Run queue', run, True)
             action('Remove from queue', remove)
@@ -981,7 +1059,7 @@ class App(tk.Tk):
                  bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
         choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
-                             relief='flat', highlightthickness=0)
+                             relief='flat', **focus_style(BORDER))
         choices.pack(fill='both', expand=True, padx=18, pady=10)
         info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10)); info.pack(anchor='w', padx=18)
         groups = []
@@ -1105,13 +1183,13 @@ class App(tk.Tk):
             save_settings(self.s)
         tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
                        bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
-                       font=(FONT, 10)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
+                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
         Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
         txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
-                      padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, bd=0)
+                      padx=12, pady=10, bd=0, **focus_style(BORDER))
         sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
         for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
