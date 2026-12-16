@@ -669,6 +669,122 @@ class Mods(unittest.TestCase):
             idx2 = romfs_image.read_index(dst_img)
             self.assertEqual(_read_entry(dst_img, idx2, 'Extra/new.txt'), b'updated-new-file!')
 
+    def _make_nso(self, path, bid_hex, text_bytes=None):
+        """Write a minimal uncompressed page-aligned NSO0 binary with the given 16-byte build ID."""
+        seg0 = text_bytes if text_bytes is not None else (b'\x00' * 0x1000)
+        seg1 = b'\x00' * 0x1000
+        seg2 = b'\x00' * 0x1000
+        hdr = bytearray(0x100)
+        hdr[0:4] = b'NSO0'
+        struct.pack_into('<I', hdr, 0x0c, 0)   # uncompressed
+        fo0 = 0x100
+        fo1 = fo0 + len(seg0)
+        fo2 = fo1 + len(seg1)
+        struct.pack_into('<III', hdr, 0x10, fo0, 0x0000, len(seg0))
+        struct.pack_into('<III', hdr, 0x20, fo1, len(seg0), len(seg1))
+        struct.pack_into('<III', hdr, 0x30, fo2, len(seg0) + len(seg1), len(seg2))
+        hdr[0x40:0x50] = bytes.fromhex(bid_hex.ljust(32, '0')[:32])
+        Path(path).write_bytes(bytes(hdr) + seg0 + seg1 + seg2)
+
+    def test_inspect_prebuild_issues_and_valid_mods(self):
+        import mods
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # Clean valid mods: zero issues
+            clean = root / 'clean_mods'
+            (clean / '60fps/exefs').mkdir(parents=True)
+            (clean / '60fps/exefs/aabbccdd.ips').write_bytes(b'PATCH' + b'\x00\x01\x00' + b'\x00\x04' + b'\x1f\x20\x03\xd5' + b'EOF')
+            (clean / '60fps/exefs/patch.pchtxt').write_text('@nsobid-AABBCCDD\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            (clean / 'tex/romfs/data').mkdir(parents=True)
+            (clean / 'tex/romfs/data/not_a_code_mod.ips').write_bytes(b'raw romfs data')
+            info_ok = mods.inspect(clean)
+            self.assertEqual(info_ok['issues'], [])
+            self.assertEqual(info_ok['misplaced_ips'], [])
+            self.assertEqual(len(info_ok['patches']), 2)
+            self.assertEqual(len(info_ok['romfs']), 1)
+
+            # Problematic mods: misplaced .ips, invalid IPS header, inactive .pchtxt, malformed line
+            bad = root / 'bad_mods'
+            (bad / 'wrong_dir').mkdir(parents=True)
+            (bad / 'wrong_dir/11223344.ips').write_bytes(b'PATCHEOF')
+            (bad / 'broken_ips/exefs').mkdir(parents=True)
+            (bad / 'broken_ips/exefs/11223344.ips').write_bytes(b'NOT_AN_IPS')
+            (bad / 'inactive/exefs').mkdir(parents=True)
+            (bad / 'inactive/exefs/60fps.pchtxt').write_text('@nsobid-11223344\n00000100 1F2003D5\n', encoding='utf-8')
+            (bad / 'malformed/exefs').mkdir(parents=True)
+            (bad / 'malformed/exefs/bad.pchtxt').write_text('@nsobid-11223344\n@enabled\n00000100 NOTHEX\n', encoding='utf-8')
+            info_bad = mods.inspect(bad)
+            codes = {it['code'] for it in info_bad['issues']}
+            self.assertEqual(codes, {'misplaced_ips', 'invalid_ips', 'inactive_pchtxt', 'malformed_pchtxt'})
+            self.assertEqual(len(info_bad['misplaced_ips']), 1)
+            misplaced_msg = next(it['message'] for it in info_bad['issues'] if it['code'] == 'misplaced_ips')
+            self.assertIn('exefs/', misplaced_msg)
+
+    def test_cuts_for_diagnostics_and_red_warnings(self):
+        import mods
+        bid = 'aabbccdd11223344556677889900aabb'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exe_dir = root / 'ExeFS'; exe_dir.mkdir()
+            self._make_nso(exe_dir / 'main', bid)
+
+            # 1) Valid .ips and .pchtxt apply cleanly with zero [RED] warnings
+            ok_dir = root / 'ok_mods'
+            (ok_dir / 'good/exefs').mkdir(parents=True)
+            ips_data = b'PATCH' + b'\x00\x01\x04' + b'\x00\x04' + b'\x1f\x20\x03\xd5' + b'EOF'
+            p_ips = ok_dir / 'good/exefs' / f'{bid}.ips'
+            p_ips.write_bytes(ips_data)
+            p_pch = ok_dir / 'good/exefs/extra.pchtxt'
+            p_pch.write_text(f'@nsobid-{bid}\n@enabled\n00000108 C0035FD6\n', encoding='utf-8')
+            logs = []
+            cuts, diags = mods.cuts_for([p_ips, p_pch], exe_dir, ['main'], registered={}, log=logs.append, mods_dir=ok_dir)
+            self.assertEqual(len(cuts.get(bid, [])), 2)
+            self.assertTrue(all(x['status'] == 'applied' and x['applied'] == 1 and x['skipped'] == 0 for x in diags))
+            self.assertFalse(any('[RED]' in m for m in logs))
+
+            # 2) Mismatch, overlap, OOB, invalid IPS, inactive pchtxt, malformed pchtxt all emit [RED] + structured diagnostics
+            bad_dir = root / 'bad_mods'
+            (bad_dir / 'm/exefs').mkdir(parents=True)
+            p_mismatch = bad_dir / 'm/exefs/deadbeef11223344.ips'
+            p_mismatch.write_bytes(ips_data)
+            p_invalid = bad_dir / 'm/exefs/bad.ips'
+            p_invalid.write_bytes(b'NOPE!')
+            p_inactive = bad_dir / 'm/exefs/inactive.pchtxt'
+            p_inactive.write_text(f'@nsobid-{bid}\n00000104 1F2003D5\n', encoding='utf-8')
+            p_partial = bad_dir / 'm/exefs/partial.pchtxt'
+            p_partial.write_text(
+                f'@nsobid-{bid}\n@enabled\n'
+                '00000104 1F2003D5\n'      # overlaps registered cut at offset 0x4
+                '00009000 1F2003D5\n'      # out of bounds
+                '00000108 GGGG\n'          # malformed line
+                '0000010C C0035FD6\n',     # valid!
+                encoding='utf-8',
+            )
+            registered = {bid: [[0x4, '00000000', '1f2003d5', 'profile cut']]}
+            logs.clear()
+            cuts2, diags2 = mods.cuts_for(
+                [p_mismatch, p_invalid, p_inactive, p_partial],
+                exe_dir, ['main'], registered=registered, log=logs.append, mods_dir=bad_dir,
+            )
+            self.assertEqual(len(cuts2.get(bid, [])), 1)
+            self.assertEqual(cuts2[bid][0][0], 0x0c)
+            by_file = {Path(d_item['file']).name: d_item for d_item in diags2}
+            self.assertEqual(by_file['deadbeef11223344.ips']['status'], 'skipped')
+            self.assertEqual(by_file['deadbeef11223344.ips']['reasons'][0]['code'], 'build_id_mismatch')
+            self.assertEqual(by_file['bad.ips']['status'], 'skipped')
+            self.assertEqual(by_file['bad.ips']['reasons'][0]['code'], 'invalid_ips')
+            self.assertEqual(by_file['inactive.pchtxt']['status'], 'skipped')
+            self.assertEqual(by_file['inactive.pchtxt']['reasons'][0]['code'], 'inactive_pchtxt')
+            self.assertEqual(by_file['partial.pchtxt']['status'], 'partial')
+            self.assertEqual(by_file['partial.pchtxt']['applied'], 1)
+            partial_codes = {r['code'] for r in by_file['partial.pchtxt']['reasons']}
+            self.assertEqual(partial_codes, {'profile_overlap', 'out_of_bounds', 'malformed_pchtxt'})
+            self.assertTrue(any('[RED]' in m and 'not a module of this game version' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'overlaps a cut' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'missing @enabled' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'malformed patch line' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'outside main' in m for m in logs))
+
 
 class UpstreamParity(unittest.TestCase):
     def _shim_env(self):
@@ -830,6 +946,77 @@ print('packed_romfs mods ok')
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertIn('packed_romfs mods ok', r.stdout)
 
+    def test_rewrite_emits_mods_event_for_arm32_and_aarch64(self):
+        import build_ipa_windows as biw
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exe_dir = root / 'ExeFS'; exe_dir.mkdir()
+            out_dir = root / 'patched'; out_dir.mkdir()
+            (exe_dir / 'main.npdm').write_bytes(b'META')
+            bid = '11223344556677889900aabbccddeeff'
+            # Minimal uncompressed NSO0
+            seg0 = b'\x00' * 0x100
+            hdr = bytearray(0x100)
+            hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', hdr, 0x10, 0x100, 0, len(seg0))
+            struct.pack_into('<III', hdr, 0x20, 0x200, len(seg0), 0)
+            struct.pack_into('<III', hdr, 0x30, 0x200, len(seg0), 0)
+            hdr[0x40:0x50] = bytes.fromhex(bid)
+            (exe_dir / 'main').write_bytes(bytes(hdr) + seg0)
+
+            mods_dir = root / 'mods'
+            (mods_dir / 'misplaced_mod').mkdir(parents=True)
+            (mods_dir / 'misplaced_mod' / f'{bid}.ips').write_bytes(b'PATCHEOF')
+            (mods_dir / 'fps_mod/exefs').mkdir(parents=True)
+            (mods_dir / 'fps_mod/exefs/wrong.pchtxt').write_text('@nsobid-deadbeef\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+
+            def make_fake_up(is_aarch64):
+                events, says = [], []
+                class FakeProg:
+                    def event(self, ev, **fields): events.append({'ev': ev, **fields})
+                class FakePg:
+                    def aarch64(self, p): return is_aarch64
+                class FakeUp:
+                    BuildError = RuntimeError
+                    TOOL_PATHS = []
+                    PROG = FakeProg()
+                    pg = FakePg()
+                    UE_DECODE_SECS = 1
+                    def patch_files(self, repo, exe, m, gid=None): return []
+                    def rewrite(self, py, repo, exe, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()): return 'rewritten'
+                    def packed_romfs(self, repo, game, app, *, trinity_overlay=None, source=None): return source
+                    def say(self, msg): says.append(msg)
+                return FakeUp(), events, says
+
+            class FakeGame:
+                def modules_in(self, exe): return ['main']
+
+            # 1) ARM32 target emits [RED] warnings + mods event with arm32_unsupported
+            up32, ev32, say32 = make_fake_up(False)
+            biw.install_hooks(up32, repo=REPO, mods_dir=mods_dir)
+            self.assertEqual(up32.rewrite(sys.executable, REPO, exe_dir, out_dir, {}, root / 'logs', FakeGame()), 'rewritten')
+            self.assertEqual(len(ev32), 1)
+            self.assertEqual(ev32[0]['ev'], 'mods')
+            self.assertEqual(ev32[0]['applied_patches'], 0)
+            self.assertEqual(ev32[0]['skipped_files'], 2)
+            all_codes32 = {r['code'] for it in ev32[0]['items'] for r in it['reasons']}
+            self.assertIn('arm32_unsupported', all_codes32)
+            self.assertIn('misplaced_ips', all_codes32)
+            self.assertTrue(any('[RED]' in m and 'ARM32' in m for m in say32))
+
+            # 2) AArch64 target emits [RED] warnings + mods event for misplaced IPS and build-ID mismatch
+            up64, ev64, say64 = make_fake_up(True)
+            biw.install_hooks(up64, repo=REPO, mods_dir=mods_dir)
+            self.assertEqual(up64.rewrite(sys.executable, REPO, exe_dir, out_dir, {}, root / 'logs', FakeGame()), 'rewritten')
+            self.assertEqual(len(ev64), 1)
+            self.assertEqual(ev64[0]['ev'], 'mods')
+            self.assertEqual(ev64[0]['applied_patches'], 0)
+            self.assertEqual(ev64[0]['skipped_files'], 2)
+            all_codes64 = {r['code'] for it in ev64[0]['items'] for r in it['reasons']}
+            self.assertEqual(all_codes64, {'misplaced_ips', 'build_id_mismatch'})
+            self.assertTrue(any('[RED]' in m and 'exefs/' in m for m in say64))
+            self.assertTrue(any('[RED]' in m and 'not a module of this game version' in m for m in say64))
+
 
 class SharedObjCache(unittest.TestCase):
     def test_shareable_classification_and_write_if_changed(self):
@@ -949,6 +1136,11 @@ class DoctorAndGui(unittest.TestCase):
             ('OK on FIELD', gui.OK, gui.FIELD),
             ('OK on RES_BG', gui.OK, gui.RES_BG),
             ('OK on LOG_BG', gui.OK, gui.LOG_BG),
+            ('WARN on BG', gui.WARN, gui.BG),
+            ('WARN on CARD', gui.WARN, gui.CARD),
+            ('WARN on FIELD', gui.WARN, gui.FIELD),
+            ('WARN on RES_BG', gui.WARN, gui.RES_BG),
+            ('WARN on LOG_BG', gui.WARN, gui.LOG_BG),
             ('BAD on BG', gui.BAD, gui.BG),
             ('BAD on CARD', gui.BAD, gui.CARD),
             ('BAD on FIELD', gui.BAD, gui.FIELD),
@@ -981,6 +1173,101 @@ class DoctorAndGui(unittest.TestCase):
         for name, fg, bg in nontext_pairs:
             ratio = contrast(fg, bg)
             self.assertGreaterEqual(ratio, 3.0, f'{name} contrast {ratio:.2f}:1 < 3.0:1')
+
+    def test_gui_mod_formatting_and_live_validation(self):
+        import importlib.util, time, tkinter as tk
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_mods_test', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_mods_test', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        # Pure formatting checks
+        txt, col = gui.format_prebuild_mods_status(True, '/no/such/dir', None, None)
+        self.assertEqual(col, gui.WARN)
+        self.assertIn('not found', txt)
+
+        txt, col = gui.format_prebuild_mods_status(
+            True, '/m', Path('/m'),
+            {'patches': [Path('/m/a/exefs/x.pchtxt')], 'romfs': [], 'names': ['a'], 'misplaced_ips': [], 'issues': []},
+        )
+        self.assertNotEqual(col, gui.OK)
+        self.assertIn('verified during build', txt)
+
+        txt, col = gui.format_prebuild_mods_status(
+            True, '/m', Path('/m'),
+            {'patches': [], 'romfs': [], 'names': [], 'misplaced_ips': [Path('/m/a/x.ips')],
+             'issues': [{'file': 'a/x.ips', 'mod': 'a', 'code': 'misplaced_ips', 'message': 'IPS file is outside an exefs/ subfolder; move it into exefs/ so it can load.'}]},
+        )
+        self.assertEqual(col, gui.WARN)
+        self.assertIn('exefs/', txt)
+
+        post_skip = gui.format_postbuild_mods_summary({
+            'applied_files': 0, 'skipped_files': 1, 'partial_files': 0,
+            'applied_patches': 0, 'skipped_patches': 1, 'romfs_dirs': 0,
+            'items': [{'file': '60fps/patch.pchtxt', 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                       'reasons': [{'code': 'build_id_mismatch', 'message': 'wrong game version', 'count': 1}]}],
+        })
+        self.assertIsNotNone(post_skip)
+        self.assertEqual(post_skip[1], gui.WARN)
+        self.assertIn('0 code patch(es) applied', post_skip[0])
+        self.assertIn('1 mod file(s) skipped', post_skip[0])
+        self.assertIn('wrong game version', post_skip[0])
+
+        # Live Tkinter App test when a display (or xvfb-run) is available
+        try:
+            probe = tk.Tk(); probe.destroy()
+        except tk.TclError:
+            return
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bad_mods = root / 'bad_mods'
+            (bad_mods / 'my_mod').mkdir(parents=True)
+            (bad_mods / 'my_mod/aabbccdd.ips').write_bytes(b'PATCHEOF')
+            good_mods = root / 'good_mods'
+            (good_mods / 'my_mod/exefs').mkdir(parents=True)
+            (good_mods / 'my_mod/exefs/aabbccdd.pchtxt').write_text('@nsobid-AABBCCDD\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            fake_ipa = root / 'Game.ipa'; fake_ipa.write_bytes(b'PK')
+
+            with mock.patch.object(gui, 'load_settings', return_value={}), \
+                    mock.patch.object(gui, 'save_settings'), \
+                    mock.patch.object(gui.App, '_doctor', lambda self: None), \
+                    mock.patch.object(gui.App, '_updates', lambda self, silent=False: None):
+                app = gui.App()
+                try:
+                    # Editing mods_var directly (without clicking Browse/Auto/Advanced) updates mods_lbl immediately
+                    app.mods_var.set(str(bad_mods))
+                    self.assertEqual(app.mods_lbl.cget('fg'), gui.WARN)
+                    self.assertIn('exefs/', app.mods_lbl.cget('text'))
+
+                    app.mods_var.set(str(good_mods))
+                    self.assertNotEqual(app.mods_lbl.cget('fg'), gui.OK)
+                    self.assertIn('verified during build', app.mods_lbl.cget('text'))
+
+                    # Simulate completed build with skipped mods while details stays collapsed
+                    if app.details:
+                        app._toggle_details()
+                    self.assertFalse(app.details)
+                    app.current = {'name': 'Test Game', 'files': []}
+                    app.started = time.time() - 5
+                    app.warn = ['mod 60fps/patch.pchtxt: wrong game version']
+                    app.out_ipa = str(fake_ipa)
+                    app._event({
+                        'ev': 'mods',
+                        'applied_files': 0, 'skipped_files': 1, 'partial_files': 0,
+                        'applied_patches': 0, 'skipped_patches': 1, 'romfs_dirs': 0,
+                        'items': [{'file': '60fps/patch.pchtxt', 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                                   'reasons': [{'code': 'build_id_mismatch', 'message': 'wrong game version', 'count': 1}]}],
+                    })
+                    with mock.patch.object(app.library, 'finish'):
+                        app._done(0)
+                    self.assertFalse(app.details)
+                    self.assertEqual(app.res_mods.winfo_manager(), 'pack')
+                    self.assertIn('1 mod file(s) skipped', app.res_mods.cget('text'))
+                    self.assertIn('wrong game version', app.res_mods.cget('text'))
+                finally:
+                    app.destroy()
 
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
         import love_shaders, zbic
