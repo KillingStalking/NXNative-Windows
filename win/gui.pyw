@@ -123,7 +123,7 @@ def enable_file_drop(win, callback):
 
 def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
                    app_name='', lang='Auto', bundle_id='', show_fps=True, icon='',
-                   mods_dir='', pso_ios_min='Auto', clean_obj=False):
+                   mods_dir='', pso_ios_min='Auto', clean_obj=False, delete_extracted=False):
     """Build the argv list for win/build_ipa_windows.py from GUI options (pure helper for tests & GUI)."""
     cmd = [console_python(), '-u', str(WIN / 'build_ipa_windows.py'), str(folder), '--progress', 'json']
     if keys and not is_nup: cmd += ['-k', str(keys)]
@@ -138,6 +138,7 @@ def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
     if mods_dir.strip(): cmd += ['--mods', mods_dir.strip()]
     if pso_ios_min and pso_ios_min != 'Auto': cmd += ['--pso-ios-min', pso_ios_min]
     if clean_obj: cmd += ['--clean-obj']
+    if delete_extracted and not split: cmd += ['--no-keep-extracted']
     return cmd
 
 
@@ -348,7 +349,7 @@ class App(tk.Tk):
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
         self.library = library.Library(STATE / 'library.json')
-        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = False
+        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cleaning = self.cancelled = False
         self.current = self.browser = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
@@ -362,6 +363,7 @@ class App(tk.Tk):
         self.mods_var = tk.StringVar(value=self.s.get('mods_dir', ''))
         self.pso_min_var = tk.StringVar(value=self.s.get('pso_ios_min', 'Auto'))
         self.clean_obj_var = tk.BooleanVar(value=False)
+        self.delete_extracted_var = tk.BooleanVar(value=bool(self.s.get('delete_extracted', False)))
         self.mods_enabled_var = tk.BooleanVar(value=self.s.get('mods_enabled', True))
         self.achievements_var = tk.BooleanVar(value=self.s.get('achievements', True))
         self.adv_open = False
@@ -633,6 +635,16 @@ class App(tk.Tk):
         tk.Checkbutton(checks, text='Clear shared compile cache (--clean-obj)', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
                        selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
 
+        cleanup = tk.Frame(parent, bg=CARD); cleanup.pack(fill='x', pady=(6, 0))
+        self.delete_extracted_chk = tk.Checkbutton(
+            cleanup, text='Delete extracted files after build', variable=self.delete_extracted_var,
+            bg=CARD, fg=TEXT, disabledforeground=FAINT, selectcolor=FIELD,
+            activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD),
+        )
+        self.delete_extracted_chk.pack(anchor='w')
+        self.delete_extracted_hint = tk.Label(cleanup, text='', bg=CARD, fg=FAINT, font=(FONT, 8), anchor='w')
+        self.delete_extracted_hint.pack(fill='x', padx=(22, 0))
+
     def _toggle_adv(self):
         self.adv_open = not self.adv_open
         if self.adv_open:
@@ -743,6 +755,13 @@ class App(tk.Tk):
             tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
         for i, tl in enumerate(self.tiles): tl.select(i == int(self.split))
         for i, tl in enumerate(self.iml_tiles): tl.select(i == int(not self.iml))
+        if hasattr(self, 'delete_extracted_chk'):
+            if self.split:
+                self.delete_extracted_chk.configure(state='disabled', fg=FAINT)
+                self.delete_extracted_hint.configure(text='Unavailable with App + data folder (separate RomFS builds require extracted files).')
+            else:
+                self.delete_extracted_chk.configure(state='normal', fg=TEXT)
+                self.delete_extracted_hint.configure(text='Removes <TitleID>_build/extract/ after the IPA finishes (--no-keep-extracted).')
         what = 'The IPA and its data folder are' if self.split else 'The IPA is'
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
         else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
@@ -934,6 +953,12 @@ class App(tk.Tk):
         def details(event=None):
             for widget in right.winfo_children(): widget.destroy()
             games = selected()
+            if clean_btn is not None:
+                busy = bool(self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning)
+                can_clean = (not busy and len(games) == 1 and library.cleanable_build_folder(games[0]) is not None)
+                clean_btn.configure(state='normal' if can_clean else 'disabled',
+                                    fg=TEXT if can_clean else FAINT,
+                                    cursor='hand2' if can_clean else 'arrow')
             def line(text, color=TEXT, size=10):
                 tk.Label(right, text=text, wraplength=220, justify='left', anchor='w', bg=CARD, fg=color,
                          font=(FONT, size)).pack(fill='x', padx=15, pady=3)
@@ -1032,11 +1057,39 @@ class App(tk.Tk):
             if folder and (Path(folder) / 'logs').is_dir(): self._reveal_in_folder(Path(folder) / 'logs')
             else: messagebox.showinfo('Logs', 'No stage logs are available for this build.', parent=win)
 
+        def clean_build():
+            if self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning:
+                messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
+            games_sel = selected()
+            if len(games_sel) != 1: return
+            game = games_sel[0]
+            folder = library.cleanable_build_folder(game)
+            if folder is None:
+                details()
+                messagebox.showinfo('Clean build folder', 'This build folder cannot be deleted.', parent=win); return
+            msg = (f'Delete the build folder of {game["name"]}?\n\n{folder}\n\n'
+                   'Your game files and finished IPA stay in place. The next build will recreate this folder from extraction on, so it will take longer.')
+            if not messagebox.askyesno('Clean build folder', msg, parent=win): return
+            self.cleaning = True
+            details()
+            self.live.configure(text=f'Cleaning build folder  ·  {game["name"]}…')
+            all_games = list(lib.games.values()) + list(lib.history)
+            target_game = dict(game)
+            def worker():
+                err = None
+                try: library.clean_build_folder(all_games, target_game)
+                except OSError as exc: err = exc
+                self.q.put(('cleaned', (win, target_game['name'], folder, err)))
+            threading.Thread(target=worker, daemon=True).start()
+
         def action(label, command, primary=False):
-            tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
+            btn = tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
                       activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
-                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
-                      **focus_style(BG)).pack(side='left', padx=(0, 10))
+                      disabledforeground=FAINT, font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7,
+                      cursor='hand2', **focus_style(BG))
+            btn.pack(side='left', padx=(0, 10))
+            return btn
+        clean_btn = None
         if tab == 'Queue':
             action('Pause after current' if self.running_queue else 'Run queue', run, True)
             action('Remove from queue', remove)
@@ -1045,6 +1098,7 @@ class App(tk.Tk):
             action('Add to queue', add)
             action('Show IPA', reveal)
             if tab == 'History': action('Show logs', logs)
+            clean_btn = action('Clean build folder', clean_build)
             if tab == 'Library': action('Forget', remove)
         table.bind('<<TreeviewSelect>>', details)
         if tab != 'Queue':
@@ -1058,8 +1112,8 @@ class App(tk.Tk):
         win = tk.Toplevel(self); win.configure(bg=BG); win.title('Build cache'); dark_title_bar(win)
         win.geometry('660x440')
         tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
-        tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
-                 bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
+        tk.Label(win, text='Compiler caches, extracted files, converted NSPs, and staged copies. Original games, saves, tools, and IPAs stay in place.',
+                 bg=BG, fg=MUTED, font=(FONT, 10), wraplength=620, justify='left', anchor='w').pack(fill='x', padx=18, pady=6)
         choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
                              relief='flat', **focus_style(BORDER))
@@ -1112,9 +1166,9 @@ class App(tk.Tk):
             nonlocal busy
             if busy: return
             files = selected()
-            if self.proc or self.staging or self.maintenance or self.running_queue:
+            if self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning:
                 messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
-            if files and messagebox.askyesno('Clear cache', f'Remove {selected_mb():,.1f} MB of compiler files? Future builds may take longer.', parent=win):
+            if files and messagebox.askyesno('Clear cache', f'Remove {selected_mb():,.1f} MB of build artifacts? Original game files and IPAs stay in place, but future builds may take longer.', parent=win):
                 busy = True
                 info.configure(text='Clearing selected cache files…')
                 games = list(self.library.games.values())
@@ -1175,7 +1229,7 @@ class App(tk.Tk):
         elif not url: messagebox.showinfo('Windows updates', msg)
 
     def _setup(self):
-        if self.proc or self.staging or self.maintenance or self.running_queue: return
+        if self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning: return
         if not messagebox.askyesno('Set up Windows tools',
                 'Install missing Python packages, .NET 10, LLVM, Vulkan SDK, Zstandard and the local ARM32 compiler?\n\n'
                 'WinGet package and source agreements will be accepted. Apple downloads are separate.',
@@ -1183,7 +1237,7 @@ class App(tk.Tk):
         self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32'])
 
     def _maintenance(self, cmd):
-        if self.proc or self.staging or self.maintenance or self.running_queue: return
+        if self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning: return
         self.maintenance = True
         self._pill('Setting up tools…', MUTED)
         if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.destroy()
@@ -1289,13 +1343,20 @@ class App(tk.Tk):
             icon=self.icon_var.get().strip(),
             mods_dir=self.mods_var.get().strip(),
             pso_ios_min=self.pso_min_var.get(),
+            delete_extracted=bool(self.delete_extracted_var.get()),
         )
         save_settings(self.s)
 
     def _start(self, queued=False):
-        if self.maintenance or self.proc or self.staging or (self.running_queue and not queued): return
-        if not self.files or any(not Path(f).is_file() for f in self.files):
+        if self.maintenance or self.proc or self.staging or self.cleaning or (self.running_queue and not queued): return
+        if not self.files:
             messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+        try:
+            library.preflight_build_storage(self.files, out=self.out, split=self.split)
+        except FileNotFoundError:
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Disk space / drive check', str(exc)); return
         is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
         if not is_nup and not Path(self.keys).is_file():
             messagebox.showwarning('prod.keys', 'Choose your prod.keys file before starting.'); return
@@ -1332,6 +1393,7 @@ class App(tk.Tk):
             mods_active=self._active_mods_dir(),
             pso_ios_min=self.pso_min_var.get(),
             clean_obj=bool(self.clean_obj_var.get()),
+            delete_extracted=bool(self.delete_extracted_var.get()),
             achievements=bool(self.achievements_var.get()),
         )
         if is_nup and len(self.files) == 1:
@@ -1358,7 +1420,7 @@ class App(tk.Tk):
             app_name=snap['app_name'], lang=snap['lang'], bundle_id=snap['bundle_id'],
             show_fps=snap['show_fps'], icon=snap['icon'],
             mods_dir=str(mods) if mods else '', pso_ios_min=snap['pso_ios_min'],
-            clean_obj=snap['clean_obj'],
+            clean_obj=snap['clean_obj'], delete_extracted=snap.get('delete_extracted', False),
         )
         self.clean_obj_var.set(False)
         self._clear_log()
@@ -1446,6 +1508,16 @@ class App(tk.Tk):
                 elif kind == 'cache':
                     w, fn = v
                     if w.winfo_exists(): w.after(0, fn)
+                elif kind == 'cleaned':
+                    w, name, folder, err = v
+                    self.cleaning = False
+                    if err is not None:
+                        self.live.configure(text=f'Could not clean build folder  ·  {name}')
+                        messagebox.showerror('Clean build folder', f'Could not delete {folder}:\n{err}',
+                                             parent=w if w.winfo_exists() else self)
+                    else:
+                        self.live.configure(text=f'{name}  ·  Build folder cleared')
+                    if w.winfo_exists(): w.redraw()
                 elif kind == 'exit': self._done(v)
                 elif kind == 'doctor': self._doctor_done(v)
                 elif kind == 'updates': self._update_result(*v)
@@ -1589,8 +1661,8 @@ class App(tk.Tk):
         self.log.configure(state='normal'); self.log.delete('1.0', 'end'); self.log.configure(state='disabled')
 
     def _close(self):
-        if self.maintenance:
-            messagebox.showinfo('Setup running', 'Let setup finish before closing the builder.'); return
+        if self.maintenance or self.cleaning:
+            messagebox.showinfo('Task running', 'Let the current task finish before closing the builder.'); return
         if (self.proc and self.proc.poll() is None) or self.staging:
             if not messagebox.askyesno('Build running', 'Stop the build and close?'): return
             self._cancel()
