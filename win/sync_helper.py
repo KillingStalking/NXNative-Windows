@@ -2,7 +2,7 @@
 """Helper CLI for syncing the Windows port with upstream seedds/nxnative.
 
 Subcommands (each writes structured JSON to --output and prints a brief summary):
-  check          Fetch origin/main and classify upstream changes affecting the Windows port.
+  check          Fetch upstream (auto-detected seedds/nxnative or --remote) and classify changes.
   sync-games     Ensure all dm/games/* profiles in HEAD are checked out in sparse-checkout.
   rebuild-tools  Verify/rebuild native Windows dmsh_xlate.exe and nx_extract.exe with source SHAs.
   verify         Run tool-lock check, win/tests/test_win.py, win/doctor.py, and optional compile_check.py.
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
+DEFAULT_UPSTREAM_URL = 'https://github.com/seedds/nxnative.git'
 
 MIRROR_PREFIXES = (
     'dm/ios/tools/build_ipa.sh',
@@ -86,15 +87,44 @@ def _missing_sparse_games(repo: Path, ref: str) -> tuple[bool, list[str]]:
     return False, missing
 
 
-def cmd_check(repo: Path, out: Path) -> int:
-    _git_output(repo, 'fetch', 'origin')
-    head = _git_output(repo, 'rev-parse', '--short', 'HEAD').strip()
-    upstream = _git_output(repo, 'rev-parse', '--short', 'origin/main').strip()
-    commits = [l for l in _git_output(repo, 'log', '--oneline', 'HEAD..origin/main').splitlines() if l.strip()]
-    local_modified = sorted(l for l in _git_output(repo, 'diff', '--name-only').splitlines() if l.strip())
+def _is_remote_url(value: str) -> bool:
+    return '://' in value or value.startswith('git@') or value.endswith('.git')
 
-    # Tree-only diff: avoids downloading blobs on blob:none partial clones.
-    diff_lines = [l for l in _git_output(repo, 'diff', '--name-status', 'HEAD..origin/main').splitlines() if l.strip()]
+
+def _find_upstream_remote(repo: Path) -> str | None:
+    out = _git_output(repo, 'remote', '-v')
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] != '(fetch)':
+            continue
+        name, url = parts[0], parts[1].rstrip('/').lower()
+        if url.endswith('.git'):
+            url = url[:-4]
+        if url.endswith('/seedds/nxnative') or url.endswith(':seedds/nxnative'):
+            return name
+    return None
+
+
+def _resolve_upstream(repo: Path, remote: str | None, branch: str) -> tuple[str, str]:
+    target = remote or _find_upstream_remote(repo) or DEFAULT_UPSTREAM_URL
+    if _is_remote_url(target):
+        _git_output(repo, 'fetch', '--no-tags', target, branch)
+        return target, 'FETCH_HEAD'
+    _git_output(repo, 'fetch', target, branch)
+    return target, f'{target}/{branch}'
+
+
+def cmd_check(repo: Path, out: Path, remote: str | None = None, branch: str = 'main') -> int:
+    remote_label, target_ref = _resolve_upstream(repo, remote, branch)
+    head = _git_output(repo, 'rev-parse', '--short', 'HEAD').strip()
+    upstream = _git_output(repo, 'rev-parse', '--short', target_ref).strip()
+    commits = [l for l in _git_output(repo, 'log', '--oneline', f'HEAD..{target_ref}').splitlines() if l.strip()]
+    local_modified = sorted(l for l in _git_output(repo, 'diff', '--name-only').splitlines() if l.strip())
+    fork_modified = sorted(l for l in _git_output(repo, 'diff', '--name-only', f'{target_ref}...HEAD').splitlines() if l.strip())
+
+    # Three-dot tree-only diff: avoids downloading blobs on partial clones and
+    # isolates upstream changes since merge-base even on diverged fork branches.
+    diff_lines = [l for l in _git_output(repo, 'diff', '--name-status', f'HEAD...{target_ref}').splitlines() if l.strip()]
     changed = []
     for line in diff_lines:
         parts = line.split('\t')
@@ -104,16 +134,21 @@ def cmd_check(repo: Path, out: Path) -> int:
 
     changed_paths = [c['path'] for c in changed]
     local_set = set(local_modified)
+    fork_set = set(fork_modified)
     overlap = sorted(p for p in changed_paths if p in local_set)
+    fork_overlap = sorted(p for p in changed_paths if p in fork_set)
     mirror = [c for c in changed if _matches(c['path'], MIRROR_PREFIXES)]
     needs_xlate = any(p.startswith('dm/gfx/tools/dmsh_xlate/') or p.startswith('dm/third_party/ryujinx/') for p in changed_paths)
     needs_nx = any(p.startswith('dm/tools/nx_extract/') for p in changed_paths)
     needs_compile = any(_matches(p, COMPILE_CHECK_PREFIXES) for p in changed_paths)
     chain_changed = 'dm/gfx/nvn/dmsh_chain.h' in changed_paths
-    has_wildcard, missing_games = _missing_sparse_games(repo, 'origin/main')
+    has_wildcard, missing_games = _missing_sparse_games(repo, target_ref)
 
     report = {
         'repo': str(repo),
+        'remote': remote_label,
+        'branch': branch,
+        'upstream_ref': target_ref,
         'head': head,
         'upstream': upstream,
         'up_to_date': len(commits) == 0,
@@ -121,6 +156,7 @@ def cmd_check(repo: Path, out: Path) -> int:
         'commits': commits,
         'local_modified': local_modified,
         'overlap_with_local_patches': overlap,
+        'overlap_with_fork_patches': fork_overlap,
         'win_mirror_changes': mirror,
         'chain_changed': chain_changed,
         'needs_xlate_rebuild': needs_xlate,
@@ -132,12 +168,12 @@ def cmd_check(repo: Path, out: Path) -> int:
     }
     _write_json(out, report)
     if report['up_to_date']:
-        print(f'Already up to date at {head}. Report written to: {out}')
+        print(f'Already up to date at {head} (upstream {upstream}). Report written to: {out}')
     else:
         print(
             f'{len(commits)} upstream commit(s) available ({head} -> {upstream}); '
-            f'overlap={len(overlap)}, mirror={len(mirror)}, compile_check={needs_compile}, '
-            f'missing_games={len(missing_games)}. Report written to: {out}'
+            f'overlap={len(overlap)}, fork_overlap={len(fork_overlap)}, mirror={len(mirror)}, '
+            f'compile_check={needs_compile}, missing_games={len(missing_games)}. Report written to: {out}'
         )
     return 0
 
@@ -361,8 +397,10 @@ def main() -> int:
     ap.add_argument('--repo', type=Path, default=DEFAULT_REPO, help='Path to nxnative repository root')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
-    p_check = sub.add_parser('check', help='Fetch origin/main and audit upstream changes')
+    p_check = sub.add_parser('check', help='Fetch upstream and audit upstream changes')
     p_check.add_argument('--output', type=Path, required=True, help='JSON output file path')
+    p_check.add_argument('--remote', default=None, help='Upstream remote name or URL (auto-detects seedds/nxnative if omitted)')
+    p_check.add_argument('--branch', default='main', help='Upstream branch to check (default: main)')
 
     p_games = sub.add_parser('sync-games', help='Ensure all dm/games/* profiles are checked out')
     p_games.add_argument('--output', type=Path, required=True, help='JSON output file path')
@@ -384,7 +422,7 @@ def main() -> int:
 
     try:
         if args.cmd == 'check':
-            return cmd_check(repo, args.output)
+            return cmd_check(repo, args.output, args.remote, args.branch)
         if args.cmd == 'sync-games':
             return cmd_sync_games(repo, args.output)
         if args.cmd == 'rebuild-tools':
