@@ -430,3 +430,48 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    def test_build_ipa_gui_bat_discovers_python_312_plus_and_has_recovery(self):
+        text = (WIN.parent / 'Build-IPA-GUI.bat').read_text(encoding='utf-8')
+        self.assertNotIn('start "" pythonw ', text)
+        self.assertIn('sys.version_info >= (3, 12)', text)
+        self.assertIn('import tkinter', text)
+        self.assertIn('(-3.14 -3.13 -3.12 -3)', text)
+        self.assertIn('start "" pyw %~1 "%GUI%"', text)
+        for folder in (
+            r'%LocalAppData%\Programs\Python\Python314',
+            r'%LocalAppData%\Programs\Python\Python313',
+            r'%LocalAppData%\Programs\Python\Python312',
+            r'%ProgramFiles%\Python314',
+            r'%ProgramFiles%\Python313',
+            r'%ProgramFiles%\Python312',
+        ):
+            self.assertIn(folder, text)
+        self.assertIn('where python', text)
+        self.assertIn(r'%LocalAppData%\Microsoft\WindowsApps', text)
+        self.assertIn('pythonw.exe', text)
+        fail_idx = text.index(':fail')
+        fail_block = text[fail_idx:]
+        self.assertIn('Setup-Windows.bat', fail_block)
+        self.assertIn('pause', fail_block)
+        self.assertIn('exit /b 1', fail_block)
+
+        check_line = next(line for line in text.splitlines() if line.startswith('set "PY_CHECK='))
+        expr = check_line.split('=', 1)[1].rstrip('"')
+        res = subprocess.run([sys.executable, '-c', expr], capture_output=True, text=True)
+        expected = 0 if sys.version_info >= (3, 12) and importlib.util.find_spec('tkinter') else 1
+        self.assertEqual(res.returncode, expected)
+
+    def test_setup_windows_bat_accepts_python_312_plus_before_winget(self):
+        text = (WIN.parent / 'Setup-Windows.bat').read_text(encoding='utf-8')
+        self.assertNotIn('sys.version_info[:2] != (3,14)', text)
+        self.assertIn('sys.version_info >= (3, 12)', text)
+        self.assertIn('import tkinter', text)
+        self.assertIn('(-3.14 -3.13 -3.12 -3)', text)
+        self.assertIn(r'%LocalAppData%\Microsoft\WindowsApps', text)
+        find_idx = text.index('call :find_python')
+        winget_idx = text.index('winget install --id Python.Python.3.14')
+        self.assertLess(find_idx, winget_idx)
+        fail_block = text[text.index(':fail'):]
+        self.assertIn('pause', fail_block)
+        self.assertIn('exit /b 1', fail_block)
+
