@@ -642,6 +642,29 @@ print('signatures ok')
         for sym in sorted(swift_syms):
             self.assertRegex(launcher_m, rf'\b{re.escape(sym)}\s*\(', f'win/ios/Launcher.m missing @_cdecl symbol {sym}')
 
+    def test_launcher_dynamic_type_and_adaptive_layout(self):
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Dynamic Type scaling and UIFontMetrics
+        self.assertIn('adjustsFontForContentSizeCategory = YES', launcher_m)
+        self.assertIn('UIFontMetrics metricsForTextStyle:UIFontTextStyleBody', launcher_m)
+        self.assertIn('scaled_bold_font(UIFontTextStyleTitle3)', launcher_m)
+        self.assertNotIn('cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"Play"', launcher_m)
+        # Adaptive DmLauncherVC layout and scroll view
+        self.assertIn('UIScrollView *cardScroll = [UIScrollView new]', launcher_m)
+        self.assertIn('UITraitHorizontalSizeClass.class', launcher_m)
+        self.assertIn('UITraitPreferredContentSizeCategory.class', launcher_m)
+        self.assertIn('@available(iOS 17.0, *)', launcher_m)
+        self.assertIn('traitCollectionDidChange:', launcher_m)
+        self.assertIn('UIContentSizeCategoryIsAccessibilityCategory(', launcher_m)
+        self.assertIn('playPrefW.priority = UILayoutPriorityDefaultHigh', launcher_m)
+        # Accessible touch targets (>= 44pt, no zero insets)
+        self.assertNotIn('NSDirectionalEdgeInsetsZero', launcher_m)
+        self.assertIn('heightAnchor constraintGreaterThanOrEqualToConstant:44', launcher_m)
+        self.assertIn('widthAnchor constraintGreaterThanOrEqualToConstant:44', launcher_m)
+        # Shared accessibility row stacking helper in DmSettingsVC
+        self.assertIn('configureRowInContentView:', launcher_m)
+        self.assertIn('overrideUserInterfaceStyle = UIUserInterfaceStyleDark', launcher_m)
+
     def test_info_plist_matches_project_yml(self):
         import re, build_app
         yml_lines = (REPO / 'dm/ios/project.yml').read_text(encoding='utf-8').splitlines()
