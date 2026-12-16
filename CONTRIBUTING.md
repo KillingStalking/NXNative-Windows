@@ -12,7 +12,7 @@ Never commit or attach game files, keys, title keys or anything extracted from a
 
 ## Before you start
 
-Work from this fork’s main branch. For Windows changes, run `py -3.14 -m unittest discover -s win/tests -v` from the repository root. See the [technical guide](win/README.md#prerequisites) for build dependencies.
+Work from this fork’s main branch. Install the local git hooks once with `pre-commit install --hook-type pre-commit --hook-type pre-push`, and run `pre-commit run --all-files` to verify a checkout. For Windows changes, run `py -3.14 -m unittest discover -s win/tests -v` from the repository root. See the [technical guide](win/README.md#prerequisites) for build dependencies.
 
 - Read [AGENTS.md](AGENTS.md): it lists where to start for each kind of task, and the rules for profiles, per-build knowledge and the shader translation chain.
 - A crash, a hang or a wrong picture: search the [symptom index](docs/agents/symptoms.md) for the text in the log first.

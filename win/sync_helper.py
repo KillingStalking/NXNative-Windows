@@ -100,7 +100,7 @@ def _find_upstream_remote(repo: Path) -> str | None:
         name, url = parts[0], parts[1].rstrip('/').lower()
         if url.endswith('.git'):
             url = url[:-4]
-        if url.endswith('/seedds/nxnative') or url.endswith(':seedds/nxnative'):
+        if url.endswith(('/seedds/nxnative', ':seedds/nxnative')):
             return name
     return None
 
@@ -138,7 +138,7 @@ def cmd_check(repo: Path, out: Path, remote: str | None = None, branch: str = 'm
     overlap = sorted(p for p in changed_paths if p in local_set)
     fork_overlap = sorted(p for p in changed_paths if p in fork_set)
     mirror = [c for c in changed if _matches(c['path'], MIRROR_PREFIXES)]
-    needs_xlate = any(p.startswith('dm/gfx/tools/dmsh_xlate/') or p.startswith('dm/third_party/ryujinx/') for p in changed_paths)
+    needs_xlate = any(p.startswith(('dm/gfx/tools/dmsh_xlate/', 'dm/third_party/ryujinx/')) for p in changed_paths)
     needs_nx = any(p.startswith('dm/tools/nx_extract/') for p in changed_paths)
     needs_compile = any(_matches(p, COMPILE_CHECK_PREFIXES) for p in changed_paths)
     chain_changed = 'dm/gfx/nvn/dmsh_chain.h' in changed_paths
