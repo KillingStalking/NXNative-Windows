@@ -210,6 +210,10 @@ class Link(tk.Label):
         self.bind('<FocusIn>', self._on_focus_in)
         self.bind('<FocusOut>', self._on_focus_out)
 
+    def set_color(self, color):
+        self.base = color
+        self.configure(fg=PINK_HI if self._focused else self.base)
+
     def _on_focus_in(self, e=None):
         self._focused = True
         self.configure(fg=PINK_HI)
@@ -224,19 +228,28 @@ class Ghost(tk.Canvas):
     def __init__(self, master, text, command, bg=CARD, height=32):
         w = int(len(text) * 7.4) + 34
         super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
-        self.text, self.command, self.hover, self.focused = text, command, False, False
-        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False)); self.bind('<ButtonRelease-1>', lambda e: self.command())
+        self.text, self.command, self.hover, self.focused, self.enabled = text, command, False, False, True
+        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
+        self.bind('<ButtonRelease-1>', lambda e: self.enabled and self.command())
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self._draw()
-    def _h(self, v): self.hover = v; self._draw()
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if not self.enabled: self.hover = False
+        self.configure(cursor='hand2' if self.enabled else 'arrow', takefocus=1 if self.enabled else 0)
+        self._draw()
+    def _h(self, v):
+        if not self.enabled: return
+        self.hover = v; self._draw()
     def _f(self, v): self.focused = v; self._draw()
     def _draw(self):
         self.delete('all'); w, h = int(self['width']), int(self['height'])
         ins = 2 if self.focused else 1
-        outline = FOCUS_COLOR if self.focused else (PINK if self.hover else BORDER)
+        outline = FOCUS_COLOR if self.focused else (PINK if self.hover and self.enabled else BORDER)
         width = FOCUS_THICKNESS if self.focused else 1
-        rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=outline, width=width)
-        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=(FONT, 9, 'bold'))
+        fill = FIELD_HI if (self.hover and self.enabled) else FIELD
+        rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=fill, outline=outline, width=width)
+        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT if self.enabled else FAINT, font=(FONT, 9, 'bold'))
 
 
 class Badge(tk.Canvas):
@@ -368,6 +381,10 @@ class App(tk.Tk):
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
+        self.checking = False
+        self.update_result = None
+        self._updates_win = None
+        self._updates_ui = None
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
@@ -1155,24 +1172,131 @@ class App(tk.Tk):
         box.configure(state='disabled')
 
     def _updates(self, automatic=False):
-        if getattr(self, 'checking', False): return
+        if not automatic:
+            self._open_updates()
+        if self.checking:
+            self._render_updates_dialog()
+            return self._updates_win if not automatic else None
         self.checking = True
+        self._render_updates_dialog()
         def check():
             import updates
-            try: msg, url = updates.check()
-            except Exception as exc:
-                msg, url = f'Could not check the fork for updates. {exc}', ''
-            self.q.put(('updates', (automatic, msg, url)))
+            try:
+                result = updates.check()
+            except Exception:
+                result = updates.UpdateResult(
+                    'error',
+                    'Could not check for updates right now. Open the releases page to check manually.',
+                    updates.RELEASES_URL,
+                    '',
+                )
+            self.q.put(('updates', (automatic, result)))
         threading.Thread(target=check, daemon=True).start()
+        return self._updates_win if not automatic else None
 
-    def _update_result(self, automatic, msg, url):
-        self.checking = False
-        self.update_link.configure(text='Update available' if url else 'Updates')
-        if automatic: return
-        if url and messagebox.askyesno('Windows updates', msg + '\n\nOpen the fork in your browser?'):
+    def _open_updates(self):
+        if self._updates_win and self._updates_win.winfo_exists():
+            self._updates_win.lift()
+            self._render_updates_dialog()
+            return self._updates_win
+        win = tk.Toplevel(self)
+        win.title('NXNative Updates'); win.configure(bg=BG); win.geometry('540x330'); win.minsize(460, 290)
+        self._updates_win = win
+        dark_title_bar(win)
+
+        top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
+        tk.Label(top, text='Windows Updates', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(side='left')
+        status_lbl = tk.Label(top, text='', bg=BG, fg=MUTED, font=(FONT, 9, 'bold'))
+        status_lbl.pack(side='right', pady=(4, 0))
+
+        card = Surface(win, pad=16, radius=14, fill=CARD, outline=BORDER, bg=BG)
+        card.pack(fill='x', padx=18, pady=(0, 14))
+        b = card.body
+        tk.Label(b, text='Current build', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(fill='x')
+        build_lbl = tk.Label(b, text='', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w')
+        build_lbl.pack(fill='x', pady=(2, 10))
+        tk.Frame(b, bg=BORDER, height=1).pack(fill='x', pady=(0, 10))
+        msg_lbl = tk.Label(b, text='', bg=CARD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left', wraplength=460)
+        msg_lbl.pack(fill='x')
+        b.bind('<Configure>', lambda e, m=msg_lbl: m.winfo_exists() and m.configure(wraplength=max(240, e.width)))
+
+        actions = tk.Frame(win, bg=BG); actions.pack(fill='x', padx=18, pady=(0, 12))
+        check_btn = Ghost(actions, 'Check now', lambda: self._updates(False), bg=BG, height=32)
+        check_btn.pack(side='left')
+        open_btn = Ghost(actions, 'Open releases', self._open_update_url, bg=BG, height=32)
+        Ghost(actions, 'Close', win.destroy, bg=BG, height=32).pack(side='right')
+
+        automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
+        def toggle():
+            self.s['check_updates'] = bool(automatic.get())
+            save_settings(self.s)
+        chk = tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
+                             bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                             font=(FONT, 10), **focus_style(BG))
+        chk.pack(side='bottom', anchor='w', padx=18, pady=(0, 14))
+
+        win.bind('<Escape>', lambda e: win.destroy())
+        self._updates_ui = dict(
+            card=card, status=status_lbl, build=build_lbl, message=msg_lbl,
+            check_btn=check_btn, open_btn=open_btn, auto_var=automatic, auto_chk=chk,
+        )
+        self._render_updates_dialog()
+        return win
+
+    def _render_updates_dialog(self):
+        win = self._updates_win
+        ui = self._updates_ui
+        if not win or not ui or not win.winfo_exists():
+            return
+        res = self.update_result
+        if self.checking:
+            status_text, status_color = 'Checking for updates…', MUTED
+        elif res is None:
+            status_text, status_color = 'Not checked yet', MUTED
+        else:
+            status_text, status_color = {
+                'available': ('Update available', PINK_HI),
+                'current': ('Up to date', OK),
+                'unknown': ('Version unknown', MUTED),
+                'error': ('Check failed', BAD),
+            }.get(res.status, ('Updates', MUTED))
+        ui['status'].configure(text=status_text, fg=status_color)
+        ui['build'].configure(text=res.local if (res and res.local) else 'Detecting build…')
+        if self.checking and res is None:
+            msg_text, msg_color = 'Checking the Windows fork for updates…', MUTED
+        elif res is not None:
+            msg_text = res.message
+            msg_color = BAD if res.status == 'error' else TEXT
+        else:
+            msg_text, msg_color = 'Click Check now to check the Windows fork for updates.', MUTED
+        ui['message'].configure(text=msg_text, fg=msg_color)
+        ui['check_btn'].set_enabled(not self.checking)
+        url = res.url if res else ''
+        if url:
+            if not ui['open_btn'].winfo_manager():
+                ui['open_btn'].pack(side='left', padx=(10, 0))
+        else:
+            if ui['open_btn'].winfo_manager():
+                ui['open_btn'].pack_forget()
+        if ui['card'].winfo_exists():
+            ui['card']._fit()
+
+    def _open_update_url(self):
+        url = self.update_result.url if self.update_result else ''
+        if url:
             import webbrowser
             webbrowser.open(url)
-        elif not url: messagebox.showinfo('Windows updates', msg)
+
+    def _update_result(self, automatic, result):
+        self.checking = False
+        self.update_result = result
+        if result.status == 'available':
+            self.update_link.configure(text='Update available')
+            self.update_link.set_color(PINK_HI)
+        else:
+            self.update_link.configure(text='Updates')
+            self.update_link.set_color(MUTED)
+        self._render_updates_dialog()
 
     def _setup(self):
         if self.proc or self.staging or self.maintenance or self.running_queue: return
@@ -1226,13 +1350,6 @@ class App(tk.Tk):
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
         if os.name == 'nt':
             Ghost(btns, 'Install missing', self._setup, bg=BG, height=30).pack(side='left', padx=(0, 8))
-        automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
-        def toggle():
-            self.s['check_updates'] = automatic.get()
-            save_settings(self.s)
-        tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
-                       bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
-                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
         Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 

@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 import zipfile
 
 WIN = Path(__file__).resolve().parents[1]
@@ -167,9 +168,63 @@ class Builder(unittest.TestCase):
         releases = [{'tag_name': 'win-v2.10.0'}, {'tag_name': 'win-v3.0.0', 'prerelease': True},
                     {'tag_name': 'v9.0.0'}, {'tag_name': 'win-v2.9.9'}]
         with mock.patch.object(updates, 'installed', return_value='win-v2.9.0'), mock.patch.object(updates, 'fetch', return_value=releases):
-            self.assertTrue(updates.check()[1].endswith('/win-v2.10.0'))
-        with mock.patch.object(updates, 'installed', return_value='a' * 40), mock.patch.object(updates, 'fetch', return_value={'ahead_by': 0}):
-            self.assertEqual(updates.check()[1], '')
+            res = updates.check()
+            self.assertEqual(res.status, 'available')
+            self.assertTrue(res.url.endswith('/win-v2.10.0'))
+            self.assertEqual(res.local, 'Release win-v2.9.0')
+        with mock.patch.object(updates, 'installed', return_value='win-v2.10.0'), mock.patch.object(updates, 'fetch', return_value=releases):
+            res = updates.check()
+            self.assertEqual(res.status, 'current')
+            self.assertEqual(res.url, '')
+            self.assertEqual(res.local, 'Release win-v2.10.0')
+        sha = 'a' * 40
+        with mock.patch.object(updates, 'installed', return_value=sha), mock.patch.object(updates, 'fetch', return_value={'ahead_by': 3}):
+            res = updates.check()
+            self.assertEqual(res.status, 'available')
+            self.assertTrue(res.url.endswith(f'/compare/{sha}...main'))
+            self.assertIn('3 new commit', res.message)
+            self.assertEqual(res.local, f'Git checkout ({sha[:8]})')
+        with mock.patch.object(updates, 'installed', return_value=sha), mock.patch.object(updates, 'fetch', return_value={'ahead_by': 0}):
+            res = updates.check()
+            self.assertEqual(res.status, 'current')
+            self.assertEqual(res.url, '')
+            self.assertEqual(res.local, f'Git checkout ({sha[:8]})')
+        with mock.patch.object(updates, 'installed', return_value=''), mock.patch.object(updates, 'fetch') as fetch_mock:
+            res = updates.check()
+            fetch_mock.assert_not_called()
+            self.assertEqual(res.status, 'unknown')
+            self.assertEqual(res.url, updates.RELEASES_URL)
+            self.assertIn('no version stamp', res.message.lower())
+            self.assertIn('Source ZIP', res.local)
+
+        err_403 = urllib.error.HTTPError('https://api.github.com', 403, 'Forbidden', {}, None)
+        with mock.patch.object(updates, 'installed', return_value='win-v2.9.0'), mock.patch.object(updates, 'fetch', side_effect=err_403):
+            res = updates.check()
+            self.assertEqual(res.status, 'error')
+            self.assertEqual(res.url, updates.RELEASES_URL)
+            self.assertIn('rate limit', res.message.lower())
+            self.assertNotIn('HTTPError', res.message)
+
+        err_404 = urllib.error.HTTPError('https://api.github.com', 404, 'Not Found', {}, None)
+        with mock.patch.object(updates, 'installed', return_value=sha), mock.patch.object(updates, 'fetch', side_effect=err_404):
+            res = updates.check()
+            self.assertEqual(res.status, 'error')
+            self.assertEqual(res.url, updates.RELEASES_URL)
+            self.assertIn('local commit', res.message.lower())
+
+        err_url = urllib.error.URLError('nodename nor servname provided')
+        with mock.patch.object(updates, 'installed', return_value='win-v2.9.0'), mock.patch.object(updates, 'fetch', side_effect=err_url):
+            res = updates.check()
+            self.assertEqual(res.status, 'error')
+            self.assertEqual(res.url, updates.RELEASES_URL)
+            self.assertIn('connect', res.message.lower())
+
+        for timeout_exc in (TimeoutError('timed out'), urllib.error.URLError(TimeoutError('timed out'))):
+            with mock.patch.object(updates, 'installed', return_value='win-v2.9.0'), mock.patch.object(updates, 'fetch', side_effect=timeout_exc):
+                res = updates.check()
+                self.assertEqual(res.status, 'error')
+                self.assertEqual(res.url, updates.RELEASES_URL)
+                self.assertIn('timed out', res.message.lower())
 
     @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
     def test_gui_queue_survives_failure_and_pauses_on_cancel(self):
@@ -428,5 +483,102 @@ class Builder(unittest.TestCase):
             win2.destroy()
             scan_release.set()
             time.sleep(.05)
+            app.update()
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_updates_dialog_states_and_startup_toggle(self):
+        gui, app = self._make_gui_app()
+
+        def wait_for(pred, timeout=5):
+            deadline = time.monotonic() + timeout
+            while not pred() and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertTrue(pred())
+
+        # 1. Startup check on a source ZIP keeps update_link muted as 'Updates' without opening the dialog
+        zip_result = updates.UpdateResult('unknown', 'This build has no version stamp.', updates.RELEASES_URL, 'Source ZIP (no version stamp)')
+        with mock.patch.object(updates, 'check', return_value=zip_result):
+            app._updates(True)
+            wait_for(lambda: not app.checking and app.update_result == zip_result)
+        self.assertIsNone(app._updates_win)
+        self.assertEqual(app.update_link.cget('text'), 'Updates')
+        self.assertEqual(app.update_link.base, gui.MUTED)
+        self.assertEqual(app.update_link.cget('fg'), gui.MUTED)
+
+        # 2. Manual check opens dialog, shows checking state, disables Check now, deduplicates calls, and accents available update
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        avail_result = updates.UpdateResult('available', 'win-v2.10.0 is available. You have win-v2.9.0.', updates.WEB + '/releases/tag/win-v2.10.0', 'Release win-v2.9.0')
+
+        def slow_check():
+            calls.append(1)
+            started.set()
+            release.wait(5)
+            return avail_result
+
+        with mock.patch.object(updates, 'check', side_effect=slow_check):
+            win = app._updates(False)
+            self.assertTrue(started.wait(2))
+            self.assertTrue(win.winfo_exists())
+            ui = app._updates_ui
+            self.assertIn('Checking for updates', ui['status'].cget('text'))
+            self.assertFalse(ui['check_btn'].enabled)
+            # Duplicate click while checking does not spawn another check
+            app._updates(False)
+            self.assertEqual(len(calls), 1)
+            release.set()
+            wait_for(lambda: not app.checking and app.update_result == avail_result)
+
+        self.assertEqual(app.update_link.cget('text'), 'Update available')
+        self.assertEqual(app.update_link.base, gui.PINK_HI)
+        self.assertEqual(app.update_link.cget('fg'), gui.PINK_HI)
+        app.update_link.event_generate('<Leave>')
+        app.update()
+        self.assertEqual(app.update_link.cget('fg'), gui.PINK_HI)
+        self.assertTrue(ui['check_btn'].enabled)
+        self.assertEqual(ui['build'].cget('text'), 'Release win-v2.9.0')
+        self.assertIn('win-v2.10.0', ui['message'].cget('text'))
+        self.assertTrue(bool(ui['open_btn'].winfo_manager()))
+
+        # 3. Current state hides Open releases and restores muted Updates link
+        cur_result = updates.UpdateResult('current', 'win-v2.10.0 is current.', '', 'Release win-v2.10.0')
+        with mock.patch.object(updates, 'check', return_value=cur_result):
+            app._updates(False)
+            wait_for(lambda: not app.checking and app.update_result == cur_result)
+        self.assertEqual(app.update_link.cget('text'), 'Updates')
+        self.assertEqual(app.update_link.base, gui.MUTED)
+        self.assertFalse(bool(ui['open_btn'].winfo_manager()))
+
+        # 4. Startup checkbox inside Updates dialog persists check_updates to settings.json and is absent from doctor dialog
+        ui['auto_chk'].invoke()
+        app.update()
+        saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertTrue(saved['check_updates'])
+        ui['auto_chk'].invoke()
+        app.update()
+        saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertFalse(saved['check_updates'])
+
+        app._open_doctor()
+        def walk(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from walk(child)
+        doctor_checks = [w for w in walk(app._doctor_win) if w.winfo_class() == 'Checkbutton']
+        self.assertEqual(doctor_checks, [])
+        app._doctor_win.destroy()
+
+        # 5. Closing the Updates dialog while a check is in flight must not raise TclError
+        started.clear()
+        release.clear()
+        with mock.patch.object(updates, 'check', side_effect=slow_check):
+            app._updates(False)
+            self.assertTrue(started.wait(2))
+            win.destroy()
+            release.set()
+            wait_for(lambda: not app.checking)
             app.update()
 

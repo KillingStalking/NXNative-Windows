@@ -62,7 +62,7 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 ## Updating
 
-**Updates** checks the Windows fork at startup and on demand. A release checks for a newer stable Windows version. A Git checkout checks for new commits on the fork’s main branch. Both ask before opening a browser. Installation is manual.
+Click **Updates** in the navigation bar to open the Updates dialog. It shows your current build source, checks the Windows fork on demand, and holds the **Check the Windows fork for updates at startup** preference. A packaged release checks for a newer stable Windows version, and a Git checkout checks for new commits on the fork’s main branch. GitHub source ZIP downloads do not include version metadata (`win/VERSION` or `.git`), so they do not show an **Update available** badge on startup; open the Updates dialog to see that status and use **Open releases** to check manually. Opening the browser and installing updates are always manual.
 
 1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
 2. Close the builder, extract the new ZIP into a fresh folder and run **Setup-Windows.bat** there. Keep your previous folder until the new tool check passes. If the SDK lives in the previous folder, extract it again or point the new tool configuration to it.
