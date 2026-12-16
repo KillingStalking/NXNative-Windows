@@ -970,6 +970,11 @@ class DoctorAndGui(unittest.TestCase):
             ('BORDER on FIELD', gui.BORDER, gui.FIELD),
             ('BORDER on CARD', gui.BORDER, gui.CARD),
             ('BORDER on BG', gui.BORDER, gui.BG),
+            ('FOCUS_COLOR on BG', gui.FOCUS_COLOR, gui.BG),
+            ('GRAD[0] on BG', gui.GRAD[0], gui.BG),
+            ('GRAD[1] on BG', gui.GRAD[1], gui.BG),
+            ('GRAD_HI[0] on BG', gui.GRAD_HI[0], gui.BG),
+            ('GRAD_HI[1] on BG', gui.GRAD_HI[1], gui.BG),
             ('SCROLL_THUMB on BG', gui.SCROLL_THUMB, gui.BG),
             ('SCROLL_ARROW on SCROLL_THUMB', gui.SCROLL_ARROW, gui.SCROLL_THUMB),
             ('DROP_OUTLINE on CARD', gui.DROP_OUTLINE, gui.CARD),
@@ -981,6 +986,94 @@ class DoctorAndGui(unittest.TestCase):
         for name, fg, bg in nontext_pairs:
             ratio = contrast(fg, bg)
             self.assertGreaterEqual(ratio, 3.0, f'{name} contrast {ratio:.2f}:1 < 3.0:1')
+
+    def test_build_button_focus_ring_inset_geometry(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_btn_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_btn_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        pad = gui.BuildButton.PAD
+        height = gui.BuildButton.H
+        self.assertEqual(height - 2 * pad, 52, 'BuildButton pill height should remain 52px')
+        self.assertGreaterEqual(pad - gui.FOCUS_THICKNESS, 2, 'BuildButton pill inset must exceed FOCUS_THICKNESS by at least 2px')
+
+        class FakeBuildButton:
+            PAD = gui.BuildButton.PAD
+            H = gui.BuildButton.H
+            _pill = gui.BuildButton._pill
+            draw = gui.BuildButton.draw
+
+            def __init__(self, width, state='ready', hover=False, focused=True, frac=0.5):
+                self._w = width
+                self.state = state
+                self.hover = hover
+                self.focused = focused
+                self.frac = frac
+                self.label = 'Build IPA'
+                self.shapes = []
+
+            def delete(self, _tag):
+                self.shapes.clear()
+
+            def winfo_width(self):
+                return self._w
+
+            def create_polygon(self, pts, **kw):
+                xs, ys = pts[0::2], pts[1::2]
+                self.shapes.append(('polygon', (min(xs), min(ys), max(xs), max(ys)), kw))
+
+            def create_oval(self, x0, y0, x1, y1, **kw):
+                self.shapes.append(('oval', (x0, y0, x1, y1), kw))
+
+            def create_rectangle(self, x0, y0, x1, y1, **kw):
+                self.shapes.append(('rect', (x0, y0, x1, y1), kw))
+
+            def create_text(self, *_args, **_kw):
+                pass
+
+        # Narrow widths must return safely without drawing inverted coordinates
+        for narrow in (0, 9, 2 * pad + 3):
+            btn = FakeBuildButton(narrow, state='ready', focused=True)
+            btn.draw()
+            self.assertEqual(btn.shapes, [], f'narrow width {narrow} should skip drawing')
+
+        w = 400
+        for state, hover, frac in (
+            ('ready', False, 0.0),
+            ('ready', True, 0.0),
+            ('done', False, 1.0),
+            ('disabled', False, 0.0),
+            ('running', False, 0.45),
+        ):
+            btn = FakeBuildButton(w, state=state, hover=hover, focused=True, frac=frac)
+            btn.draw()
+            ring_shapes = [
+                (kind, bbox, kw) for kind, bbox, kw in btn.shapes
+                if kw.get('outline') == gui.FOCUS_COLOR and kw.get('width') == gui.FOCUS_THICKNESS
+            ]
+            self.assertEqual(len(ring_shapes), 1, f'{state} should draw one focus ring')
+            _, (rx0, ry0, rx1, ry1), _ = ring_shapes[0]
+            half_ring = gui.FOCUS_THICKNESS / 2.0
+            inner_left = rx0 + half_ring
+            inner_top = ry0 + half_ring
+            inner_right = rx1 - half_ring
+            inner_bottom = ry1 - half_ring
+
+            pill_shapes = [
+                (kind, bbox, kw) for kind, bbox, kw in btn.shapes
+                if not (kw.get('outline') == gui.FOCUS_COLOR and kw.get('width') == gui.FOCUS_THICKNESS)
+            ]
+            self.assertTrue(pill_shapes, f'{state} should draw pill/track geometry')
+            for kind, (x0, y0, x1, y1), _ in pill_shapes:
+                self.assertLessEqual(x0, x1, f'{state} {kind} has inverted x coords')
+                self.assertLessEqual(y0, y1, f'{state} {kind} has inverted y coords')
+                self.assertGreaterEqual(x0 - inner_left, 2.0, f'{state} {kind} left gap < 2px')
+                self.assertGreaterEqual(y0 - inner_top, 2.0, f'{state} {kind} top gap < 2px')
+                self.assertGreaterEqual(inner_right - x1, 2.0, f'{state} {kind} right gap < 2px')
+                self.assertGreaterEqual(inner_bottom - y1, 2.0, f'{state} {kind} bottom gap < 2px')
 
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
         import love_shaders, zbic
