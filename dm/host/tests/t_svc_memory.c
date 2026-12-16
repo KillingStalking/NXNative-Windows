@@ -3,7 +3,9 @@
 #include "../dm.h"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -11,6 +13,7 @@
 
 static int memory_mprotect(void *addr, size_t size, int prot);
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset);
+static int memory_fcntl(int fd, int cmd, ...);
 static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg);
 static _Noreturn void memory_abort(void);
 static int memory_getpagesize(void) {
@@ -24,14 +27,40 @@ static int memory_getpagesize(void) {
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
+#define fcntl memory_fcntl
 #define pthread_create memory_pthread_create
 #define abort memory_abort
 #include "../hle_svc.c"
 #undef abort
 #undef pthread_create
+#undef fcntl
 #undef mprotect
 #undef mmap
 #undef getpagesize
+
+typedef void (*punch_hook_fn)(int fd, const fpunchhole_t *ph);
+static _Atomic punch_hook_fn punch_hook;
+static int memory_fcntl(int fd, int cmd, ...) {
+    if (cmd == F_PUNCHHOLE) {
+        va_list ap;
+        va_start(ap, cmd);
+        fpunchhole_t *ph = va_arg(ap, fpunchhole_t *);
+        va_end(ap);
+        punch_hook_fn fn = atomic_load_explicit(&punch_hook, memory_order_acquire);
+        if (fn) fn(fd, ph);
+        return fcntl(fd, cmd, ph);
+    }
+#if TARGET_OS_IPHONE && defined(F_SETPROTECTIONCLASS)
+    if (cmd == F_SETPROTECTIONCLASS) {
+        va_list ap;
+        va_start(ap, cmd);
+        int cls = va_arg(ap, int);
+        va_end(ap);
+        return fcntl(fd, cmd, cls);
+    }
+#endif
+    return fcntl(fd, cmd);
+}
 
 static int file_worker_starts;
 static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
@@ -701,6 +730,159 @@ static void file_sweep(void) {
     assert(!pages(0, a, 8 * pg));
     guest_file_sweep(); guest_file_sweep();
 }
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int pause_next;
+    int paused;
+    int release;
+    unsigned calls;
+    size_t total_len;
+    size_t max_len;
+} punch_probe_t;
+static punch_probe_t g_punch_probe = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, 0};
+static void sweep_punch_hook(int fd, const fpunchhole_t *ph) {
+    (void)fd;
+    assert(!pthread_mutex_lock(&g_punch_probe.mu));
+    g_punch_probe.calls++;
+    g_punch_probe.total_len += (size_t)ph->fp_length;
+    if ((size_t)ph->fp_length > g_punch_probe.max_len) g_punch_probe.max_len = (size_t)ph->fp_length;
+    if (g_punch_probe.pause_next) {
+        g_punch_probe.pause_next = 0;
+        g_punch_probe.paused = 1;
+        assert(!pthread_cond_broadcast(&g_punch_probe.cv));
+        while (!g_punch_probe.release) assert(!pthread_cond_wait(&g_punch_probe.cv, &g_punch_probe.mu));
+    }
+    assert(!pthread_mutex_unlock(&g_punch_probe.mu));
+}
+static void *sweep_worker(void *arg) {
+    (void)arg;
+    guest_file_sweep();
+    return NULL;
+}
+typedef struct { uintptr_t addr; size_t size; uint64_t result; int zero_ok; } overlap_map_t;
+static void *overlap_map_worker(void *arg) {
+    overlap_map_t *m = arg;
+    m->result = pages(1, m->addr, m->size);
+    if (!m->result) {
+        int z = 1;
+        for (size_t i = 0; i < m->size; i++) {
+            if (((const uint8_t *)m->addr)[i] != 0) { z = 0; break; }
+        }
+        m->zero_ok = z;
+        memset((void *)m->addr, 0xa5, m->size);
+    }
+    return NULL;
+}
+typedef struct { _Atomic int done; } sweep_stress_t;
+static void *sweep_stress_worker(void *arg) {
+    sweep_stress_t *s = arg;
+    while (!atomic_load_explicit(&s->done, memory_order_acquire)) guest_file_sweep();
+    return NULL;
+}
+// Verify cross-word coalescing, unlocked F_PUNCHHOLE execution (non-overlapping memory SVCs never block),
+// and in-flight range pinning (overlapping MapPhysicalMemory waits cleanly without data loss).
+static void file_sweep_concurrency(void) {
+    if (!g_gf_n) return;
+    size_t pg = memory_getpagesize();
+    // 140 host pages spans > 2 full 64-bit bitmap words and fits comfortably inside the synthetic pool.
+    size_t span = 140 * pg;
+    uintptr_t a = alias + 64 * pg, b = alias + 220 * pg;
+    guest_file_sweep(); guest_file_sweep();
+
+    // 1. Cross-word coalescing: a contiguous 140-page aged run punches in 1 call per backing file chunk (not 3 per-word calls).
+    assert(!pages(1, a, span));
+    memset((void *)a, 0x5c, span);
+    assert(!msync((void *)a, span, MS_SYNC));
+    assert(!pages(0, a, span));
+    guest_file_sweep();   // age only
+    size_t expected_chunks = 0;
+    for (uintptr_t cur = a; cur < a + span; ) {
+        size_t off = cur - (uintptr_t)g_as, k = off / g_gf_chunk, in = off - k * g_gf_chunk;
+        size_t fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
+        size_t len = (a + span) - cur < fsz - in ? (a + span) - cur : fsz - in;
+        expected_chunks++;
+        cur += len;
+    }
+    assert(!pthread_mutex_lock(&g_punch_probe.mu));
+    g_punch_probe.pause_next = 0; g_punch_probe.paused = 0; g_punch_probe.release = 0;
+    g_punch_probe.calls = 0; g_punch_probe.total_len = 0; g_punch_probe.max_len = 0;
+    assert(!pthread_mutex_unlock(&g_punch_probe.mu));
+    atomic_store_explicit(&punch_hook, sweep_punch_hook, memory_order_release);
+    guest_file_sweep();
+    atomic_store_explicit(&punch_hook, NULL, memory_order_release);
+    assert(g_punch_probe.calls == expected_chunks && g_punch_probe.total_len == span);
+    if (expected_chunks == 1) assert(g_punch_probe.max_len == span);
+
+    // 2. Pause guest_file_sweep inside F_PUNCHHOLE: non-overlapping SVCs proceed immediately, overlapping MapPhysicalMemory waits on g_punch_cv.
+    assert(!pages(1, a, span));
+    memset((void *)a, 0x3b, span);
+    assert(!msync((void *)a, span, MS_SYNC));
+    assert(!pages(0, a, span));
+    guest_file_sweep();   // age only
+    assert(!pthread_mutex_lock(&g_punch_probe.mu));
+    g_punch_probe.pause_next = 1; g_punch_probe.paused = 0; g_punch_probe.release = 0;
+    g_punch_probe.calls = 0; g_punch_probe.total_len = 0; g_punch_probe.max_len = 0;
+    assert(!pthread_mutex_unlock(&g_punch_probe.mu));
+    atomic_store_explicit(&punch_hook, sweep_punch_hook, memory_order_release);
+    pthread_t sweep_thr;
+    assert(!pthread_create(&sweep_thr, NULL, sweep_worker, NULL));
+    assert(!pthread_mutex_lock(&g_punch_probe.mu));
+    while (!g_punch_probe.paused) assert(!pthread_cond_wait(&g_punch_probe.cv, &g_punch_probe.mu));
+    assert(!pthread_mutex_unlock(&g_punch_probe.mu));
+
+    // Non-overlapping memory SVCs must complete while F_PUNCHHOLE is paused (would deadlock if g_map_lock were held).
+    assert(query(b).state == 0);
+    assert(!pages(1, b, 4 * pg));
+    expect(b, b, 4 * pg, 5, 0, 3);
+    memset((void *)b, 0x61, 4 * pg);
+    assert(*(uint8_t *)b == 0x61 && *(uint8_t *)(b + 4 * pg - 1) == 0x61);
+    assert(!pages(0, b, 4 * pg));
+    assert(query(b).state == 0);
+
+    // Overlapping MapPhysicalMemory must block on g_punch_cv until F_PUNCHHOLE finishes, then see zeroed pages and preserve its writes.
+    overlap_map_t om = {.addr = a, .size = 4 * pg, .result = 1, .zero_ok = 0};
+    pthread_t map_thr;
+    assert(!pthread_create(&map_thr, NULL, overlap_map_worker, &om));
+    for (;;) {
+        assert(!pthread_mutex_lock(&g_map_lock));
+        int w = g_punch_waiters;
+        assert(!pthread_mutex_unlock(&g_map_lock));
+        if (w > 0) break;
+        sched_yield();
+    }
+    assert(!pthread_mutex_lock(&g_punch_probe.mu));
+    g_punch_probe.release = 1;
+    assert(!pthread_cond_broadcast(&g_punch_probe.cv));
+    assert(!pthread_mutex_unlock(&g_punch_probe.mu));
+    assert(!pthread_join(sweep_thr, NULL));
+    assert(!pthread_join(map_thr, NULL));
+    atomic_store_explicit(&punch_hook, NULL, memory_order_release);
+    assert(!om.result && om.zero_ok);
+    for (size_t i = 0; i < om.size; i++) assert(((const uint8_t *)om.addr)[i] == 0xa5);
+    assert(!pages(0, om.addr, om.size));
+    guest_file_sweep(); guest_file_sweep();
+
+    // 3. Concurrent stress: race guest_file_sweep against overlapping and non-overlapping map/unmap/query churn.
+    sweep_stress_t stress = {.done = 0};
+    assert(!pthread_create(&sweep_thr, NULL, sweep_stress_worker, &stress));
+    for (unsigned round = 0; round < 32; round++) {
+        size_t n = (8 + (round % 4) * 20) * pg;
+        assert(!pages(1, a, n));
+        for (size_t i = 0; i < n; i += pg) assert(((const uint8_t *)a)[i] == 0);
+        memset((void *)a, (int)(0x20 + round), n);
+        assert(!pages(1, b, 2 * pg));
+        assert(query(b).state == 5);
+        memset((void *)b, (int)(0x80 + round), 2 * pg);
+        assert(*(uint8_t *)a == (uint8_t)(0x20 + round));
+        assert(*(uint8_t *)b == (uint8_t)(0x80 + round));
+        assert(!pages(0, a, n));
+        assert(!pages(0, b, 2 * pg));
+    }
+    atomic_store_explicit(&stress.done, 1, memory_order_release);
+    assert(!pthread_join(sweep_thr, NULL));
+    guest_file_sweep(); guest_file_sweep();
+}
 static int region_external_pager(const void *addr) {
     vm_address_t a = (vm_address_t)addr; vm_size_t sz = 0; natural_t depth = 0;
     vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
@@ -1247,7 +1429,7 @@ int main(int argc, char **argv) {
     }
 #endif
     layout_order(); readonly_shared_memory(); transfer_memory_setup();
-    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
+    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_sweep_concurrency(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();
     if (!mem_map_limit_on()) metadata_limit();
 #ifdef TEST_REAL_DIRTY
