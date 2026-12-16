@@ -542,8 +542,12 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     if not (gd / 'game.tsv').exists(): die(f'no game profile {gd}/game.tsv')
     if not (patched / 'main.fixups.tsv').exists(): die(f'no rewritten main in {patched} (run dm/tools/patch_nso.py first)')
     mods = py(DM / 'games/game.py', 'modules', game_id, patched).split()
-    exts = ARM32_OUTPUT_EXTS if prof.get('arch', '') == '32' else ('patched.bin', 'fixups.tsv')
     for m in mods:
+        fixups = patched / f'{m}.fixups.tsv'
+        if not fixups.is_file(): die(f'missing rewritten module file {fixups}')
+        is_arm32 = any(re.match(r'^# ARCH\s+(0x)?32(\s|$)', ln)
+                       for ln in fixups.read_text(encoding='utf-8', errors='replace').splitlines())
+        exts = ARM32_OUTPUT_EXTS if is_arm32 else ('patched.bin',)
         for ext in exts:
             module_file = patched / f'{m}.{ext}'
             if not module_file.is_file(): die(f'missing rewritten module file {module_file}')
@@ -618,7 +622,7 @@ def apply_launcher_defaults(path, spec):
 def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False, extra_patched=()):
     gd = prof.dir
     td.mkdir(parents=True, exist_ok=True)
-    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
+    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.exefs.tsv'):
         for f in patched.glob(pat): shutil.copy2(f, td)
     if (patched / 'nro.tsv').exists(): shutil.copy2(patched / 'nro.tsv', td)
     if gfx in ('vulkan', 'gl', 'none'):
