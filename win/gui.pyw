@@ -26,8 +26,9 @@ FOCUS_COLOR = PINK_HI
 FOCUS_THICKNESS = 2
 GRAD = ((0xcf, 0x16, 0x66), (0xc7, 0x13, 0x61))       # the Build button: pink with a slight fall-off, no second hue
 GRAD_HI = ((0xd4, 0x18, 0x6a), (0xcc, 0x14, 0x64))
-OK, BAD = '#46e0a0', '#ff5c7a'
+OK, BAD, WARN = '#46e0a0', '#ff5c7a', '#f4c553'
 RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
+WARN_BG, WARN_OUTLINE = '#1c170f', '#c9962c'
 CAP_BG, DROP_BG, DROP_OUTLINE, LOG_BG = '#1b111c', '#16161c', '#6c6c80', '#0d0d11'
 SCROLL_THUMB, SCROLL_ARROW = '#626275', TEXT
 FONT = 'Segoe UI Variable Text'
@@ -502,6 +503,11 @@ class App(tk.Tk):
         self.adv = tk.Frame(self.c3.body, bg=CARD)
         self._build_advanced(self.adv)
 
+        # pre-build compatibility banner (shown above Build IPA only when warnings apply)
+        self.compat_warnings = []
+        self.compat_card = Surface(wrap, pad=14, radius=14, fill=WARN_BG, outline=WARN_OUTLINE)
+        self.compat_card.body.configure(bg=WARN_BG)
+
         # build
         self.btn = BuildButton(wrap, self._start); self.btn.pack(fill='x')
         under = tk.Frame(wrap, bg=BG); under.pack(fill='x', pady=(10, 0), padx=4)
@@ -751,7 +757,36 @@ class App(tk.Tk):
             if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
             else: self.btn.set('disabled', 'Add game files and prod.keys to start')
         self._update_mods_summary()
+        self._refresh_compat()
         self.after_idle(self._fit_all)
+
+    def _refresh_compat(self):
+        for wdg in self.compat_card.body.winfo_children():
+            wdg.destroy()
+        info = library.assess_compatibility(self.files, split=self.split, root=REPO)
+        self.compat_warnings = info['warnings']
+        if not self.compat_warnings:
+            self.compat_card.pack_forget()
+            return
+        cb = self.compat_card.body
+        head = tk.Frame(cb, bg=WARN_BG)
+        head.pack(fill='x')
+        tk.Label(head, text='⚠', bg=WARN_BG, fg=WARN, font=(FONT_D, 13, 'bold')).pack(side='left', padx=(0, 8))
+        count = len(self.compat_warnings)
+        heading = 'Pre-build compatibility notice' if count == 1 else f'Pre-build compatibility notices ({count})'
+        tk.Label(head, text=heading, bg=WARN_BG, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(side='left', fill='x', expand=True)
+        for item in self.compat_warnings:
+            row = tk.Frame(cb, bg=WARN_BG)
+            row.pack(fill='x', pady=(8, 0))
+            tk.Label(row, text=item['title'], bg=WARN_BG, fg=WARN, font=(FONT, 9, 'bold'), anchor='w').pack(fill='x')
+            detail = tk.Label(row, text=item['detail'], bg=WARN_BG, fg=TEXT, font=(FONT, 9), anchor='w', justify='left')
+            detail.pack(fill='x', pady=(2, 0))
+            row.bind('<Configure>', lambda e, lbl=detail: lbl.configure(wraplength=max(200, e.width - 4)))
+            if item.get('action') == 'switch_split':
+                act = tk.Frame(row, bg=WARN_BG)
+                act.pack(fill='x', pady=(6, 0))
+                Ghost(act, 'Switch to App + data folder', lambda: self._set_split(True), bg=WARN_BG, height=30).pack(side='left')
+        self.compat_card.pack(fill='x', pady=(0, 12), before=self.btn)
 
     # ---- pickers ----
     def _initial(self): return self.s.get('dir') or str(Path.home())
