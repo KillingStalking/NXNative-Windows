@@ -642,6 +642,39 @@ print('signatures ok')
         for sym in sorted(swift_syms):
             self.assertRegex(launcher_m, rf'\b{re.escape(sym)}\s*\(', f'win/ios/Launcher.m missing @_cdecl symbol {sym}')
 
+    def test_launcher_accessibility_audit(self):
+        import re
+        src = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Shared static row helpers and announcement helper exist
+        for fn in ('post_a11y_announcement', 'add_switch_row', 'add_picker_row', 'add_status_row'):
+            self.assertRegex(src, rf'static\s+\w+\s*\*?\s*{fn}\s*\(', f'missing static helper {fn}')
+        # All UISwitch allocations go through add_switch_row (only 1 [UISwitch new] inside helper)
+        self.assertEqual(len(re.findall(r'\[UISwitch\s+new\]', src)), 1)
+        self.assertGreaterEqual(len(re.findall(r'\badd_switch_row\s*\(', src)), 3)  # def + 2 call sites
+        # Both menu pickers go through add_picker_row (only 1 showsMenuAsPrimaryAction inside helper)
+        self.assertEqual(len(re.findall(r'\.showsMenuAsPrimaryAction\s*=\s*YES', src)), 1)
+        self.assertGreaterEqual(len(re.findall(r'\badd_picker_row\s*\(', src)), 3)  # def + 2 call sites
+        # Both status rows go through add_status_row; Increased Memory Limit keeps visual bullet but plain a11y value
+        self.assertGreaterEqual(len(re.findall(r'\badd_status_row\s*\(', src)), 3)  # def + 2 call sites
+        self.assertIn('add_status_row(c, @"Increased Memory Limit", on ? @"● On" : @"● Off", on ? @"On" : @"Off"', src)
+        # All three UITextField controls assign accessibilityLabel
+        self.assertEqual(len(re.findall(r'tf\.accessibilityLabel\s*=', src)), 3)
+        # Choice picker updates accessibilityValue on selection
+        self.assertIn('wb.accessibilityValue = o[1];', src)
+        # Game title has header trait
+        self.assertIn('name.accessibilityTraits |= UIAccessibilityTraitHeader;', src)
+        # Memory timer updates memoryCell accessibilityValue
+        self.assertIn('w.memoryCell.accessibilityValue = memText;', src)
+        # Async status announcements and Play button loading state
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification', src)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification', src)
+        self.assertIn('cfg.showsActivityIndicator = checking;', src)
+        self.assertIn('@"Checking iCloud…"', src)
+        self.assertIn('post_a11y_announcement(@"Checking iCloud saves")', src)
+        self.assertIn('post_a11y_announcement(me.prewarmStatus)', src)
+        self.assertIn('post_a11y_announcement(status)', src)
+        self.assertIn('post_a11y_announcement(@"Settings reset to tested defaults")', src)
+
     def test_info_plist_matches_project_yml(self):
         import re, build_app
         yml_lines = (REPO / 'dm/ios/project.yml').read_text(encoding='utf-8').splitlines()
