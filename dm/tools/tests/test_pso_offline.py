@@ -762,6 +762,37 @@ class Build(BuildCase):
             self.assertEqual(len(opens), 4)
             self.assertEqual(reuse_calls, 2)
 
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
+    def test_library_digest_image_workers_reuse_pooled_descriptor(self):
+        import romfs_image
+        img = self.lib.parent / 'libs.img'
+        romfs_image.pack(self.lib, img)
+        bases, computes = [('v_bp', 'main0_z', 'f_b', 'main0'), ('v_b', 'main0', 'c_b', 'main0')], [('c_b', 'main0')]
+        expected = po.library_digest(self.lib, bases, computes)
+        main_tid = threading.get_ident()
+        worker_calls = {'open': 0, 'dup': 0, 'close': 0}
+        lock = threading.Lock()
+        orig_open, orig_dup, orig_close = po.romfs._os.open, po.romfs._os.dup, po.romfs._os.close
+        def spy_open(*args, **kwargs):
+            if threading.get_ident() != main_tid:
+                with lock: worker_calls['open'] += 1
+            return orig_open(*args, **kwargs)
+        def spy_dup(*args, **kwargs):
+            if threading.get_ident() != main_tid:
+                with lock: worker_calls['dup'] += 1
+            return orig_dup(*args, **kwargs)
+        def spy_close(*args, **kwargs):
+            if threading.get_ident() != main_tid:
+                with lock: worker_calls['close'] += 1
+            return orig_close(*args, **kwargs)
+        with mock.patch.object(po.romfs._os, 'open', side_effect=spy_open), \
+             mock.patch.object(po.romfs._os, 'dup', side_effect=spy_dup), \
+             mock.patch.object(po.romfs._os, 'close', side_effect=spy_close):
+            actual = po.library_digest(img, bases, computes)
+        self.assertEqual(actual, expected)
+        self.assertEqual(worker_calls, {'open': 0, 'dup': 0, 'close': 0})
+        self.assertNotIn(os.path.abspath(img), po.romfs._descriptor_pool)
+
     def test_batched_multi_arch_hashes_each_metallib_once(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
         computes = [('c_b', f'comp{i}') for i in range(3)]
