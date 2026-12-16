@@ -1102,7 +1102,6 @@ private struct SimpleGameCard: View {
                     systemImage: "slider.horizontal.3",
                     accessibilityLabel: "Configure \(game.name)",
                     help: "Settings, cheats, saves, and logs",
-                    enforceMinimumTarget: false,
                     action: onConfigure
                 )
                 .buttonStyle(.bordered)
