@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import NxNativeCore
 import SwiftUI
 
@@ -148,7 +148,7 @@ struct AppSettingsView: View {
 
                             HStack {
                                 Button {
-                                    pickLibraryFolder()
+                                    OpenPanelHelper.pickLibraryFolder(title: "Add Library Scan Folder", state: state)
                                 } label: {
                                     Label("Add Folder…", systemImage: "folder.badge.plus")
                                 }
@@ -176,10 +176,10 @@ struct AppSettingsView: View {
                                 spacing: 8
                             ) {
                                 Button("Choose…") {
-                                    let panel = NSOpenPanel()
-                                    panel.canChooseFiles = false
-                                    panel.canChooseDirectories = true
-                                    if panel.runModal() == .OK, let url = panel.url {
+                                    if let url = OpenPanelHelper.pickURL(
+                                        canChooseFiles: false,
+                                        canChooseDirectories: true
+                                    ) {
                                         state.globalCloudSavesFolder = url.path
                                     }
                                 }
@@ -277,14 +277,12 @@ struct AppSettingsView: View {
             spacing: 10,
             onSubmit: onChanged,
             onChoose: {
-                let panel = NSOpenPanel()
-                panel.canChooseFiles = chooseFiles ?? !chooseDirectories
-                panel.canChooseDirectories = chooseDirectories
-                if keepSymlinks {
-                    panel.resolvesAliases = false
-                    panel.showsHiddenFiles = true  // .venv
-                }
-                if panel.runModal() == .OK, let url = panel.url {
+                if let url = OpenPanelHelper.pickURL(
+                    canChooseFiles: chooseFiles ?? !chooseDirectories,
+                    canChooseDirectories: chooseDirectories,
+                    resolvesAliases: !keepSymlinks,
+                    showsHiddenFiles: keepSymlinks
+                ) {
                     text.wrappedValue = selection(url)
                     onChanged()
                 }
@@ -293,16 +291,6 @@ struct AppSettingsView: View {
             if let trailingButton {
                 Button(trailingButton.title, action: trailingButton.action)
             }
-        }
-    }
-
-    private func pickLibraryFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Add Library Scan Folder"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            state.addLibraryFolder(url)
         }
     }
 }

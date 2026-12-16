@@ -86,7 +86,7 @@ struct GameDetailView: View {
         )) {
             Button("Choose Source…") {
                 missingSourcePath = nil
-                if pickSourceAndRebuild() {
+                if OpenPanelHelper.pickSourceAndRebuild(for: game, state: state) {
                     onBack()
                 }
             }
@@ -211,7 +211,7 @@ struct GameDetailView: View {
                         case .running:
                             break
                         case .noSavedBuild:
-                            if pickSourceAndRebuild() {
+                            if OpenPanelHelper.pickSourceAndRebuild(for: game, state: state) {
                                 onBack()
                             }
                         case .missingInput(let path):
@@ -1018,12 +1018,12 @@ struct GameDetailView: View {
     }
 
     private func importCheatFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Atmosphère Cheat File (.txt)"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.plainText]
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Import Atmosphère Cheat File (.txt)",
+            canChooseFiles: true,
+            canChooseDirectories: false,
+            allowedContentTypes: [.plainText]
+        ) {
             do {
                 _ = try CheatsStore.importCheatFile(from: url, into: effectiveCheatsFolder)
                 cheatImportError = nil
@@ -1035,11 +1035,11 @@ struct GameDetailView: View {
     }
 
     private func pickCloudFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Cloud Saves Folder"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Choose Cloud Saves Folder",
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) {
             cloudSavesFolder = url.path
             game.preferences.cloudSavesFolder = url.path
         }
@@ -1070,12 +1070,12 @@ struct GameDetailView: View {
     }
 
     private func backupSaves() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Destination Folder for Save Backup"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Choose Destination Folder for Save Backup",
+            canChooseFiles: false,
+            canChooseDirectories: true,
+            canCreateDirectories: true
+        ) {
             do {
                 let dest = try SaveAndLogInspector.backupSaves(for: game, to: url)
                 backupMessage = "Backup created at \(dest.lastPathComponent)"
@@ -1084,17 +1084,6 @@ struct GameDetailView: View {
                 backupMessage = "Backup failed: \(error.localizedDescription)"
             }
         }
-    }
-
-    private func pickSourceAndRebuild() -> Bool {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Source Folder or .nup File for \(game.name)"
-        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
-        panel.prompt = "Rebuild"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
-        return state.rebuild(game, withInputPath: url.path)
     }
 
     private func openOrCreateDirectory(_ url: URL) {
