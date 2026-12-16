@@ -6,7 +6,7 @@
 # into a folder of their own first. Start: double-click Build-IPA-GUI.bat in the repository root, or this file (pythonw).
 import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk
 from pathlib import Path
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 
 WIN = Path(__file__).resolve().parent
 REPO = WIN.parent
@@ -169,6 +169,124 @@ def rounded(c, x1, y1, x2, y2, r, **kw):
     return c.create_polygon(pts, smooth=True, **kw)
 
 
+# ---- font-metric sizing & reflow helpers ----
+def _tk_font(widget, font_spec):
+    """Return a per-root cached tkinter.font.Font for a (family, size[, style]) tuple."""
+    root = widget._root()
+    cache = getattr(root, '_nxw_fonts', None)
+    if cache is None:
+        cache = {}
+        root._nxw_fonts = cache
+    key = tuple(font_spec) if isinstance(font_spec, (list, tuple)) else (font_spec,)
+    if key not in cache:
+        family = key[0]
+        size = int(key[1]) if len(key) > 1 else 9
+        style = str(key[2]).lower() if len(key) > 2 else ''
+        cache[key] = tkfont.Font(
+            root=root, family=family, size=size,
+            weight='bold' if 'bold' in style else 'normal',
+            slant='italic' if 'italic' in style else 'roman',
+            underline='underline' in style,
+        )
+    return cache[key]
+
+
+def measure_text(widget, text, font_spec):
+    """Measure rendered text (width, linespace) in pixels using tkinter.font.Font."""
+    f = _tk_font(widget, font_spec)
+    return f.measure(text), f.metrics('linespace')
+
+
+def font_linespace(widget, font_spec):
+    """Return the rendered line height in pixels for font_spec."""
+    return _tk_font(widget, font_spec).metrics('linespace')
+
+
+def ghost_size(text_w, line_h, min_height=32, pad_x=28, pad_y=14):
+    """Pure sizing formula for Ghost outline buttons from measured text metrics."""
+    h = max(min_height, int(math.ceil(line_h)) + pad_y)
+    w = int(math.ceil(text_w)) + max(pad_x, h)
+    return w, h
+
+
+def box_size(text_w, line_h, min_w=34, min_h=34, pad_x=12, pad_y=10, square=False):
+    """Pure sizing formula for Badge and logo boxes from measured text metrics."""
+    w = max(min_w, int(math.ceil(text_w)) + pad_x)
+    h = max(min_h, int(math.ceil(line_h)) + pad_y)
+    if square:
+        side = max(w, h)
+        return side, side
+    return w, h
+
+
+def build_button_height(line_h, min_height=58, pad_y=24):
+    """Pure sizing formula for BuildButton height from its tallest label line height."""
+    return max(min_height, int(math.ceil(line_h)) + pad_y)
+
+
+def pill_size(text_w, line_h, min_height=30, dot_size=8, pad_left=14, dot_gap=8, pad_right=14, pad_y=10):
+    """Pure sizing formula for the header status pill: returns (w, h, dot_d, text_x)."""
+    h = max(min_height, int(math.ceil(line_h)) + pad_y)
+    dot_d = max(dot_size, int(round(h * 0.27)))
+    text_x = pad_left + dot_d + dot_gap
+    w = text_x + int(math.ceil(text_w)) + pad_right
+    return w, h, dot_d, text_x
+
+
+def drop_metrics(width, plus_h, title_w, title_h, sub_w, sub_h, min_height=118):
+    """Pure sizing and vertical layout formula for the drag-and-drop canvas."""
+    wrap = max(120, int(width) - 48)
+    title_lines = max(1, int(math.ceil(title_w / wrap)))
+    sub_lines = max(1, int(math.ceil(sub_w / wrap)))
+    circle_d = max(34, int(math.ceil(plus_h)) + 10)
+    top_pad = 18
+    circle_y1 = top_pad
+    circle_y2 = circle_y1 + circle_d
+    plus_y = circle_y1 + circle_d // 2
+    gap1 = max(12, int(round(title_h * 0.6)))
+    title_y = circle_y2 + gap1
+    gap2 = max(6, int(round(sub_h * 0.4)))
+    sub_y = title_y + int(math.ceil(title_lines * title_h)) + gap2
+    bottom_pad = 18
+    height = max(min_height, sub_y + int(math.ceil(sub_lines * sub_h)) + bottom_pad)
+    return {
+        'wrap': wrap,
+        'circle_d': circle_d,
+        'circle_y1': circle_y1,
+        'circle_y2': circle_y2,
+        'plus_y': plus_y,
+        'gap2': gap2,
+        'title_y': title_y,
+        'sub_y': sub_y,
+        'bottom_pad': bottom_pad,
+        'height': height,
+    }
+
+
+def treeview_rowheight(line_h, min_height=39, pad_y=16):
+    """Pure sizing formula for Games.Treeview rowheight from (FONT, 10) line height."""
+    return max(min_height, int(math.ceil(line_h)) + pad_y)
+
+
+def bind_wrap(container, label, pad=0, min_width=120):
+    """Bind dynamic wraplength on label to container width, guarding against redundant configure calls."""
+    def _update(e=None):
+        if not label.winfo_exists() or not container.winfo_exists():
+            return
+        width = e.width if e is not None else container.winfo_width()
+        if width <= 1 and e is None and container.master is not None:
+            width = container.master.winfo_width()
+        if width <= 1:
+            return
+        p = pad() if callable(pad) else pad
+        wrap = max(min_width, int(width - p))
+        if int(float(label.cget('wraplength') or 0)) != wrap:
+            label.configure(wraplength=wrap)
+    container.bind('<Configure>', _update, add='+')
+    _update()
+    return _update
+
+
 # ---- widgets ----
 class Surface(tk.Canvas):
     """A rounded card: the canvas draws the card, self.body (a Frame) holds the content and sets the card's height"""
@@ -187,12 +305,15 @@ class Surface(tk.Canvas):
         rounded(self, ins, ins, w - ins, h - ins, self.radius, fill=self.fill, outline=self.outline, width=ow, tags='card'); self.tag_lower('card')
 
     def _fit(self, e=None):   # the card's height follows its content's requested height (the content of a too-short canvas is unmapped and reports no size)
+        if not self.winfo_exists() or not self.body.winfo_exists(): return
         self.body.update_idletasks()
+        if not self.winfo_exists() or not self.body.winfo_exists(): return
         h = self.body.winfo_reqheight() + 2 * self.pad
         if int(float(self['height'])) != h: self.configure(height=h)
 
     @staticmethod
     def fit_all(w):
+        if not w.winfo_exists(): return
         for c in w.winfo_children():
             Surface.fit_all(c)
             if isinstance(c, Surface): c._fit()
@@ -221,9 +342,11 @@ class Link(tk.Label):
 
 class Ghost(tk.Canvas):
     """A small rounded outline button"""
-    def __init__(self, master, text, command, bg=CARD, height=32):
-        w = int(len(text) * 7.4) + 34
-        super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
+    def __init__(self, master, text, command, bg=CARD, height=None):
+        self._font = (FONT, 9, 'bold')
+        tw, lh = measure_text(master, text, self._font)
+        w, h = ghost_size(tw, lh, min_height=32 if height is None else height)
+        super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
         self.text, self.command, self.hover, self.focused = text, command, False, False
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False)); self.bind('<ButtonRelease-1>', lambda e: self.command())
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
@@ -236,14 +359,17 @@ class Ghost(tk.Canvas):
         outline = FOCUS_COLOR if self.focused else (PINK if self.hover else BORDER)
         width = FOCUS_THICKNESS if self.focused else 1
         rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=outline, width=width)
-        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=(FONT, 9, 'bold'))
+        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=self._font)
 
 
 class Badge(tk.Canvas):
     def __init__(self, master, text, bg=CARD, size=34, fill=PINK_DEEP, fg=PINK):
-        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0, takefocus=0)
-        rounded(self, 1, 1, size - 1, size - 1, 10, fill=fill, outline='')
-        self.create_text(size // 2, size // 2, text=text, fill=fg, font=(FONT_D, 8 if len(text) > 2 else 10, 'bold'))
+        font = (FONT_D, 8 if len(text) > 2 else 10, 'bold')
+        tw, lh = measure_text(master, text, font)
+        w, h = box_size(tw, lh, min_w=size, min_h=size)
+        super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, takefocus=0)
+        rounded(self, 1, 1, w - 1, h - 1, min(10, h // 3), fill=fill, outline='')
+        self.create_text(w // 2, h // 2, text=text, fill=fg, font=font)
 
 
 class Choice(Surface):
@@ -255,8 +381,10 @@ class Choice(Surface):
         b = self.body
         self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
         t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
-        t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w'); t1.pack(fill='x')
-        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=290); t2.pack(fill='x')
+        t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w', justify='left'); t1.pack(fill='x')
+        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); t2.pack(fill='x')
+        bind_wrap(t, t1, min_width=100)
+        bind_wrap(t, t2, min_width=100)
         for w in (self, b, self.mark, t, t1, t2):
             w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
@@ -282,7 +410,12 @@ class BuildButton(tk.Canvas):
     """The main action: a pink pill that turns into the build's progress bar while it runs"""
     H = 58
     def __init__(self, master, command):
-        super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
+        lh = max(font_linespace(master, (FONT_D, 13, 'bold')),
+                 font_linespace(master, (FONT_D, 12, 'bold')),
+                 font_linespace(master, (FONT, 11, 'bold')))
+        self.H = build_button_height(lh, min_height=BuildButton.H)
+        lw, _ = measure_text(master, 'Build IPA', (FONT_D, 13, 'bold'))
+        super().__init__(master, width=max(220, int(math.ceil(lw)) + self.H + 16), height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
         self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
@@ -330,8 +463,11 @@ class BuildButton(tk.Canvas):
         elif self.state == 'running':
             rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
             if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
-            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
-            self.create_text(w - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
+            pct = f'{int(self.frac * 100)}%'
+            pct_w, _ = measure_text(self, '100%', (FONT_D, 12, 'bold'))
+            lbl_max = max(60, w - 56 - int(math.ceil(pct_w)))
+            self.create_text(24, self.H // 2, text=self.label, anchor='w', width=lbl_max, fill='#ffffff', font=(FONT, 10, 'bold'))
+            self.create_text(w - 24, self.H // 2, text=pct, anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
         else:
             self._pill(w, w, GRAD_HI if self.hover else GRAD)
             self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
@@ -421,18 +557,22 @@ class App(tk.Tk):
         self.bind_all('<MouseWheel>', _on_wheel)
 
         hdr = tk.Frame(wrap, bg=BG); hdr.pack(fill='x', pady=(0, 18))
-        logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
-        rounded(logo, 1, 1, 45, 45, 12, fill=PINK_DEEP, outline=PINK, width=1)   # a flat monogram tile
-        logo.create_text(23, 23, text='NX', fill=PINK, font=(FONT_D, 15, 'bold'))
-        tt = tk.Frame(hdr, bg=BG); tt.pack(side='left', padx=14)
-        tk.Label(tt, text='NXNative', bg=BG, fg=TEXT, font=(FONT_D, 20, 'bold')).pack(anchor='w')
-        tk.Label(tt, text='Native iPhone & iPad builds, made on Windows', bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w')
-        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right')
+        logo_font = (FONT_D, 15, 'bold')
+        logo_tw, logo_lh = measure_text(hdr, 'NX', logo_font)
+        logo_w, logo_h = box_size(logo_tw, logo_lh, min_w=46, min_h=46, pad_x=16, pad_y=16, square=True)
+        logo = tk.Canvas(hdr, width=logo_w, height=logo_h, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
+        rounded(logo, 1, 1, logo_w - 1, logo_h - 1, min(12, logo_h // 3), fill=PINK_DEEP, outline=PINK, width=1)   # a flat monogram tile
+        logo.create_text(logo_w // 2, logo_h // 2, text='NX', fill=PINK, font=logo_font)
+        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right', anchor='n', pady=(4, 0))
         self._pill_focused, self._pill_state = False, ('Checking tools…', FAINT)
         self.pill.bind('<Button-1>', lambda e: self._open_doctor())
         self.pill.bind('<FocusIn>', lambda e: self._set_pill_focus(True))
         self.pill.bind('<FocusOut>', lambda e: self._set_pill_focus(False))
         self._pill('Checking tools…', FAINT)
+        tt = tk.Frame(hdr, bg=BG); tt.pack(side='left', padx=14, fill='x', expand=True)
+        tk.Label(tt, text='NXNative', bg=BG, fg=TEXT, font=(FONT_D, 20, 'bold'), anchor='w').pack(fill='x')
+        hdr_sub = tk.Label(tt, text='Native iPhone & iPad builds, made on Windows', bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left'); hdr_sub.pack(fill='x')
+        bind_wrap(tt, hdr_sub, min_width=140)
         nav = tk.Frame(wrap, bg=BG)
         nav.pack(fill='x', pady=(0, 10))
         Link(nav, 'Library', lambda: self._browse('Library'), bg=BG, size=10).pack(side='left')
@@ -493,10 +633,14 @@ class App(tk.Tk):
                           Choice(tiles2, 'Off', 'Plain app, no entitlement. For signers that refuse it.', lambda: self._set_iml(False))]
         self.iml_tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.iml_tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
         out = tk.Frame(self.c3.body, bg=CARD); out.pack(fill='x', pady=(12, 0))
-        self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w'); self.out_lbl.pack(side='left')
+        self.adv_link = Link(out, 'Advanced options ▸', self._toggle_adv, color=MUTED); self.adv_link.pack(side='right')
+        self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.out_lbl.pack(side='left')
         self.out_link = Link(out, 'Change', self._pick_out); self.out_link.pack(side='left', padx=8)
         self.out_reset = Link(out, 'Reset', self._reset_out, color=MUTED)
-        self.adv_link = Link(out, 'Advanced options ▸', self._toggle_adv, color=MUTED); self.adv_link.pack(side='right')
+        def _out_pad():
+            extra = self.out_reset.winfo_reqwidth() + 8 if self.out_reset.winfo_ismapped() else 0
+            return self.out_link.winfo_reqwidth() + self.adv_link.winfo_reqwidth() + extra + 28
+        self._sync_out_wrap = bind_wrap(out, self.out_lbl, pad=_out_pad, min_width=120)
 
         # collapsible advanced options inside step 03
         self.adv = tk.Frame(self.c3.body, bg=CARD)
@@ -513,21 +657,25 @@ class App(tk.Tk):
         self.result = Surface(wrap, fill=RES_BG, outline=RES_OUTLINE)
         rb = self.result.body; rb.configure(bg=RES_BG)
         tk.Label(rb, text='✓', bg=RES_BG, fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        Ghost(rb, 'Show in folder', self._open_out, bg=RES_BG).pack(side='right', padx=(10, 0))
         rt = tk.Frame(rb, bg=RES_BG); rt.pack(side='left', fill='x', expand=True)
         tk.Label(rt, text='Your IPA is ready', bg=RES_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
         self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
         self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x')
-        Ghost(rb, 'Show in folder', self._open_out, bg=RES_BG).pack(side='right')
+        bind_wrap(rt, self.res_path)
+        bind_wrap(rt, self.res_hint)
 
         # capture IPA result (runtime-compiled shaders)
         self.cap_card = Surface(wrap, fill=CAP_BG, outline=PINK)
         cb = self.cap_card.body; cb.configure(bg=CAP_BG)
         tk.Label(cb, text='◈', bg=CAP_BG, fg=PINK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG).pack(side='right', padx=(10, 0))
         ct = tk.Frame(cb, bg=CAP_BG); ct.pack(side='left', fill='x', expand=True)
         tk.Label(ct, text='Capture IPA ready — shader capture needed', bg=CAP_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
         self.cap_path = tk.Label(ct, text='', bg=CAP_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
-        self.cap_hint = tk.Label(ct, text='', bg=CAP_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480); self.cap_hint.pack(fill='x')
-        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG).pack(side='right', padx=(10, 0))
+        self.cap_hint = tk.Label(ct, text='', bg=CAP_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.cap_hint.pack(fill='x')
+        bind_wrap(ct, self.cap_path)
+        bind_wrap(ct, self.cap_hint)
 
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
@@ -549,7 +697,7 @@ class App(tk.Tk):
         t = tk.Frame(parent, bg=CARD); t.pack(side='left', padx=(10, 12), fill='x', expand=True)
         tk.Label(t, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
         sub_lbl = tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); sub_lbl.pack(fill='x')
-        t.bind('<Configure>', lambda e, s=sub_lbl: s.configure(wraplength=max(160, e.width)))
+        bind_wrap(t, sub_lbl, min_width=160)
 
     def _set_pill_focus(self, focused):
         self._pill_focused = focused
@@ -557,13 +705,21 @@ class App(tk.Tk):
 
     def _pill(self, text, color):
         self._pill_state = (text, color)
-        c = self.pill; c.delete('all'); w = int(c['width'])
+        c = self.pill
+        font = (FONT, 9)
+        tw, lh = measure_text(c, text, font)
+        w, h, dot_d, text_x = pill_size(tw, lh)
+        if int(float(c['width'])) != w or int(float(c['height'])) != h:
+            c.configure(width=w, height=h)
+        c.delete('all')
         if self._pill_focused:
-            rounded(c, 2, 2, w - 2, 28, 13, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+            rounded(c, 2, 2, w - 2, h - 2, (h - 4) // 2, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
         else:
-            rounded(c, 1, 1, w - 1, 29, 14, fill=CARD, outline=BORDER)
-        c.create_oval(14, 11, 22, 19, fill=color, outline='')
-        c.create_text(30, 15, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=(FONT, 9))
+            rounded(c, 1, 1, w - 1, h - 1, (h - 2) // 2, fill=CARD, outline=BORDER)
+        cy = h // 2
+        r = dot_d // 2
+        c.create_oval(14, cy - r, 14 + dot_d, cy - r + dot_d, fill=color, outline='')
+        c.create_text(text_x, cy, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=font)
 
     def _set_drop_focus(self, focused):
         self._drop_focused = focused
@@ -572,16 +728,36 @@ class App(tk.Tk):
     def _draw_drop(self, hover=None):
         if hover is not None: self._drop_hover = hover
         hover = self._drop_hover
-        c = self.drop; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
-        if w < 10 or h < 10: return
+        c = self.drop; c.delete('all'); w = c.winfo_width()
+        if w < 10: return
+        plus_font = (FONT_D, 18, 'bold')
+        title_font = (FONT, 10, 'bold')
+        sub_font = (FONT, 9)
+        title_txt = 'Drop or click to choose your NSP / XCI / NUP files'
+        sub_txt = 'NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too'
+        _, plus_h = measure_text(c, '+', plus_font)
+        title_w, title_h = measure_text(c, title_txt, title_font)
+        sub_w, sub_h = measure_text(c, sub_txt, sub_font)
+        m = drop_metrics(w, plus_h, title_w, title_h, sub_w, sub_h)
+        t1 = c.create_text(w // 2, m['title_y'], text=title_txt, fill=TEXT, font=title_font,
+                           anchor='n', justify='center', width=m['wrap'])
+        b1 = c.bbox(t1)
+        sub_y = (b1[3] + m['gap2']) if b1 else m['sub_y']
+        t2 = c.create_text(w // 2, sub_y, text=sub_txt, fill=FAINT, font=sub_font,
+                           anchor='n', justify='center', width=m['wrap'])
+        b2 = c.bbox(t2)
+        req_h = max(m['height'], (b2[3] + m['bottom_pad']) if b2 else m['height'])
+        if int(float(c['height'])) != req_h:
+            c.configure(height=req_h)
+        h = max(req_h, c.winfo_height())
         if self._drop_focused:
-            rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else DROP_BG, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+            border = rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else DROP_BG, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
         else:
-            rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else DROP_BG, outline=PINK if hover else DROP_OUTLINE, dash=(6, 4), width=1)
-        c.create_oval(w // 2 - 17, 22, w // 2 + 17, 56, fill=PINK_DEEP, outline='')
-        c.create_text(w // 2, 38, text='+', fill=PINK, font=(FONT_D, 18, 'bold'))
-        c.create_text(w // 2, 76, text='Drop or click to choose your NSP / XCI / NUP files', fill=TEXT, font=(FONT, 10, 'bold'))
-        c.create_text(w // 2, 96, text='NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too', fill=FAINT, font=(FONT, 9))
+            border = rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else DROP_BG, outline=PINK if hover else DROP_OUTLINE, dash=(6, 4), width=1)
+        c.tag_lower(border)
+        r = m['circle_d'] // 2
+        c.create_oval(w // 2 - r, m['circle_y1'], w // 2 + r, m['circle_y1'] + m['circle_d'], fill=PINK_DEEP, outline='')
+        c.create_text(w // 2, m['plus_y'], text='+', fill=PINK, font=plus_font)
 
     def _entry(self, parent, var, placeholder=''):
         e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
@@ -618,8 +794,9 @@ class App(tk.Tk):
         Link(mods_f, 'Browse', self._pick_mods).pack(side='left', padx=(8, 4))
         Link(mods_f, 'Auto', lambda: (self.mods_var.set(''), self._update_mods_summary()), color=MUTED).pack(side='left')
 
-        self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w')
+        self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
+        bind_wrap(parent, self.mods_lbl)
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
             tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, selectcolor=FIELD,
@@ -723,29 +900,36 @@ class App(tk.Tk):
                 tid = title_id([f])   # base titles end in 000, updates in 800, DLC in anything else
                 kind = (p.suffix[1:].upper() if not tid else 'BASE' if tid.endswith('000') else 'UPD' if tid.endswith('800') else 'DLC')
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
-                name = p.name if len(p.name) < 62 else p.name[:58] + '…'
-                tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
                 x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2',
                              padx=8, pady=4, takefocus=1, **focus_style(FIELD)); x.pack(side='right', padx=(10, 4))
                 x.bind('<Button-1>', lambda e, i=i: self._remove(i))
                 x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
                 x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
                 tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
+                name = p.name if len(p.name) < 62 else p.name[:58] + '…'
+                name_lbl = tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left')
+                name_lbl.pack(side='left', padx=12, fill='x', expand=True)
+                bind_wrap(name_lbl, name_lbl, pad=4, min_width=100)
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
         rb = r.body; rb.configure(bg=FIELD)
         if self.keys:
             Badge(rb, 'KEY', bg=FIELD, size=32).pack(side='left')
-            tk.Label(rb, text=self.keys, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
             tk.Label(rb, text='✓', bg=FIELD, fg=OK, font=(FONT, 11, 'bold')).pack(side='right', padx=4)
+            key_lbl = tk.Label(rb, text=self.keys, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left')
+            key_lbl.pack(side='left', padx=12, fill='x', expand=True)
+            bind_wrap(key_lbl, key_lbl, pad=4, min_width=100)
         else:
             Badge(rb, 'KEY', bg=FIELD, size=32, fill=FIELD_HI, fg=FAINT).pack(side='left')
-            tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
+            key_lbl = tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w', justify='left')
+            key_lbl.pack(side='left', padx=12, fill='x', expand=True)
+            bind_wrap(key_lbl, key_lbl, pad=4, min_width=100)
         for i, tl in enumerate(self.tiles): tl.select(i == int(self.split))
         for i, tl in enumerate(self.iml_tiles): tl.select(i == int(not self.iml))
         what = 'The IPA and its data folder are' if self.split else 'The IPA is'
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
         else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
+        self._sync_out_wrap()
         if not self.proc and not self.staging:
             is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
             if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
@@ -908,10 +1092,40 @@ class App(tk.Tk):
             tk.Label(head, text='Search', bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='right', padx=10)
         footer = tk.Frame(win, bg=BG); footer.pack(side='bottom', fill='x', padx=20, pady=16)
         body = tk.Frame(win, bg=BG); body.pack(fill='both', expand=True, padx=20)
-        right = tk.Frame(body, bg=CARD, width=252)
-        right.pack(side='right', fill='y', padx=(14, 0)); right.pack_propagate(False)
+        row_h = treeview_rowheight(font_linespace(win, (FONT, 10)))
+        right_w = max(252, min(320, int(round(row_h * 6))))
+        right_outer = tk.Frame(body, bg=CARD, width=right_w)
+        right_outer.pack(side='right', fill='y', padx=(14, 0)); right_outer.pack_propagate(False)
+        right_canvas = tk.Canvas(right_outer, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
+        right_sb = ttk.Scrollbar(right_outer, orient='vertical', command=right_canvas.yview, style='Dark.Vertical.TScrollbar')
+        right_canvas.configure(yscrollcommand=right_sb.set)
+        right_sb.pack(side='right', fill='y')
+        right_canvas.pack(side='left', fill='both', expand=True)
+        right = tk.Frame(right_canvas, bg=CARD)
+        right_win = right_canvas.create_window((0, 0), window=right, anchor='nw')
+
+        def _sync_right_scroll(e=None):
+            if not right_canvas.winfo_exists(): return
+            bbox = right_canvas.bbox('all')
+            if bbox:
+                right_canvas.configure(scrollregion=bbox)
+
+        def _on_right_cfg(e):
+            w = max(1, e.width)
+            if int(float(right_canvas.itemcget(right_win, 'width') or 0)) != w:
+                right_canvas.itemconfigure(right_win, width=w)
+            _sync_right_scroll()
+
+        def _on_right_wheel(e):
+            if right_canvas.yview() == (0.0, 1.0): return
+            delta = -1 * int(e.delta / 120) if e.delta else 0
+            if delta: right_canvas.yview_scroll(delta, 'units')
+
+        right_canvas.bind('<Configure>', _on_right_cfg)
+        right.bind('<Configure>', _sync_right_scroll)
+        right_canvas.bind('<MouseWheel>', _on_right_wheel)
         sty = ttk.Style(self)
-        sty.configure('Games.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, rowheight=39,
+        sty.configure('Games.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, rowheight=row_h,
                       font=(FONT, 10), borderwidth=FOCUS_THICKNESS, bordercolor=BG, lightcolor=BG, darkcolor=BG, relief='flat')
         sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)],
                 bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
@@ -919,9 +1133,12 @@ class App(tk.Tk):
         columns = ('Game', 'Version', 'Status', 'Duration' if tab != 'History' else 'Built')
         table = ttk.Treeview(body, columns=columns, show='headings', style='Games.Treeview',
                              selectmode='extended' if tab == 'Library' else 'browse')
-        for col, width in zip(columns, (220, 84, 98, 116 if tab == 'History' else 80)):
+        col_scale = row_h / 39.0
+        for col, base_w in zip(columns, (220, 84, 98, 116 if tab == 'History' else 80)):
+            hdr_w, _ = measure_text(win, col, (FONT, 9))
+            width = max(int(round(base_w * col_scale)), int(math.ceil(hdr_w)) + 20)
             table.heading(col, text=col, anchor='w')
-            table.column(col, width=width, minwidth=56, stretch=col == 'Game', anchor='w')
+            table.column(col, width=width, minwidth=max(56, int(math.ceil(hdr_w)) + 16), stretch=col == 'Game', anchor='w')
         bar = ttk.Scrollbar(body, command=table.yview, style='Dark.Vertical.TScrollbar')
         table.configure(yscrollcommand=bar.set)
         bar.pack(side='right', fill='y'); table.pack(fill='both', expand=True)
@@ -933,23 +1150,32 @@ class App(tk.Tk):
 
         def details(event=None):
             for widget in right.winfo_children(): widget.destroy()
+            right_canvas.yview_moveto(0)
+            detail_body = tk.Frame(right, bg=CARD)
+            detail_body.pack(fill='x', expand=True)
+            detail_body.bind('<MouseWheel>', _on_right_wheel)
             games = selected()
             def line(text, color=TEXT, size=10):
-                tk.Label(right, text=text, wraplength=220, justify='left', anchor='w', bg=CARD, fg=color,
-                         font=(FONT, size)).pack(fill='x', padx=15, pady=3)
+                lbl = tk.Label(detail_body, text=text, justify='left', anchor='w', bg=CARD, fg=color, font=(FONT, size))
+                lbl.pack(fill='x', padx=15, pady=3)
+                lbl.bind('<MouseWheel>', _on_right_wheel)
+                bind_wrap(detail_body, lbl, pad=30, min_width=100)
             if not games:
                 line({'Library': 'Choose game files in the builder, then save them to your library.',
                       'Queue': 'Add a game from the builder or library to begin.',
                       'History': 'Finished builds will appear here.'}[tab] if not rows else 'Select a game.', MUTED)
+                right.update_idletasks(); _sync_right_scroll()
                 return
             if len(games) > 1:
                 line(f'{len(games)} games selected', PINK_HI, 13)
                 line('Add them to the queue to build in order.', MUTED)
+                right.update_idletasks(); _sync_right_scroll()
                 return
             g = games[0]
-            thumb = tk.Label(right, bg=PINK_DEEP, fg=PINK_HI, font=(FONT_D, 24, 'bold'),
+            thumb = tk.Label(detail_body, bg=PINK_DEEP, fg=PINK_HI, font=(FONT_D, 24, 'bold'),
                              text=g['name'][:2].upper(), width=5, height=2)
             thumb.pack(anchor='w', padx=15, pady=(14, 8))
+            thumb.bind('<MouseWheel>', _on_right_wheel)
             try:
                 if cover := library.cover_path(g):
                     from PIL import Image, ImageTk
@@ -973,6 +1199,7 @@ class App(tk.Tk):
                     line(f'{stage["name"]}   {stage["seconds"]:.1f} s', TEXT, 9)
             elif tab == 'Library':
                 line('Ctrl-click to select multiple games.', MUTED, 9)
+            right.update_idletasks(); _sync_right_scroll()
 
         def redraw(*_):
             old = table.selection()
@@ -1058,13 +1285,14 @@ class App(tk.Tk):
         win = tk.Toplevel(self); win.configure(bg=BG); win.title('Build cache'); dark_title_bar(win)
         win.geometry('660x440')
         tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
-        tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
-                 bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
+        cache_sub = tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
+                             bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left')
+        cache_sub.pack(fill='x', padx=18, pady=6)
+        bind_wrap(win, cache_sub, pad=36)
         choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
                              relief='flat', **focus_style(BORDER))
-        choices.pack(fill='both', expand=True, padx=18, pady=10)
-        info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10)); info.pack(anchor='w', padx=18)
+        info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left')
         groups = []
         busy = False
         def selected_indices(): return [i for i in choices.curselection() if i < len(groups)]
@@ -1131,7 +1359,10 @@ class App(tk.Tk):
                     self.q.put(('cache', (win, done)))
                 threading.Thread(target=remove, daemon=True).start()
         choices.bind('<<ListboxSelect>>', display)
-        Ghost(win, 'Clear selected', clear, bg=BG).pack(anchor='e', padx=18, pady=12)
+        Ghost(win, 'Clear selected', clear, bg=BG).pack(side='bottom', anchor='e', padx=18, pady=12)
+        info.pack(side='bottom', fill='x', padx=18)
+        bind_wrap(win, info, pad=36)
+        choices.pack(fill='both', expand=True, padx=18, pady=10)
         populate()
         return win
 
@@ -1222,10 +1453,12 @@ class App(tk.Tk):
         self._doctor_win = win
         dark_title_bar(win)
         top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
-        tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(side='left')
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
+        doc_title = tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold'), anchor='w', justify='left')
+        doc_title.pack(side='left', fill='x', expand=True, padx=(0, 12))
+        bind_wrap(doc_title, doc_title, pad=4, min_width=140)
         if os.name == 'nt':
-            Ghost(btns, 'Install missing', self._setup, bg=BG, height=30).pack(side='left', padx=(0, 8))
+            Ghost(btns, 'Install missing', self._setup, bg=BG).pack(side='left', padx=(0, 8))
         automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
         def toggle():
             self.s['check_updates'] = automatic.get()
@@ -1233,8 +1466,8 @@ class App(tk.Tk):
         tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
                        bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
                        font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
-        Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
-        Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
+        Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG).pack(side='left', padx=(0, 8))
+        Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG).pack(side='left')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
         txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',

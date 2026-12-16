@@ -430,3 +430,45 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_font_scaling_reflow_and_browse_scroll(self):
+        gui, app = self._make_gui_app()
+        app.deiconify()
+        app.update()
+
+        # Verify pill resizes dynamically for longer status strings
+        app._pill('OK', gui.OK)
+        w_short = int(float(app.pill['width']))
+        app._pill('12 required tools missing', gui.BAD)
+        w_long = int(float(app.pill['width']))
+        self.assertGreater(w_long, w_short)
+
+        # Verify drop canvas wraps and grows at narrow width without resize loops
+        app._draw_drop()
+        h_wide = int(float(app.drop['height']))
+        app.geometry('640x520')
+        app.update()
+        app._draw_drop()
+        h_narrow = int(float(app.drop['height']))
+        self.assertGreaterEqual(h_narrow, h_wide)
+
+        # Verify _browse computes rowheight from font metrics and has a scrollable detail pane
+        self.base.write_bytes(b'game')
+        game = app.library.remember(library.selection([self.base], {}))
+        game['name'] = 'A Very Long Nintendo Switch Game Title That Must Wrap Cleanly Inside The Detail Pane'
+        app.library.save()
+        app._browse('Library')
+        app.update()
+        row_h = int(gui.ttk.Style(app).lookup('Games.Treeview', 'rowheight'))
+        self.assertGreaterEqual(row_h, 39)
+        scrollbars = []
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, gui.ttk.Scrollbar):
+                    scrollbars.append(c)
+                walk(c)
+        walk(app.browser)
+        # One scrollbar for the Treeview table and one for the scrollable detail pane
+        self.assertGreaterEqual(len(scrollbars), 2)
+        app.browser.destroy()
+
