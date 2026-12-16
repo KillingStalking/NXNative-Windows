@@ -189,6 +189,8 @@ check_t_arena_trim: t_arena_trim
 	DM_NVN_ARENA_SHARE=0 MTL_DEBUG_LAYER=1 ./t_arena_trim
 t_gfx_suspend: $(OBJ_DIR)/t/t_gfx_suspend.c.o $(MTL_T_NOHLE_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_ft_flush: $(OBJ_DIR)/t/t_ft_flush.c.o $(MTL_T_NOHLE_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_mtl_init: $(OBJ_DIR)/t/t_mtl_init.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_mtl_init
