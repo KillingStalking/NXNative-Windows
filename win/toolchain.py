@@ -5,7 +5,7 @@
 #   shader translator   the committed .NET DLLs in dm/gfx/tools/dmsh_xlate_bin, run with `dotnet dmsh_xlate.dll` (the Mach-O apphost next to them cannot run here)
 # On Linux the same toolchain runs with native builds of LLVM, .NET, spirv-cross and zstd; only the Metal Developer Tools for Windows stay Windows programs, run under Wine (cmd()).
 # Paths come from environment variables first, then win/toolchain.json (see win/toolchain.example.json), then well-known install locations.
-import glob, json, os, plistlib, shutil, sys
+import glob, json, os, plistlib, shutil
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent
@@ -25,6 +25,10 @@ _SDK_CACHE = {}
 _VULKAN_CACHE = None
 
 
+class ToolchainConfigError(ValueError):
+    """Raised when win/toolchain.json cannot be parsed as a valid JSON object."""
+
+
 def _cfg():
     global _CFG_CACHE
     try:
@@ -32,12 +36,26 @@ def _cfg():
         key = (str(CONFIG), st.st_mtime_ns, st.st_size)
         if _CFG_CACHE[:3] == key: return _CFG_CACHE[3]
         data = json.loads(CONFIG.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            _CFG_CACHE = (None, None, None, {})
+            raise ToolchainConfigError(f'Invalid configuration in {CONFIG}: expected a JSON object.')
         _CFG_CACHE = (*key, data)
         return data
     except FileNotFoundError:
         _CFG_CACHE = (str(CONFIG), None, None, {})
         return {}
-    except ValueError as e: sys.exit(f'[RED] {CONFIG}: {e}')
+    except json.JSONDecodeError as e:
+        _CFG_CACHE = (None, None, None, {})
+        raise ToolchainConfigError(
+            f'Invalid JSON in {CONFIG} (line {e.lineno}, column {e.colno}): {e.msg}. '
+            'In Windows paths, escape backslashes (\\\\) or use forward slashes (/).'
+        ) from e
+    except ValueError as e:
+        _CFG_CACHE = (None, None, None, {})
+        raise ToolchainConfigError(
+            f'Invalid JSON in {CONFIG}: {e}. '
+            'In Windows paths, escape backslashes (\\\\) or use forward slashes (/).'
+        ) from e
 
 
 def setting(key, default=None):
@@ -49,7 +67,11 @@ def setting(key, default=None):
 
 if not WINDOWS:
     os.environ.setdefault('WINEDEBUG', '-all')   # Wine's own fixme / err lines would fill the shader build's logs
-    if setting('wineprefix'): os.environ.setdefault('WINEPREFIX', os.path.expanduser(setting('wineprefix')))   # a prefix of its own keeps the Metal compiler's module cache apart
+    try:
+        _wp = setting('wineprefix')
+    except ToolchainConfigError:
+        _wp = None
+    if _wp: os.environ.setdefault('WINEPREFIX', os.path.expanduser(_wp))   # a prefix of its own keeps the Metal compiler's module cache apart
 
 
 def wine():

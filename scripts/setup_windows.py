@@ -44,7 +44,11 @@ def main():
     args = parser.parse_args()
     if os.name != 'nt' or sys.version_info < (3, 12):
         parser.error('Use Windows with Python 3.12 or later.')
-    rows = doctor.checks()
+    try:
+        rows = doctor.checks()
+    except doctor.tc.ToolchainConfigError as exc:
+        print(f'[RED] {exc}', file=sys.stderr)
+        return 1
     commands = list(plan(rows, args.arm32))
     for cmd in commands:
         print(subprocess.list2cmdline(cmd), flush=True)
