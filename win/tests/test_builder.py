@@ -103,6 +103,136 @@ class Builder(unittest.TestCase):
         self.assertIn('pillow', commands[0])
         self.assertIn('LLVM.LLVM', commands[1])
 
+    def test_setup_refresh_path_includes_llvm_and_vulkan(self):
+        pf = self.root / 'Program Files'
+        la = self.root / 'LocalAppData'
+        dotnet = pf / 'dotnet'
+        llvm = pf / 'LLVM' / 'bin'
+        winget = la / 'Microsoft' / 'WinGet' / 'Links'
+        vk_old = self.root / 'VulkanSDK' / '1.3.280.0' / 'Bin'
+        vk_new = self.root / 'VulkanSDK' / '1.4.304.0' / 'Bin'
+        for d in (dotnet, llvm, winget, vk_old, vk_new):
+            d.mkdir(parents=True)
+        env = {'ProgramFiles': str(pf), 'LOCALAPPDATA': str(la), 'PATH': '/existing/bin'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            setup_windows._refresh_path(vulkan_glob=str(self.root / 'VulkanSDK' / '*' / 'Bin'))
+            parts = os.environ['PATH'].split(os.pathsep)
+            self.assertEqual(parts, [str(dotnet), str(llvm), str(winget), str(vk_new), str(vk_old), '/existing/bin'])
+            # Second refresh does not duplicate entries
+            setup_windows._refresh_path(vulkan_glob=str(self.root / 'VulkanSDK' / '*' / 'Bin'))
+            self.assertEqual(os.environ['PATH'].split(os.pathsep), parts)
+
+    def test_setup_semantic_exit_codes_and_preview(self):
+        import io
+        base_ok = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14', 'how': '', 'required': True, 'manual': False},
+            {'name': 'LLVM clang (20+)', 'ok': True, 'detail': '20.1', 'how': '', 'required': True, 'manual': False},
+            {'name': 'python module PIL', 'ok': False, 'detail': '', 'how': 'pip', 'required': False, 'manual': False},
+            {'name': 'iPhoneOS SDK 26+', 'ok': True, 'detail': 'sdk', 'how': 'xip', 'required': True, 'manual': True},
+            {'name': 'Metal compiler (iphoneos)', 'ok': True, 'detail': 'm', 'how': 'metal', 'required': True, 'manual': True},
+            {'name': 'Metal compiler (macosx)', 'ok': True, 'detail': 'm', 'how': 'metal', 'required': True, 'manual': True},
+        ]
+        apple_missing = [dict(r, ok=not r['manual']) if r['required'] else dict(r) for r in base_ok]
+        auto_missing = [dict(r, ok=False) if r['name'] == 'LLVM clang (20+)' else dict(r) for r in apple_missing]
+
+        def run_main(argv, check_seq, run_rc=0):
+            buf = io.StringIO()
+            with mock.patch.object(os, 'name', 'nt'), \
+                 mock.patch.object(sys, 'argv', ['setup_windows.py', *argv]), \
+                 mock.patch.object(setup_windows.doctor, 'checks', side_effect=check_seq), \
+                 mock.patch.object(setup_windows.doctor, 'clear_caches') as clear_mock, \
+                 mock.patch.object(setup_windows, '_refresh_path'), \
+                 mock.patch.object(setup_windows.shutil, 'which', return_value=None), \
+                 mock.patch.object(setup_windows.subprocess, 'run', return_value=subprocess.CompletedProcess([], run_rc)), \
+                 mock.patch.object(sys, 'stdout', buf):
+                rc = setup_windows.main()
+            return rc, buf.getvalue(), clear_mock
+
+        # Preview mode exits 0 and prints Apple download notices
+        rc, out, clear_mock = run_main([], [apple_missing])
+        self.assertEqual(rc, 0)
+        self.assertIn('Apple download required -', out)
+        self.assertIn('Preview only.', out)
+        clear_mock.assert_not_called()
+
+        # --apply with all required checks passing -> exit 0
+        rc, out, clear_mock = run_main(['--apply'], [base_ok, base_ok])
+        self.assertEqual(rc, 0)
+        clear_mock.assert_called_once()
+
+        # --apply with only manual Apple tools missing -> exit 2
+        rc, out, clear_mock = run_main(['--apply'], [apple_missing, apple_missing])
+        self.assertEqual(rc, 2)
+        self.assertIn('Automated setup complete.', out)
+        clear_mock.assert_called_once()
+
+        # --apply when an install step fails -> exit 1 even if only Apple tools remain missing
+        rc, out, clear_mock = run_main(['--apply'], [apple_missing, apple_missing], run_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn('Setup could not complete these steps -', out)
+
+        # --apply when all commands succeed but a required automated tool is still missing -> exit 1
+        rc, out, clear_mock = run_main(['--apply'], [auto_missing, auto_missing], run_rc=0)
+        self.assertEqual(rc, 1)
+        self.assertIn('LLVM clang (20+)', out)
+
+    def test_setup_windows_bat_guards_winget_and_handles_exit_code_2(self):
+        bat = (WIN.parent / 'Setup-Windows.bat').read_text(encoding='utf-8')
+        lines = [line.strip() for line in bat.splitlines()]
+        where_idx = next(i for i, l in enumerate(lines) if l.lower().startswith('where winget'))
+        install_idx = next(i for i, l in enumerate(lines) if l.lower().startswith('winget install'))
+        self.assertLess(where_idx, install_idx)
+        self.assertIn('App Installer', bat)
+
+        fin_idx = lines.index(':finished')
+        fin_block = lines[fin_idx:]
+        el3_idx = next(i for i, l in enumerate(fin_block) if l.lower().startswith('if errorlevel 3'))
+        el2_idx = next(i for i, l in enumerate(fin_block) if l.lower().startswith('if errorlevel 2'))
+        el1_idx = next(i for i, l in enumerate(fin_block) if l.lower().startswith('if errorlevel 1'))
+        self.assertLess(el3_idx, el2_idx)
+        self.assertLess(el2_idx, el1_idx)
+
+        manual_idx = lines.index(':manual_only')
+        next_label = next(i for i in range(manual_idx + 1, len(lines)) if lines[i].startswith(':'))
+        manual_block = '\n'.join(lines[manual_idx:next_label])
+        self.assertIn('Automated setup complete', manual_block)
+        self.assertIn('Build-IPA-GUI.bat', manual_block)
+        self.assertIn('exit /b 0', manual_block)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_maintenance_exit_codes(self):
+        gui, app = self._make_gui_app()
+        rechecks = []
+        app._recheck_doctor = lambda: rechecks.append(True)
+
+        def pump_code(rc):
+            app.log.configure(state='normal')
+            app.log.delete('1.0', 'end')
+            app.log.configure(state='disabled')
+            app.maintenance = True
+            app.q.put(('maintenance', rc))
+            deadline = time.monotonic() + 2
+            while app.maintenance and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            text = app.log.get('1.0', 'end').strip()
+            tags = {tag for tag in ('ok', 'red') if app.log.tag_ranges(tag)}
+            return text, tags
+
+        text0, tags0 = pump_code(0)
+        self.assertEqual(text0, 'Setup complete.')
+        self.assertEqual(tags0, {'ok'})
+
+        text2, tags2 = pump_code(2)
+        self.assertIn('Automated setup complete', text2)
+        self.assertIn('Toolchain Check', text2)
+        self.assertEqual(tags2, {'ok'})
+
+        text1, tags1 = pump_code(1)
+        self.assertIn('Setup needs attention (exit 1)', text1)
+        self.assertEqual(tags1, {'red'})
+        self.assertEqual(len(rechecks), 3)
+
     def test_dependency_drive_letter_spaces_and_missing_file(self):
         import build_app
         header = self.root / 'some header.h'

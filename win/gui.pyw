@@ -1451,10 +1451,16 @@ class App(tk.Tk):
                 elif kind == 'updates': self._update_result(*v)
                 elif kind == 'maintenance':
                     self.maintenance = False
-                    self._write('Setup complete.\n' if not v else f'Setup needs attention (exit {v}). See details above.\n', 'ok' if not v else 'red')
+                    if v == 0:
+                        self._write('Setup complete.\n', 'ok')
+                    elif v == 2:
+                        self._write('Automated setup complete. Install the Apple tools shown in Toolchain Check.\n', 'ok')
+                    else:
+                        self._write(f'Setup needs attention (exit {v}). See details above.\n', 'red')
                     import importlib, toolchain
                     importlib.invalidate_caches()
                     toolchain._TOOL_CACHE.clear()
+                    toolchain._SDK_CACHE.clear()
                     toolchain._VULKAN_CACHE = None
                     self._recheck_doctor()
         except queue.Empty: pass
