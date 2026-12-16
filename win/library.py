@@ -12,8 +12,10 @@ import time
 WIN = Path(__file__).resolve().parent
 ROOT = WIN.parent
 EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz', '.nup')
-DEFAULTS = dict(app_name='', lang='Auto', bundle_id='', icon='', mods_dir='', pso_ios_min='Auto',
-                show_fps=True, split=False, iml=True, out='', achievements=True, mods_enabled=True)
+GLOBAL_DEFAULTS = dict(lang='Auto', pso_ios_min='Auto', show_fps=True, split=False,
+                       iml=True, out='', achievements=True, mods_enabled=True)
+GAME_DEFAULTS = dict(app_name='', bundle_id='', icon='', mods_dir='')
+DEFAULTS = {**GAME_DEFAULTS, **GLOBAL_DEFAULTS}
 
 
 def save(path, data):

@@ -430,3 +430,251 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_custom_widgets_disabled_state_and_click_blocking(self):
+        gui, app = self._make_gui_app()
+        clicks = []
+        link = gui.Link(app, 'Test link', lambda: clicks.append('link'))
+        ghost = gui.Ghost(app, 'Test ghost', lambda: clicks.append('ghost'))
+        choice = gui.Choice(app, 'Title', 'Subtitle', lambda: clicks.append('choice'))
+        app.update_idletasks()
+
+        # Enabled by default
+        for w in (link, ghost, choice):
+            self.assertTrue(w.enabled)
+            self.assertEqual(w.cget('cursor'), 'hand2')
+
+        # Disable all three: cursor becomes arrow, clicks & hovers ignored
+        link.set_enabled(False)
+        ghost.set_enabled(False)
+        choice.set_enabled(False)
+
+        self.assertEqual(link.cget('cursor'), 'arrow')
+        self.assertEqual(link.cget('fg'), gui.DISABLED_FG)
+        self.assertEqual(ghost.cget('cursor'), 'arrow')
+        self.assertEqual(choice.cget('cursor'), 'arrow')
+        self.assertEqual(choice._title_lbl.cget('cursor'), 'arrow')
+        self.assertEqual(choice._title_lbl.cget('fg'), gui.DISABLED_FG)
+
+        link._on_enter()
+        self.assertEqual(link.cget('fg'), gui.DISABLED_FG)
+        link._on_click()
+        ghost.event_generate('<ButtonRelease-1>')
+        choice._title_lbl.event_generate('<Button-1>')
+        app.update()
+        self.assertEqual(clicks, [])
+
+        # Re-enable: cursor returns to hand2 and clicks work again
+        link.set_enabled(True)
+        ghost.set_enabled(True)
+        choice.set_enabled(True)
+        self.assertEqual(link.cget('cursor'), 'hand2')
+        self.assertEqual(ghost.cget('cursor'), 'hand2')
+        self.assertEqual(choice.cget('cursor'), 'hand2')
+        link._on_click()
+        self.assertEqual(clicks, ['link'])
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_busy_state_disables_controls_dialogs_and_guards_handlers(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'game')
+        keys = self.root / 'prod.keys'
+        keys.write_text('key=0\n')
+
+        # View catalog is disabled when self.files is empty
+        self.assertFalse(app.catalog_link.enabled)
+        self.assertEqual(app.catalog_link.cget('cursor'), 'arrow')
+
+        # Adding a game file enables View catalog
+        app.files = [str(self.base)]
+        app.keys = str(keys)
+        app.out = str(self.root / 'saved.ipa')
+        app._refresh()
+        self.assertTrue(app.catalog_link.enabled)
+        self.assertEqual(app.catalog_link.cget('cursor'), 'hand2')
+        self.assertEqual(app.lock_lbl.cget('text'), '')
+
+        # Populate library, queue, and history for browser dialog checks
+        game = app.library.remember(library.selection([self.base], {'out': app.out}))
+        app.library.enqueue(game)
+        app.library.finish(game, 'Ready', 12, [], ipa=app.out, queued=False)
+
+        # Open Toolchain dialog and Library dialog
+        app._open_doctor()
+        app._browse('Library')
+        self.assertTrue(app._doctor_xip_btn.enabled)
+        self.assertEqual(app.browser.action_buttons['load'].cget('state'), 'normal')
+
+        # Enter busy state (maintenance)
+        app.maintenance = True
+        app._sync_controls()
+
+        self.assertTrue(app._is_busy())
+        self.assertIn('locked', app.lock_lbl.cget('text').lower())
+        for w in (app.add_files_link, app.add_folder_link, app.new_game_link,
+                  app.save_lib_link, app.add_queue_link, app.keys_btn,
+                  app.out_link, app.out_reset, *app.tiles, *app.iml_tiles, *app._adv_links):
+            self.assertFalse(w.enabled)
+            self.assertEqual(w.cget('cursor'), 'arrow')
+        for e in app._adv_entries:
+            self.assertEqual(e.cget('state'), 'disabled')
+        for cb in app._adv_combos:
+            self.assertEqual(str(cb.cget('state')), 'disabled')
+        for ck in app._adv_checks:
+            self.assertEqual(ck.cget('state'), 'disabled')
+        self.assertEqual(app.drop.cget('cursor'), 'arrow')
+        self.assertTrue(app._remove_btns)
+        self.assertEqual(app._remove_btns[0].cget('cursor'), 'arrow')
+        # Non-mutating controls stay enabled
+        self.assertTrue(app.cancel.enabled)
+        self.assertTrue(app.det_link.enabled)
+        self.assertTrue(app.adv_link.enabled)
+        # Toolchain dialog buttons disabled
+        self.assertFalse(app._doctor_xip_btn.enabled)
+        self.assertEqual(app._doctor_xip_btn.cget('cursor'), 'arrow')
+        # Library dialog: Load in builder disabled, Show IPA stays enabled
+        self.assertEqual(app.browser.action_buttons['load'].cget('state'), 'disabled')
+        self.assertEqual(app.browser.action_buttons['load'].cget('cursor'), 'arrow')
+        self.assertEqual(app.browser.action_buttons['ipa'].cget('state'), 'normal')
+
+        # Output path handlers are blocked while busy
+        with mock.patch.object(gui.filedialog, 'asksaveasfilename') as asksave:
+            app._pick_out()
+            app._reset_out()
+            asksave.assert_not_called()
+            self.assertEqual(app.out, str(self.root / 'saved.ipa'))
+
+        # _extract_xip is blocked during maintenance and running_queue before file dialog or log write
+        log_before = app.log.get('1.0', 'end')
+        with mock.patch.object(gui.filedialog, 'askopenfilename') as askopen:
+            app._extract_xip()
+            askopen.assert_not_called()
+        self.assertEqual(app.log.get('1.0', 'end'), log_before)
+
+        # Switch to Queue tab while running_queue=True: Pause after current enabled, Remove disabled
+        app.maintenance = False
+        app.running_queue = True
+        app._browse('Queue')
+        self.assertEqual(app.browser.action_buttons['run'].cget('text'), 'Pause after current')
+        self.assertEqual(app.browser.action_buttons['run'].cget('state'), 'normal')
+        self.assertEqual(app.browser.action_buttons['remove'].cget('state'), 'disabled')
+        with mock.patch.object(gui.filedialog, 'askopenfilename') as askopen:
+            app._extract_xip()
+            askopen.assert_not_called()
+        self.assertEqual(app.log.get('1.0', 'end'), log_before)
+
+        # History tab keeps Show IPA and Show logs enabled while busy
+        app._browse('History')
+        self.assertEqual(app.browser.action_buttons['load'].cget('state'), 'disabled')
+        self.assertEqual(app.browser.action_buttons['ipa'].cget('state'), 'normal')
+        self.assertEqual(app.browser.action_buttons['logs'].cget('state'), 'normal')
+
+        # Returning to idle automatically re-enables main controls, Queue buttons, and Doctor buttons
+        app._browse('Queue')
+        app.running_queue = False
+        app._sync_controls()
+        self.assertFalse(app._is_busy())
+        self.assertEqual(app.lock_lbl.cget('text'), '')
+        self.assertTrue(app.out_link.enabled)
+        self.assertTrue(app._doctor_xip_btn.enabled)
+        self.assertEqual(app.browser.action_buttons['run'].cget('text'), 'Run queue')
+        self.assertEqual(app.browser.action_buttons['run'].cget('state'), 'normal')
+        self.assertEqual(app.browser.action_buttons['remove'].cget('state'), 'normal')
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_restores_out_on_startup_and_preserves_global_defaults(self):
+        # Verify library defaults split and backward compatibility
+        self.assertEqual(library.DEFAULTS, {**library.GAME_DEFAULTS, **library.GLOBAL_DEFAULTS})
+        self.assertIn('out', library.GLOBAL_DEFAULTS)
+        self.assertIn('app_name', library.GAME_DEFAULTS)
+
+        spec = importlib.util.spec_from_loader('gui_test_prefs', SourceFileLoader('gui_test_prefs', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
+        saved_out = str(self.root / 'custom_out.ipa')
+        library.save(gui.SETTINGS, {
+            'check_updates': False,
+            'out': saved_out,
+            'split': True,
+            'iml': False,
+            'lang': 'ja',
+            'pso_ios_min': '26.0',
+            'show_fps': False,
+            'achievements': False,
+            'mods_enabled': False,
+        })
+        gui.App._doctor = lambda app: None
+        gui.enable_file_drop = lambda *a: None
+        app = gui.App()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.withdraw()
+
+        # Startup restores saved out path and global prefs
+        self.assertEqual(app.out, saved_out)
+        self.assertTrue(app.split)
+        self.assertFalse(app.iml)
+        self.assertEqual(app.lang_var.get(), 'ja')
+        self.assertEqual(app.pso_min_var.get(), '26.0')
+        self.assertFalse(app.show_fps_var.get())
+        self.assertFalse(app.achievements_var.get())
+        self.assertFalse(app.mods_enabled_var.get())
+
+        # Set per-game overrides, then switch to a new folder via _add_folder
+        folder_a = self.root / 'folder_a'
+        folder_b = self.root / 'folder_b'
+        folder_a.mkdir(); folder_b.mkdir()
+        game_a = folder_a / 'GameA [0100000000001000].nsp'
+        game_b = folder_b / 'GameB [0100000000002000].nsp'
+        game_a.write_bytes(b'a'); game_b.write_bytes(b'b')
+        app.files = [str(game_a)]
+        app.app_name_var.set('Custom Game A')
+        app.bundle_id_var.set('org.example.gamea')
+        app.icon_var.set('/tmp/icon.png')
+        app.mods_var.set('/tmp/mods')
+
+        with mock.patch.object(gui.filedialog, 'askdirectory', return_value=str(folder_b)):
+            app._add_folder()
+
+        # Per-game fields cleared, global preferences preserved from self.s
+        self.assertEqual(app.files, [str(game_b)])
+        self.assertEqual(app.app_name_var.get(), '')
+        self.assertEqual(app.bundle_id_var.get(), '')
+        self.assertEqual(app.icon_var.get(), '')
+        self.assertEqual(app.mods_var.get(), '')
+        self.assertEqual(app.out, saved_out)
+        self.assertTrue(app.split)
+        self.assertFalse(app.iml)
+        self.assertEqual(app.lang_var.get(), 'ja')
+        self.assertEqual(app.pso_min_var.get(), '26.0')
+        self.assertFalse(app.show_fps_var.get())
+        self.assertFalse(app.achievements_var.get())
+        self.assertFalse(app.mods_enabled_var.get())
+
+        # Removing the last file also clears per-game fields while preserving global preferences
+        app.app_name_var.set('Custom Game B')
+        app.bundle_id_var.set('org.example.gameb')
+        app._remove(0)
+        self.assertEqual(app.files, [])
+        self.assertEqual(app.app_name_var.get(), '')
+        self.assertEqual(app.bundle_id_var.get(), '')
+        self.assertEqual(app.out, saved_out)
+        self.assertTrue(app.split)
+        self.assertFalse(app.iml)
+        self.assertEqual(app.lang_var.get(), 'ja')
+        self.assertFalse(app.show_fps_var.get())
+        self.assertFalse(app.achievements_var.get())
+        self.assertFalse(app.mods_enabled_var.get())
+
+        # _new_game also clears per-game fields while preserving global preferences
+        app.files = [str(game_a)]
+        app.app_name_var.set('Again')
+        app._new_game()
+        self.assertEqual(app.files, [])
+        self.assertEqual(app.app_name_var.get(), '')
+        self.assertEqual(app.out, saved_out)
+        self.assertTrue(app.split)
+        self.assertFalse(app.iml)
+        self.assertEqual(app.lang_var.get(), 'ja')
+
+
