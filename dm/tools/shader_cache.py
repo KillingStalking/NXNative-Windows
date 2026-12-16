@@ -863,12 +863,12 @@ class Served:
 
     def worker(self):
         if self._listener is not None:
-            return Remote.connect(self.connect_info())
+            return BufferedRemote.connect(self.connect_info())
         with self.taken.get_lock(): i = self.taken.value; self.taken.value += 1
         for j, (here, there) in enumerate(self.pipes):
             here.close()
             if j != i: there.close()
-        return Remote(self.pipes[i][1], self.store.v2, self.store.resets)
+        return BufferedRemote(self.pipes[i][1], self.store.v2, self.store.resets)
 
     def _serve(self, conn):
         owner = id(conn)
@@ -983,10 +983,10 @@ class Remote(_Files):
 
 
 class BufferedRemote(Remote):
-    """Windows workers hash, zstd-compress, deduplicate and send a shader's writes
-    together. The SQLite writer stays available while a worker walks the staging
-    directory and prepares its blobs, and already-stored blobs are linked by digest
-    without resending bytes over TCP. A read inside a batch opens a live transaction."""
+    """Workers hash, zstd-compress, deduplicate and send a shader's writes together.
+    The SQLite writer stays available while a worker walks the staging directory and
+    prepares its blobs, and already-stored blobs are linked by digest without resending
+    bytes over the pipe or TCP. A read inside a batch opens a live transaction."""
 
     def __init__(self, conn, v2=True, resets=0):
         super().__init__(conn, v2, resets)
@@ -1045,15 +1045,18 @@ class BufferedRemote(Remote):
     def put_many(self, items, when=None):
         with self.lock:
             if self.full or not items: return
-            if self.pending is not None and when is None:
-                for name, data in items: self.pending.append((name, bytes(data)))
-            elif not self.inside:
-                self._flush_prepared([(name, bytes(data)) for name, data in items], when)
-            else:
-                self._flush_prepared([(name, bytes(data)) for name, data in items], when)
+            if self.pending is not None:
+                if when is None:
+                    for name, data in items: self.pending.append((name, bytes(data)))
+                    return
+                super()._call('begin')
+                pending, self.pending = self.pending, None
+                if pending: self._flush_prepared(pending)
+            self._flush_prepared([(name, bytes(data)) for name, data in items], when)
 
     def put(self, name, data, when=None):
         with self.lock:
+            if self.full: return
             if self.pending is not None and when is None:
                 self.pending.append((name, bytes(data)))
             else:
