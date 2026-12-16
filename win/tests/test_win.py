@@ -479,6 +479,46 @@ class BuildAppUpstreamMirrors(unittest.TestCase):
         arg_names = [a.arg for a in fn.args.args]
         self.assertIn('mac_only', arg_names)
 
+    def test_resolve_pso_gpus_calls_game_py_without_game_arg(self):
+        env = {'DM_PSO_GPUS': 'g18p,g19p'}
+        with mock.patch.object(build_app, 'py', return_value='g18p,g19p') as py_mock:
+            got = build_app.resolve_pso_gpus(env)
+        self.assertEqual(got, 'g18p,g19p')
+        py_mock.assert_called_once_with(build_app.DM / 'games/game.py', 'pso-gpus', env=env)
+        src = (WIN / 'build_app.py').read_text(encoding='utf-8')
+        self.assertNotRegex(src, r'\bpso_mtl4\b')
+        self.assertNotRegex(src, r'\bpso_gpu\b')
+
+    def test_pso_skip_message_matches_upstream(self):
+        self.assertEqual(
+            build_app.pso_skip_message({}, 'none', True),
+            'no pipeline archive (DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({}, 'none', False),
+            'no pipeline archive (DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': ''}, '', True),
+            'no pipeline archive (DM_PSO_GPUS=empty)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': ''}, '', False),
+            'no pipeline archive (DM_PSO_GPUS=empty, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'none'}, 'none', True),
+            'no pipeline archive (DM_PSO_GPUS=none)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'none'}, 'none', False),
+            'no pipeline archive (DM_PSO_GPUS=none, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'g18p'}, 'g18p', False),
+            'no pipeline archive (DM_PSO_GPUS=g18p, no shader_pairs.tsv)',
+        )
+
 
 class DerivedProfileSymlink(unittest.TestCase):
     """Shader-only profiles use the original patches.py without copying or linking it."""
