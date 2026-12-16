@@ -220,14 +220,14 @@ class Builder(unittest.TestCase):
             self.assertEqual(app.current['id'], jobs[2]['id'])
             app.proc.poll.return_value = None
             with mock.patch.object(gui.subprocess, 'run'), mock.patch.object(os, 'getpgid', create=True), mock.patch.object(os, 'killpg', create=True):
-                app._cancel()
+                app._cancel(stop_queue=True)
             release.set()
             while len(app.library.history) < 3 and time.monotonic() < deadline:
                 app.update()
                 time.sleep(.01)
             self.assertFalse(app.running_queue)
             self.assertEqual(app.library.history[0]['status'], 'Cancelled')
-            self.assertEqual(app.library.queue, jobs[3:])
+            self.assertEqual(app.library.queue, jobs[2:])
 
     def _make_gui_app(self):
         spec = importlib.util.spec_from_loader('gui_test', SourceFileLoader('gui_test', str(WIN / 'gui.pyw')))
@@ -322,7 +322,7 @@ class Builder(unittest.TestCase):
              mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
             self.assertTrue(app._start(queued=True))
             self.assertTrue(entered.wait(2))
-            app._cancel()
+            app._cancel(stop_queue=True)
             self.assertTrue(app.cancelled)
             self.assertFalse(app.running_queue)
             release.set()
@@ -429,4 +429,225 @@ class Builder(unittest.TestCase):
             scan_release.set()
             time.sleep(.05)
             app.update()
+
+    def test_library_queue_edits_and_persistence(self):
+        games = []
+        for i in range(4):
+            p = self.root / f'Game{i}.nup'
+            p.touch()
+            g = self.lib.remember(library.selection([p], {}))
+            self.lib.enqueue(g)
+            games.append(g)
+        ids = [g['id'] for g in games]
+
+        # Active item cannot be removed or moved; waiting item cannot move into index 0
+        with self.assertRaises(ValueError):
+            self.lib.remove_queued(ids[0], active_id=ids[0])
+        with self.assertRaises(ValueError):
+            self.lib.move_queued(ids[0], 1, active_id=ids[0])
+        with self.assertRaises(ValueError):
+            self.lib.move_queued(ids[1], -1, active_id=ids[0])
+
+        # Reorder waiting items while active item runs and verify atomic reload
+        self.assertTrue(self.lib.move_queued(ids[3], -1, active_id=ids[0]))
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[0], ids[1], ids[3], ids[2]])
+        self.assertTrue(self.lib.move_queued(ids[1], 1, active_id=ids[0]))
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[0], ids[3], ids[1], ids[2]])
+        self.assertFalse(self.lib.move_queued(ids[2], 1, active_id=ids[0]))
+
+        # Remove a waiting item while active item runs and verify atomic reload
+        self.assertTrue(self.lib.remove_queued(ids[1], active_id=ids[0]))
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[0], ids[3], ids[2]])
+        self.assertFalse(self.lib.remove_queued('missing-id', active_id=ids[0]))
+
+        # Clear waiting items while keeping active item
+        self.assertEqual(self.lib.clear_queue(active_id=ids[0]), 2)
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[0]])
+        self.assertEqual(self.lib.clear_queue(active_id=ids[0]), 0)
+
+        # finish() preserves queue[0] when remove_from_queue=False and pops when True
+        self.lib.finish(self.lib.queue[0], 'Cancelled', 1.5, [], queued=True, remove_from_queue=False)
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[0]])
+        self.lib.finish(self.lib.queue[0], 'Cancelled', 1.5, [], queued=True, remove_from_queue=True)
+        self.assertEqual(library.Library(self.path).queue, [])
+
+        # Idle reorder and clear_queue(active_id=None)
+        for g in games[:2]:
+            self.lib.enqueue(g)
+        self.assertFalse(self.lib.move_queued(ids[0], -1))
+        self.assertTrue(self.lib.move_queued(ids[1], -1))
+        self.assertEqual([g['id'] for g in library.Library(self.path).queue], [ids[1], ids[0]])
+        self.assertEqual(self.lib.clear_queue(), 2)
+        self.assertEqual(library.Library(self.path).queue, [])
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_queue_edits_while_running_and_clear_queue(self):
+        gui, app = self._make_gui_app()
+        jobs = []
+        for i in range(4):
+            p = self.root / f'QueueEdit{i}.nup'
+            p.touch()
+            app._new_game()
+            app.files = [str(p)]
+            app._remember(True)
+            jobs.append(app.library.queue[-1])
+        ids = [j['id'] for j in jobs]
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = threading.Event()
+
+        def fake_popen(*args, **kwargs):
+            started.set()
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: game.ipa'))]
+            proc.wait.side_effect = lambda: (release.wait(10), 0)[1]
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen):
+            app.running_queue = True
+            app._next()
+            self.assertTrue(started.wait(2))
+            app.update()
+
+            app._browse('Queue')
+            win = app.browser
+            footer = next(w for w in win.winfo_children() if w.winfo_class() == 'Frame' and any(c.winfo_class() == 'Button' for c in w.winfo_children()))
+            buttons = {b.cget('text'): b for b in footer.winfo_children() if b.winfo_class() == 'Button'}
+            self.assertTrue({'Move up', 'Move down', 'Remove from queue', 'Clear Queue'}.issubset(buttons))
+            body = next(w for w in win.winfo_children() if any(c.winfo_class() == 'Treeview' for c in w.winfo_children()))
+            table = next(c for c in body.winfo_children() if c.winfo_class() == 'Treeview')
+
+            # Attempting to remove or move the running item at index 0 warns and does not mutate queue
+            with mock.patch.object(gui.messagebox, 'showwarning') as warn:
+                table.selection_set('0')
+                buttons['Remove from queue'].invoke()
+                buttons['Move down'].invoke()
+                table.selection_set('1')
+                buttons['Move up'].invoke()
+                self.assertEqual(warn.call_count, 3)
+            self.assertEqual([g['id'] for g in app.library.queue], ids)
+
+            # Reorder and remove waiting items while active build runs
+            table.selection_set('3')
+            buttons['Move up'].invoke()
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[1], ids[3], ids[2]])
+            self.assertEqual([g['id'] for g in library.Library(app.library.path).queue], [ids[0], ids[1], ids[3], ids[2]])
+
+            table.selection_set('1')
+            buttons['Move down'].invoke()
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[3], ids[1], ids[2]])
+
+            table.selection_set('2')
+            buttons['Remove from queue'].invoke()
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[3], ids[2]])
+            self.assertEqual(app.queue_link.cget('text'), 'Queue  3')
+
+            # Clear Queue removes only waiting items (index >= 1) while active build continues
+            buttons['Clear Queue'].invoke()
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[0]])
+            self.assertEqual([g['id'] for g in library.Library(app.library.path).queue], [ids[0]])
+            self.assertEqual(app.queue_link.cget('text'), 'Queue  1')
+
+            # Active build finishes normally and _next() exits cleanly on empty queue
+            release.set()
+            deadline = time.monotonic() + 5
+            while (app.running_queue or app.library.queue) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.running_queue)
+            self.assertEqual(app.library.queue, [])
+            self.assertEqual(app.library.history[0]['status'], 'Ready')
+            win.destroy()
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_split_cancel_current_vs_stop_queue(self):
+        gui, app = self._make_gui_app()
+
+        # Single build shows only "Cancel"
+        single = self.root / 'Single.nup'
+        single.touch()
+        release_single = threading.Event()
+        self.addCleanup(release_single.set)
+        def fake_single(*args, **kwargs):
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: single.ipa'))]
+            proc.wait.side_effect = lambda: (release_single.wait(10), 0)[1]
+            return proc
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_single):
+            app.files = [str(single)]
+            self.assertTrue(app._start())
+            self.assertEqual(app.cancel.cget('text'), 'Cancel')
+            self.assertEqual(app.cancel.winfo_manager(), 'pack')
+            self.assertEqual(app.stop_queue_btn.winfo_manager(), '')
+            release_single.set()
+            deadline = time.monotonic() + 5
+            while app.proc is not None and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+
+        # Queued build shows "Cancel current" and "Stop queue"
+        jobs = []
+        for i in range(3):
+            p = self.root / f'Split{i}.nup'
+            p.touch()
+            app._new_game()
+            app.files = [str(p)]
+            app._remember(True)
+            jobs.append(app.library.queue[-1])
+        ids = [j['id'] for j in jobs]
+
+        gates = [threading.Event(), threading.Event()]
+        for g in gates:
+            self.addCleanup(g.set)
+        started_ids = []
+
+        def fake_queued(*args, **kwargs):
+            idx = len(started_ids)
+            started_ids.append(app.library.queue[0]['id'])
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.stdout = [json.dumps(dict(ev='stage_end', name='Compile', elapsed=1, ok=False))]
+            gate = gates[idx] if idx < len(gates) else None
+            proc.wait.side_effect = (lambda g=gate: (g.wait(10), 1)[1]) if gate else (lambda: 1)
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_queued), \
+             mock.patch.object(gui.subprocess, 'run'), \
+             mock.patch.object(os, 'getpgid', create=True), \
+             mock.patch.object(os, 'killpg', create=True):
+            app.running_queue = True
+            app._next()
+            deadline = time.monotonic() + 5
+            while len(started_ids) < 1 and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertEqual(app.cancel.cget('text'), 'Cancel current')
+            self.assertEqual(app.cancel.winfo_manager(), 'pack')
+            self.assertEqual(app.stop_queue_btn.winfo_manager(), 'pack')
+
+            # Cancel current pops queue[0] and advances to queue[1]
+            app._cancel(stop_queue=False)
+            self.assertTrue(app.running_queue)
+            gates[0].set()
+            while len(started_ids) < 2 and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertEqual(started_ids, [ids[0], ids[1]])
+            self.assertEqual(app.library.history[0]['status'], 'Cancelled')
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[1], ids[2]])
+
+            # Stop queue halts the queue and preserves queue[0] (ids[1]) on disk
+            app._cancel(stop_queue=True)
+            self.assertFalse(app.running_queue)
+            gates[1].set()
+            while app.proc is not None and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.running_queue)
+            self.assertEqual(app.library.history[0]['status'], 'Cancelled')
+            self.assertEqual([g['id'] for g in app.library.queue], [ids[1], ids[2]])
+            self.assertEqual([g['id'] for g in library.Library(app.library.path).queue], [ids[1], ids[2]])
+            self.assertEqual(app.cancel.winfo_manager(), '')
+            self.assertEqual(app.stop_queue_btn.winfo_manager(), '')
 

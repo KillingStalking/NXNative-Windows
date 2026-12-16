@@ -160,7 +160,42 @@ class Library:
         self.queue.append(copy.deepcopy(game))
         self.save()
 
-    def finish(self, game, status, elapsed, stages, ipa='', queued=False):
+    def remove_queued(self, game_id, active_id=None):
+        if active_id is not None and game_id == active_id:
+            raise ValueError('Cannot remove the running build from the queue.')
+        idx = next((i for i, item in enumerate(self.queue) if item['id'] == game_id), None)
+        if idx is None:
+            return False
+        self.queue.pop(idx)
+        self.save()
+        return True
+
+    def move_queued(self, game_id, delta, active_id=None):
+        if active_id is not None and game_id == active_id:
+            raise ValueError('Cannot move the running build.')
+        idx = next((i for i, item in enumerate(self.queue) if item['id'] == game_id), None)
+        if idx is None or delta == 0:
+            return False
+        min_idx = 1 if active_id is not None and self.queue and self.queue[0]['id'] == active_id else 0
+        target = idx + delta
+        if min_idx and target < min_idx:
+            raise ValueError('Cannot move a waiting build ahead of the running build.')
+        if target < 0 or target >= len(self.queue):
+            return False
+        item = self.queue.pop(idx)
+        self.queue.insert(target, item)
+        self.save()
+        return True
+
+    def clear_queue(self, active_id=None):
+        kept = [item for item in self.queue if active_id is not None and item['id'] == active_id]
+        removed = len(self.queue) - len(kept)
+        if removed:
+            self.queue = kept
+            self.save()
+        return removed
+
+    def finish(self, game, status, elapsed, stages, ipa='', queued=False, remove_from_queue=True):
         result = dict(status=status, when=time.time(), elapsed=round(elapsed, 2), ipa=ipa)
         current = self.games.get(game['id'])
         if current:
@@ -169,7 +204,7 @@ class Library:
                 if game.get(k): current[k] = game[k]
         self.history.insert(0, copy.deepcopy(dict(game, **result, stages=stages)))
         del self.history[200:]
-        if queued and self.queue and self.queue[0]['id'] == game['id']:
+        if queued and remove_from_queue and self.queue and self.queue[0]['id'] == game['id']:
             self.queue.pop(0)
         self.save()
 
