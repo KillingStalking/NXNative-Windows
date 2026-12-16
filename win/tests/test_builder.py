@@ -430,3 +430,194 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_preflight_gating_and_optional_tools(self):
+        gui, app = self._make_gui_app()
+        nup = self.root / 'Sample.nup'
+        nup.write_bytes(b'nup')
+        app.files = [str(nup)]
+
+        # Missing required tools block BuildButton, open doctor dialog, and never spawn Popen
+        missing_req = [
+            {'name': 'LLVM clang (20+)', 'ok': False, 'detail': '', 'how': 'Install LLVM', 'required': True, 'action_kind': 'setup', 'url': 'https://github.com/llvm/llvm-project/releases'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'Extract Xcode.xip', 'required': True, 'action_kind': 'extract_xip', 'url': 'https://developer.apple.com/download/all/'},
+        ]
+        app._doctor_done(missing_req)
+        app.update()
+        self.assertEqual(app.btn.state, 'blocked')
+        self.assertIn('2 missing tools', app.btn.label)
+        self.assertTrue(bool(app.tools_link.winfo_manager()))
+
+        with mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            app.btn.command()
+            app.update()
+            popen_mock.assert_not_called()
+            self.assertIsNotNone(app._doctor_win)
+            self.assertTrue(app._doctor_win.winfo_exists())
+
+            # Queued build pauses cleanly when required tools are missing
+            app._remember(True)
+            app.running_queue = True
+            app._next()
+            app.update()
+            self.assertFalse(app.running_queue)
+            popen_mock.assert_not_called()
+
+        # Missing optional tools only (PIL, unicorn, glslang, glslangValidator) do NOT block builds
+        optional_only = [
+            {'name': 'LLVM clang (20+)', 'ok': True, 'detail': 'clang 20', 'how': '', 'required': True},
+            {'name': 'python module PIL', 'ok': False, 'detail': '', 'how': 'pip install pillow', 'required': False, 'action_kind': 'setup'},
+            {'name': 'python module unicorn', 'ok': False, 'detail': '', 'how': 'pip install unicorn', 'required': False, 'action_kind': 'setup'},
+            {'name': 'glslang', 'ok': False, 'detail': 'not found', 'how': 'Vulkan SDK', 'required': False, 'action_kind': 'setup'},
+            {'name': 'glslangValidator', 'ok': False, 'detail': 'not found', 'how': 'Vulkan SDK', 'required': False, 'action_kind': 'setup'},
+        ]
+        app._doctor_done(optional_only)
+        app.update()
+        self.assertEqual(app.btn.state, 'ready')
+        self.assertEqual(app.btn.label, 'Build IPA')
+        self.assertFalse(bool(app.tools_link.winfo_manager()))
+
+        def fake_popen(*args, **kwargs):
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: sample.ipa'))]
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen) as popen_mock:
+            self.assertTrue(app._start())
+            deadline = time.monotonic() + 5
+            while app.proc and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            popen_mock.assert_called_once()
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_inline_failure_card_and_recovery_actions(self):
+        gui, app = self._make_gui_app()
+        nup = self.root / 'FailGame.nup'
+        nup.write_bytes(b'nup')
+        build_dir = self.root / '0100000000000000_build'
+        logs_dir = build_dir / 'logs'
+        logs_dir.mkdir(parents=True)
+        app.files = [str(nup)]
+        app._refresh()
+
+        long_err = 'Metal shader compilation failed for pipeline state object ' + ('X' * 160) + ' — end of full error'
+        popen_calls = []
+
+        def fake_popen(*args, **kwargs):
+            popen_calls.append(args)
+            proc = mock.Mock()
+            if len(popen_calls) == 1:
+                proc.stdout = [
+                    json.dumps(dict(ev='game', name='FailGame', title_id='0100000000000000', build=str(build_dir))),
+                    json.dumps(dict(ev='stage', k=2, n=4, name='rewrite', step='patching')),
+                    json.dumps(dict(ev='stage_end', k=2, name='rewrite', elapsed=3.2, ok=False)),
+                    json.dumps(dict(ev='say', msg=f'[RED] {long_err}')),
+                ]
+                proc.wait.return_value = 2
+            else:
+                proc.stdout = [json.dumps(dict(ev='say', msg='done: FailGame.ipa'))]
+                proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen):
+            self.assertTrue(app._start())
+            deadline = time.monotonic() + 5
+            while (app.proc or not app.last_error) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            app.update()
+
+            # Failure card is shown with failed stage, full (untruncated) error, and resolved logs path
+            self.assertTrue(bool(app.err_card.winfo_manager()))
+            self.assertIn('Rewriting game code', app.err_title.cget('text'))
+            self.assertEqual(app.err_msg.cget('text'), long_err)
+            self.assertIn(str(logs_dir), app.err_logs.cget('text'))
+            log_text = app.log.get('1.0', 'end')
+            self.assertIn(str(logs_dir), log_text)
+            self.assertNotIn('<TitleID>_build\\logs', log_text)
+
+            # Open logs uses _reveal_in_folder with actual <build>/logs
+            with mock.patch.object(app, '_reveal_in_folder') as reveal:
+                app.err_open_logs.command()
+                reveal.assert_called_once_with(logs_dir)
+
+            # Copy error copies stage, full error, and log path to clipboard
+            app.err_copy.command()
+            clip = app.clipboard_get()
+            self.assertIn('Rewriting game code', clip)
+            self.assertIn(long_err, clip)
+            self.assertIn(str(logs_dir), clip)
+
+            # Check tools opens toolchain dialog
+            app.err_check_tools.command()
+            app.update()
+            self.assertIsNotNone(app._doctor_win)
+            self.assertTrue(app._doctor_win.winfo_exists())
+            app._doctor_win.destroy()
+
+            # Retry build starts a new build and hides the failure card
+            app.err_retry.command()
+            self.assertFalse(bool(app.err_card.winfo_manager()))
+            deadline = time.monotonic() + 5
+            while app.proc and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertEqual(len(popen_calls), 2)
+
+        # Hiding card on _new_game / _after_pick
+        app.err_card.pack(fill='x')
+        app._new_game()
+        self.assertFalse(bool(app.err_card.winfo_manager()))
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_structured_doctor_dialog_rows_and_actions(self):
+        gui, app = self._make_gui_app()
+        app.doctor_results = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14.0', 'how': '', 'required': True, 'action_kind': 'url', 'url': 'https://www.python.org/downloads/'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'Extract Xcode.xip', 'required': True, 'action_kind': 'extract_xip', 'url': 'https://developer.apple.com/download/all/'},
+            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'detail': 'not found', 'how': 'Apple Metal tools', 'required': True, 'action_kind': 'url', 'url': 'https://developer.apple.com/download/all/?q=metal'},
+            {'name': 'LLVM clang (20+)', 'ok': False, 'detail': '', 'how': 'Install LLVM', 'required': True, 'action_kind': 'setup', 'url': 'https://github.com/llvm/llvm-project/releases'},
+            {'name': 'python module PIL', 'ok': False, 'detail': '', 'how': 'pip install pillow', 'required': False, 'action_kind': 'setup'},
+        ]
+        with mock.patch.object(gui.os, 'name', 'nt'), \
+             mock.patch.object(app, '_extract_xip') as xip_mock, \
+             mock.patch.object(gui.webbrowser, 'open') as web_mock, \
+             mock.patch.object(app, '_setup') as setup_mock:
+            app._open_doctor()
+            app.update()
+            win = app._doctor_win
+            self.assertIsNotNone(win)
+
+            def walk(w):
+                yield w
+                for c in w.winfo_children():
+                    yield from walk(c)
+
+            all_widgets = list(walk(app._doctor_list))
+            # No raw tk.Text widget and no CLI ASCII markers
+            self.assertFalse(any(isinstance(w, gui.tk.Text) for w in all_widgets))
+            label_texts = [w.cget('text') for w in all_widgets if isinstance(w, gui.tk.Label)]
+            for marker in ('[ok ]', '[MISS]', '[opt ]'):
+                self.assertFalse(any(marker in t for t in label_texts), f'unexpected ASCII marker {marker}')
+
+            # Structured Surface rows exist for every check
+            rows = [w for w in app._doctor_list.winfo_children() if isinstance(w, gui.Surface)]
+            self.assertEqual(len(rows), 5)
+
+            # Per-tool interactive buttons trigger extract_xip, webbrowser.open, and _setup
+            ghosts = [w for w in all_widgets if isinstance(w, gui.Ghost)]
+            by_text = {g.text: g for g in ghosts}
+            self.assertIn('Extract Xcode.xip…', by_text)
+            self.assertIn('Download', by_text)
+            self.assertIn('Install', by_text)
+
+            by_text['Extract Xcode.xip…'].command()
+            xip_mock.assert_called_once()
+            by_text['Download'].command()
+            web_mock.assert_called_once_with('https://developer.apple.com/download/all/?q=metal')
+            by_text['Install'].command()
+            setup_mock.assert_called_once()
+            win.destroy()
+

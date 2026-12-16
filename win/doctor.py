@@ -15,11 +15,15 @@ def run(cmd):
 
 def checks():
     out = []
-    def add(name, ok, detail, how='', required=True): out.append({'name': name, 'ok': bool(ok), 'detail': detail, 'how': how, 'required': required})
+    def add(name, ok, detail, how='', required=True, action_kind='', url=''):
+        item = {'name': name, 'ok': bool(ok), 'detail': detail, 'how': how, 'required': required}
+        if action_kind: item['action_kind'] = action_kind
+        if url: item['url'] = url
+        out.append(item)
 
     if tc.WINDOWS: add('Windows', True, sys.platform)
     else: add('Linux with Wine (runs the Windows Metal compiler)', tc.wine(), tc.wine() or 'wine not found', 'install wine (apt install wine64), or set "wine" in win/toolchain.json')
-    add('Python 3.12+', sys.version_info >= (3, 12), sys.version.split()[0], 'https://www.python.org/downloads/')
+    add('Python 3.12+', sys.version_info >= (3, 12), sys.version.split()[0], 'https://www.python.org/downloads/', action_kind='url', url='https://www.python.org/downloads/')
     for m, pip, req, note in (
         ('lz4.block', 'lz4', True, ''),
         ('capstone', 'capstone', True, ''),
@@ -30,9 +34,9 @@ def checks():
     ):
         ok = _spec_ok(m)
         how = f'python -m pip install {pip}' + (f' ({note})' if note else '')
-        add(f'python module {m}', ok, '', how, required=req)
+        add(f'python module {m}', ok, '', how, required=req, action_kind='setup')
     zs = any(_spec_ok(m) for m in ('compression.zstd', 'backports.zstd'))
-    add('python zstd (compression.zstd / backports.zstd)', zs, '', 'python -m pip install backports.zstd (Python before 3.14)')
+    add('python zstd (compression.zstd / backports.zstd)', zs, '', 'python -m pip install backports.zstd (Python before 3.14)', action_kind='setup')
 
     dn = tc.dotnet()
     clang = tc.llvm_tool('clang')
@@ -53,32 +57,36 @@ def checks():
         rc_ios, txt_ios = futs['iphoneos'].result() if 'iphoneos' in futs else (1, '')
         rc_mac, txt_mac = futs['macosx'].result() if 'macosx' in futs else (1, '')
 
-    add('.NET SDK 10', dn and any(l.startswith('10.') for l in txt_dn.splitlines()), txt_dn.splitlines()[-1] if txt_dn else '', 'https://dotnet.microsoft.com/download/dotnet/10.0 (SDK, x64)')
+    add('.NET SDK 10', dn and any(l.startswith('10.') for l in txt_dn.splitlines()), txt_dn.splitlines()[-1] if txt_dn else '', 'https://dotnet.microsoft.com/download/dotnet/10.0 (SDK, x64)', action_kind='setup', url='https://dotnet.microsoft.com/download/dotnet/10.0')
     xl = tc.xlate_exe()
-    add('shader translator (dmsh_xlate)', xl.exists(), str(xl), 'dotnet build dm/gfx/tools/dmsh_xlate -c Release -p:PublishAot=false -o win/build/tools/dmsh_xlate')
+    add('shader translator (dmsh_xlate)', xl.exists(), str(xl), 'dotnet build dm/gfx/tools/dmsh_xlate -c Release -p:PublishAot=false -o win/build/tools/dmsh_xlate', action_kind='setup')
     nx = tc.nx_extract_exe()
-    add('package extractor (nx_extract)', nx.exists(), str(nx), 'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract')
+    add('package extractor (nx_extract)', nx.exists(), str(nx), 'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract', action_kind='setup')
 
     version = re.search(r'clang version (\d+)', txt_cl)
-    add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
+    add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json', action_kind='setup', url='https://github.com/llvm/llvm-project/releases')
     lld = tc.llvm_tool('ld64.lld')
-    add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''), 'ships with LLVM for Windows (bin/ld64.lld.exe)')
+    add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''), 'ships with LLVM for Windows (bin/ld64.lld.exe)', action_kind='setup', url='https://github.com/llvm/llvm-project/releases')
 
     sdk = tc.ios_sdk()
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26, f'{sdk} {ver} {build}' if sdk else 'not found',
-        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"')
+        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"',
+        action_kind='extract_xip', url='https://developer.apple.com/download/all/')
 
     for sdkname, m, ml, rc, txt in (('iphoneos', m_ios, ml_ios, rc_ios, txt_ios), ('macosx', m_mac, ml_mac, rc_mac, txt_mac)):
         add(f'Metal compiler ({sdkname})', m and ml and rc == 0, (txt.splitlines() or [str(m or 'not found')])[0],
-            'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"')
+            'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"',
+            action_kind='url', url='https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows')
 
-    for tool, how, req in (('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True),
-                           ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True),
-                           ('glslang', 'Vulkan SDK for Windows; only OpenGL games need it', False),
-                           ('glslangValidator', 'Vulkan SDK for Windows; only OpenGL games need it', False)):
+    for tool, how, req, url in (
+        ('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True, 'https://vulkan.lunarg.com/sdk/home#windows'),
+        ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True, 'https://github.com/facebook/zstd/releases'),
+        ('glslang', 'Vulkan SDK for Windows; only OpenGL games need it', False, 'https://vulkan.lunarg.com/sdk/home#windows'),
+        ('glslangValidator', 'Vulkan SDK for Windows; only OpenGL games need it', False, 'https://vulkan.lunarg.com/sdk/home#windows'),
+    ):
         p = tc.tool_on_path(tool)
-        add(tool, p, str(p or 'not found'), how, required=req)
+        add(tool, p, str(p or 'not found'), how, required=req, action_kind='setup', url=url)
     f = tc.std_font()
     add('standard font (STD_FONT)', f, str(f or ''), 'any TTF with broad Unicode coverage; set STD_FONT or "std_font"')
     return out
