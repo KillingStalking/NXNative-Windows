@@ -148,7 +148,8 @@ struct AppUpdateSheetView: View {
     @ViewBuilder
     private var footer: some View {
         HStack {
-            if let release = state.updateStatus.availableRelease {
+            if let release = state.updateStatus.availableRelease,
+               AppUpdater.isAllowedReleasePageURL(release.htmlURL) {
                 Button("Release Notes") {
                     NSWorkspace.shared.open(release.htmlURL)
                 }
