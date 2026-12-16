@@ -19,12 +19,15 @@ LANGUAGES = ('Auto', 'en-US', 'en-GB', 'ja', 'fr', 'de', 'es', 'it', 'nl', 'pt',
 PSO_TARGETS = ('Auto', '26.0', '27.0')
 
 # ---- theme: black and pink ----
-BG, CARD, FIELD, FIELD_HI, BORDER = '#09090c', '#131318', '#1b1b22', '#25252f', '#26262f'
-TEXT, MUTED, FAINT = '#f6f4f8', '#a19eaf', '#5f5c6c'
-PINK, PINK_HI, PINK_LO, PINK_DEEP = '#ff2e88', '#ff63a8', '#d81b6e', '#2a0d1d'
-GRAD = ((0xff, 0x2e, 0x88), (0xe8, 0x1c, 0x78))       # the Build button: pink with a slight fall-off, no second hue
-GRAD_HI = ((0xff, 0x4d, 0x9a), (0xf2, 0x2c, 0x86))
+BG, CARD, FIELD, FIELD_HI, BORDER = '#09090c', '#131318', '#1b1b22', '#25252f', '#6c6c80'
+TEXT, MUTED, FAINT = '#f6f4f8', '#a19eaf', '#9591a3'
+PINK, PINK_HI, PINK_LO, PINK_ACT, PINK_DEEP = '#ff2e88', '#ff63a8', '#c71361', '#d4186a', '#2a0d1d'
+GRAD = ((0xcf, 0x16, 0x66), (0xc7, 0x13, 0x61))       # the Build button: pink with a slight fall-off, no second hue
+GRAD_HI = ((0xd4, 0x18, 0x6a), (0xcc, 0x14, 0x64))
 OK, BAD = '#46e0a0', '#ff5c7a'
+RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
+CAP_BG, DROP_BG, DROP_OUTLINE, LOG_BG = '#1b111c', '#16161c', '#6c6c80', '#0d0d11'
+SCROLL_THUMB, SCROLL_ARROW = '#626275', TEXT
 FONT = 'Segoe UI Variable Text'
 FONT_D = 'Segoe UI Variable Display'
 MONO = 'Cascadia Mono'
@@ -335,7 +338,7 @@ class App(tk.Tk):
 
     def _ttk(self):
         st = ttk.Style(self); st.theme_use('clam')
-        st.configure('Dark.Vertical.TScrollbar', background=FIELD_HI, troughcolor=BG, bordercolor=BG, arrowcolor=FAINT, lightcolor=FIELD_HI, darkcolor=FIELD_HI, gripcount=0)
+        st.configure('Dark.Vertical.TScrollbar', background=SCROLL_THUMB, troughcolor=BG, bordercolor=BG, arrowcolor=SCROLL_ARROW, lightcolor=SCROLL_THUMB, darkcolor=SCROLL_THUMB, gripcount=0)
         st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
         st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)])
         self.option_add('*TCombobox*Listbox.background', FIELD)
@@ -458,28 +461,28 @@ class App(tk.Tk):
         self.det_link = Link(under, 'Show details', self._toggle_details, bg=BG, color=MUTED); self.det_link.pack(side='right')
 
         # result
-        self.result = Surface(wrap, fill='#0f1a15', outline='#1f5a40')
-        rb = self.result.body; rb.configure(bg='#0f1a15')
-        tk.Label(rb, text='✓', bg='#0f1a15', fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
-        rt = tk.Frame(rb, bg='#0f1a15'); rt.pack(side='left', fill='x', expand=True)
-        tk.Label(rt, text='Your IPA is ready', bg='#0f1a15', fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.res_path = tk.Label(rt, text='', bg='#0f1a15', fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
-        self.res_hint = tk.Label(rt, text='', bg='#0f1a15', fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x')
-        Ghost(rb, 'Show in folder', self._open_out, bg='#0f1a15').pack(side='right')
+        self.result = Surface(wrap, fill=RES_BG, outline=RES_OUTLINE)
+        rb = self.result.body; rb.configure(bg=RES_BG)
+        tk.Label(rb, text='✓', bg=RES_BG, fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        rt = tk.Frame(rb, bg=RES_BG); rt.pack(side='left', fill='x', expand=True)
+        tk.Label(rt, text='Your IPA is ready', bg=RES_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
+        self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
+        self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x')
+        Ghost(rb, 'Show in folder', self._open_out, bg=RES_BG).pack(side='right')
 
         # capture IPA result (runtime-compiled shaders)
-        self.cap_card = Surface(wrap, fill='#1b111c', outline=PINK)
-        cb = self.cap_card.body; cb.configure(bg='#1b111c')
-        tk.Label(cb, text='◈', bg='#1b111c', fg=PINK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
-        ct = tk.Frame(cb, bg='#1b111c'); ct.pack(side='left', fill='x', expand=True)
-        tk.Label(ct, text='Capture IPA ready — shader capture needed', bg='#1b111c', fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.cap_path = tk.Label(ct, text='', bg='#1b111c', fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
-        self.cap_hint = tk.Label(ct, text='', bg='#1b111c', fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480); self.cap_hint.pack(fill='x')
-        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg='#1b111c').pack(side='right', padx=(10, 0))
+        self.cap_card = Surface(wrap, fill=CAP_BG, outline=PINK)
+        cb = self.cap_card.body; cb.configure(bg=CAP_BG)
+        tk.Label(cb, text='◈', bg=CAP_BG, fg=PINK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        ct = tk.Frame(cb, bg=CAP_BG); ct.pack(side='left', fill='x', expand=True)
+        tk.Label(ct, text='Capture IPA ready — shader capture needed', bg=CAP_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
+        self.cap_path = tk.Label(ct, text='', bg=CAP_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
+        self.cap_hint = tk.Label(ct, text='', bg=CAP_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480); self.cap_hint.pack(fill='x')
+        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG).pack(side='right', padx=(10, 0))
 
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
-        self.log = tk.Text(self.det, height=12, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
+        self.log = tk.Text(self.det, height=12, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
                            insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, bd=0)
         sb = ttk.Scrollbar(self.det, command=self.log.yview, style='Dark.Vertical.TScrollbar'); self.log.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); self.log.pack(fill='both', expand=True)
@@ -506,7 +509,7 @@ class App(tk.Tk):
 
     def _draw_drop(self, hover=False):
         c = self.drop; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
-        rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else '#16161c', outline=PINK if hover else '#3a3a48', dash=(6, 4), width=1)
+        rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else DROP_BG, outline=PINK if hover else DROP_OUTLINE, dash=(6, 4), width=1)
         c.create_oval(w // 2 - 17, 22, w // 2 + 17, 56, fill=PINK_DEEP, outline='')
         c.create_text(w // 2, 38, text='+', fill=PINK, font=(FONT_D, 18, 'bold'))
         c.create_text(w // 2, 76, text='Drop or click to choose your NSP / XCI / NUP files', fill=TEXT, font=(FONT, 10, 'bold'))
@@ -954,7 +957,7 @@ class App(tk.Tk):
 
         def action(label, command, primary=False):
             tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
-                      activebackground=PINK if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                      activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
                       font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2').pack(side='left', padx=(0, 10))
         if tab == 'Queue':
             action('Pause after current' if self.running_queue else 'Run queue', run, True)
@@ -1110,7 +1113,7 @@ class App(tk.Tk):
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
-        txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
+        txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
                       padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, bd=0)
         sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)

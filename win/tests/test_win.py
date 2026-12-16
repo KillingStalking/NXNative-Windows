@@ -758,6 +758,100 @@ class DoctorAndGui(unittest.TestCase):
         ))
         self.assertIsNone(gui.parse_capture_ipa('[RED] unrelated failure'))
 
+    def test_gui_palette_wcag_aa_contrast(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_palette_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_palette_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        def to_rgb(color):
+            if isinstance(color, tuple):
+                return color
+            h = color.lstrip('#')
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+        def luminance(color):
+            def channel(c):
+                s = c / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+            r, g, b = to_rgb(color)
+            return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+        def contrast(c1, c2):
+            l1, l2 = sorted((luminance(c1), luminance(c2)), reverse=True)
+            return (l1 + 0.05) / (l2 + 0.05)
+
+        text_pairs = [
+            # FAINT across all 7 dark surfaces
+            ('FAINT on FIELD_HI', gui.FAINT, gui.FIELD_HI),
+            ('FAINT on FIELD', gui.FAINT, gui.FIELD),
+            ('FAINT on RES_BG', gui.FAINT, gui.RES_BG),
+            ('FAINT on DROP_BG', gui.FAINT, gui.DROP_BG),
+            ('FAINT on CAP_BG', gui.FAINT, gui.CAP_BG),
+            ('FAINT on CARD', gui.FAINT, gui.CARD),
+            ('FAINT on LOG_BG', gui.FAINT, gui.LOG_BG),
+            # BuildButton white text across all 4 gradient stops + running track
+            ('#ffffff on GRAD[0]', '#ffffff', gui.GRAD[0]),
+            ('#ffffff on GRAD[1]', '#ffffff', gui.GRAD[1]),
+            ('#ffffff on GRAD_HI[0]', '#ffffff', gui.GRAD_HI[0]),
+            ('#ffffff on GRAD_HI[1]', '#ffffff', gui.GRAD_HI[1]),
+            ('#ffffff on FIELD', '#ffffff', gui.FIELD),
+            # _browse primary button and combobox selection
+            ('TEXT on PINK_LO', gui.TEXT, gui.PINK_LO),
+            ('TEXT on PINK_ACT', gui.TEXT, gui.PINK_ACT),
+            ('#ffffff on PINK_LO', '#ffffff', gui.PINK_LO),
+            # Existing passing pairs (regression guard)
+            ('TEXT on BG', gui.TEXT, gui.BG),
+            ('TEXT on CARD', gui.TEXT, gui.CARD),
+            ('TEXT on FIELD', gui.TEXT, gui.FIELD),
+            ('TEXT on FIELD_HI', gui.TEXT, gui.FIELD_HI),
+            ('TEXT on RES_BG', gui.TEXT, gui.RES_BG),
+            ('TEXT on CAP_BG', gui.TEXT, gui.CAP_BG),
+            ('TEXT on DROP_BG', gui.TEXT, gui.DROP_BG),
+            ('MUTED on BG', gui.MUTED, gui.BG),
+            ('MUTED on CARD', gui.MUTED, gui.CARD),
+            ('MUTED on FIELD', gui.MUTED, gui.FIELD),
+            ('MUTED on RES_BG', gui.MUTED, gui.RES_BG),
+            ('MUTED on CAP_BG', gui.MUTED, gui.CAP_BG),
+            ('OK on CARD', gui.OK, gui.CARD),
+            ('OK on FIELD', gui.OK, gui.FIELD),
+            ('OK on RES_BG', gui.OK, gui.RES_BG),
+            ('OK on LOG_BG', gui.OK, gui.LOG_BG),
+            ('BAD on BG', gui.BAD, gui.BG),
+            ('BAD on CARD', gui.BAD, gui.CARD),
+            ('BAD on FIELD', gui.BAD, gui.FIELD),
+            ('BAD on LOG_BG', gui.BAD, gui.LOG_BG),
+            ('PINK on BG', gui.PINK, gui.BG),
+            ('PINK on CARD', gui.PINK, gui.CARD),
+            ('PINK on CAP_BG', gui.PINK, gui.CAP_BG),
+            ('PINK on PINK_DEEP', gui.PINK, gui.PINK_DEEP),
+            ('PINK_HI on BG', gui.PINK_HI, gui.BG),
+            ('PINK_HI on CARD', gui.PINK_HI, gui.CARD),
+            ('PINK_HI on PINK_DEEP', gui.PINK_HI, gui.PINK_DEEP),
+            ('PINK_HI on LOG_BG', gui.PINK_HI, gui.LOG_BG),
+        ]
+        for name, fg, bg in text_pairs:
+            ratio = contrast(fg, bg)
+            self.assertGreaterEqual(ratio, 4.5, f'{name} contrast {ratio:.2f}:1 < 4.5:1')
+
+        nontext_pairs = [
+            ('BORDER on FIELD', gui.BORDER, gui.FIELD),
+            ('BORDER on CARD', gui.BORDER, gui.CARD),
+            ('BORDER on BG', gui.BORDER, gui.BG),
+            ('SCROLL_THUMB on BG', gui.SCROLL_THUMB, gui.BG),
+            ('SCROLL_ARROW on SCROLL_THUMB', gui.SCROLL_ARROW, gui.SCROLL_THUMB),
+            ('DROP_OUTLINE on CARD', gui.DROP_OUTLINE, gui.CARD),
+            ('RES_OUTLINE on BG', gui.RES_OUTLINE, gui.BG),
+            ('Choice radio ring (FAINT) on FIELD', gui.FAINT, gui.FIELD),
+            ('GRAD[0] on FIELD', gui.GRAD[0], gui.FIELD),
+            ('GRAD[1] on FIELD', gui.GRAD[1], gui.FIELD),
+        ]
+        for name, fg, bg in nontext_pairs:
+            ratio = contrast(fg, bg)
+            self.assertGreaterEqual(ratio, 3.0, f'{name} contrast {ratio:.2f}:1 < 3.0:1')
+
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
         import love_shaders, zbic
         # Build a minimal valid ZBIC-compressed NSO0 (flag bit 7 + segment 0/1/2 compressed bits)
