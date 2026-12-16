@@ -1351,6 +1351,26 @@ class Achievements(unittest.TestCase):
             self.assertIn('achievements.tsv', src, rel)
             self.assertIn('achievements_icons', src, rel)
 
+        # Env switch registration and player_env.h allowlist parity (survives upstream merges)
+        env_rows = {}
+        for line in (REPO / 'docs/env_switches.tsv').read_text(encoding='utf-8').splitlines()[1:]:
+            cols = line.split('\t')
+            if len(cols) == 3:
+                env_rows[cols[0]] = cols[1]
+        self.assertEqual(env_rows.get('DM_ACHIEVEMENTS'), 'switch')
+        self.assertEqual(env_rows.get('DM_ACHIEVEMENTS_DIR'), 'path')
+
+        player_env_h = (REPO / 'dm/ios/Sources/player_env.h').read_text(encoding='utf-8')
+        m_allowed = re.search(r'allowed\[\]\s*=\s*\{([^}]*)\}', player_env_h, re.S)
+        self.assertIsNotNone(m_allowed, 'allowed[] table missing in dm/ios/Sources/player_env.h')
+        allowed_keys = re.findall(r'"(DM_[A-Z0-9_]+)"', m_allowed.group(1))
+        self.assertEqual(allowed_keys, sorted(allowed_keys), 'player_env.h allowed[] must remain ASCII-sorted')
+        self.assertIn('DM_ACHIEVEMENTS', allowed_keys)
+        self.assertIn('DM_ACHIEVEMENTS_DIR', allowed_keys)
+
+        main_m = (REPO / 'dm/ios/Sources/main.m').read_text(encoding='utf-8')
+        self.assertRegex(main_m, r'setenv\("DM_ACHIEVEMENTS_DIR",[^;]+,\s*0\)')
+
 
 class RomfsOverlayAndIcons(unittest.TestCase):
     def test_exefs_patch_split_dirs_windows_drives(self):
