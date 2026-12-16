@@ -78,9 +78,88 @@ typedef struct {
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
 static int g_nmnt;
+// Open-addressed mount name index: 0 = empty, slot + 1 = active g_mnt[slot].
+// Maintained under g_mount_rwlock (write) + g_lock; queried under g_mount_rwlock (read).
+#define MNT_HASH_SLOTS 1024u
+#define MNT_HASH_MASK  (MNT_HASH_SLOTS - 1u)
+_Static_assert((MNT_HASH_SLOTS & (MNT_HASH_SLOTS - 1u)) == 0 && MNT_HASH_SLOTS > MAX_MOUNT, "mount hash table size");
+static uint16_t g_mnt_hash[MNT_HASH_SLOTS];
+static int g_mnt_hash_nmnt;
+static uint64_t fnv1a_len(const char *s, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 // Whether entry m is mounted under the n-byte name s; a released entry (host_unmount) is under none
 static int mnt_is(const mount_t *m, const char *s, size_t n) { return !atomic_load_explicit(&m->released, memory_order_relaxed) && m->name_len == n && !memcmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
+static void mnt_hash_sync_write_locked(void) {
+    if (g_nmnt < g_mnt_hash_nmnt) {
+        memset(g_mnt_hash, 0, sizeof g_mnt_hash);
+        g_mnt_hash_nmnt = 0;
+    }
+}
+static int mnt_hash_lookup_locked(const char *name, size_t ln) {
+    if (!name || g_nmnt <= 0 || g_nmnt < g_mnt_hash_nmnt) return -1;
+    uint32_t pos = (uint32_t)(fnv1a_len(name, ln) & MNT_HASH_MASK);
+    for (uint32_t probe = 0; probe < MNT_HASH_SLOTS; probe++) {
+        uint16_t ent = g_mnt_hash[pos];
+        if (!ent) return -1;
+        int idx = (int)ent - 1;
+        if (idx < g_nmnt) {
+            const mount_t *m = &g_mnt[idx];
+            if (m->name_len == ln && !memcmp(m->name, name, ln) &&
+                !atomic_load_explicit(&m->released, memory_order_relaxed))
+                return idx;
+        }
+        pos = (pos + 1u) & MNT_HASH_MASK;
+    }
+    return -1;
+}
+static void mnt_hash_insert_locked(int slot) {
+    uint32_t pos = (uint32_t)(fnv1a_len(g_mnt[slot].name, g_mnt[slot].name_len) & MNT_HASH_MASK);
+    for (uint32_t probe = 0; probe < MNT_HASH_SLOTS; probe++) {
+        if (!g_mnt_hash[pos]) {
+            g_mnt_hash[pos] = (uint16_t)(slot + 1);
+            if (g_nmnt > g_mnt_hash_nmnt) g_mnt_hash_nmnt = g_nmnt;
+            return;
+        }
+        pos = (pos + 1u) & MNT_HASH_MASK;
+    }
+    die("mount hash table full");
+}
+// Backward-shift deletion: preserves probe-chain invariants with zero tombstones.
+static void mnt_hash_remove_locked(int slot) {
+    if (g_nmnt < g_mnt_hash_nmnt) {
+        memset(g_mnt_hash, 0, sizeof g_mnt_hash);
+        g_mnt_hash_nmnt = 0;
+        return;
+    }
+    uint32_t pos = (uint32_t)(fnv1a_len(g_mnt[slot].name, g_mnt[slot].name_len) & MNT_HASH_MASK);
+    uint16_t target = (uint16_t)(slot + 1);
+    uint32_t hole = MNT_HASH_SLOTS;
+    for (uint32_t probe = 0; probe < MNT_HASH_SLOTS; probe++) {
+        uint16_t ent = g_mnt_hash[pos];
+        if (!ent) return;
+        if (ent == target) { hole = pos; break; }
+        pos = (pos + 1u) & MNT_HASH_MASK;
+    }
+    if (hole == MNT_HASH_SLOTS) return;
+    uint32_t cur = (hole + 1u) & MNT_HASH_MASK;
+    while (g_mnt_hash[cur]) {
+        int idx = (int)g_mnt_hash[cur] - 1;
+        uint32_t home = (uint32_t)(fnv1a_len(g_mnt[idx].name, g_mnt[idx].name_len) & MNT_HASH_MASK);
+        if (((hole - home) & MNT_HASH_MASK) < ((cur - home) & MNT_HASH_MASK)) {
+            g_mnt_hash[hole] = g_mnt_hash[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & MNT_HASH_MASK;
+    }
+    g_mnt_hash[hole] = 0;
+}
 // Strict lock order everywhere: g_mount_rwlock -> g_mnt_path_lock[owner] -> g_lock -> g_txn_lock[txn].
 // Never acquire g_mount_rwlock while holding g_mnt_path_lock, g_lock, or g_txn_lock.
 static pthread_rwlock_t g_mount_rwlock = PTHREAD_RWLOCK_INITIALIZER;
@@ -103,9 +182,8 @@ static int mnt_resolve_len(const char *name, size_t ln, mnt_info_t *out, char *o
     if (overlay_out && overlay_cap) overlay_out[0] = 0;
     pthread_once(&g_mnt_path_lock_once, mnt_path_locks_init);
     pthread_rwlock_rdlock(&g_mount_rwlock);
-    int found = 0;
-    for (int i = 0; i < g_nmnt; i++) {
-        if (!mnt_is(&g_mnt[i], name, ln)) continue;
+    int i = mnt_hash_lookup_locked(name, ln);
+    if (i >= 0) {
         const mount_t *m = &g_mnt[i];
         out->slot = i;
         out->owner = mnt_lock_owner(i);
@@ -115,13 +193,11 @@ static int mnt_resolve_len(const char *name, size_t ln, mnt_info_t *out, char *o
         out->mount_gen = atomic_load(&m->mount_gen);
         out->img = m->img;
         strlcpy(out->dir, m->dir, sizeof out->dir);
-        if (overlay_out && overlay_cap) strlcpy(overlay_out, m->overlay, overlay_cap);
-        found = 1;
-        break;
+        if (overlay_out && overlay_cap && m->overlay[0]) strlcpy(overlay_out, m->overlay, overlay_cap);
     }
     pthread_rwlock_unlock(&g_mount_rwlock);
-    if (!found) errno = ENOENT;
-    return found;
+    if (i < 0) { errno = ENOENT; return 0; }
+    return 1;
 }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_cleanup_seq;
@@ -255,16 +331,30 @@ static const char *fwd_slashes(const char *p, char *buf, size_t n) {
 static int norm_rest(const char *rest, char *out, size_t n);
 static const char *normalize_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path_spec(const char *overlay_spec, const char *base_dir, const romfs_img *img, const char *rest, char *out, size_t n);
-// A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
-static int img_path(const char *p, int *mi, int64_t *k) {
-    char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
-    mnt_info_t info; char ov[sizeof g_mnt[0].overlay];
-    if (!mnt_resolve_len(p, (size_t)(c - p), &info, ov, sizeof ov) || !info.img) return 0;
-    char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed); *mi = info.slot;
-    if (!rest) { *k = -1; return 1; }
+typedef enum {
+    RP_NONE = 0,
+    RP_HOST = 1,
+    RP_SDK  = 2,
+} rp_kind_t;
+typedef struct {
+    mnt_info_t mi;
+    char overlay[sizeof g_mnt[0].overlay];
+    char fwd[1024];
+    char normed[1024];
+    const char *p;
+    const char *colon;
+    const char *rest;
+    int norm_errno;
+    void *sdk_fn;
+} resolved_path_t;
+// A path on an already-resolved image mount: returns 1 with the entry in *k (-1 with errno set when there is none); 0 for a non-image mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
+static int img_path_resolved(const resolved_path_t *rp, int64_t *k) {
+    if (!rp->mi.img) return 0;
+    if (!rp->rest) { errno = rp->norm_errno; *k = -1; return 1; }
     char ov_hp[1024];
-    if (ov[0] && rom_overlay_path_spec(ov, NULL, info.img, rest, ov_hp, sizeof ov_hp)) return 0;
-    *k = img_find(info.img, rest); return 1;
+    if (rp->overlay[0] && rom_overlay_path_spec(rp->overlay, NULL, rp->mi.img, rp->rest, ov_hp, sizeof ov_hp)) return 0;
+    *k = img_find(rp->mi.img, rp->rest);
+    return 1;
 }
 static void save_old_names(const char *from, const char *to);
 static void vf_invalidate_mount(int mi);
@@ -278,18 +368,22 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         pthread_rwlock_t *mount_guard __attribute__((cleanup(rwlock_unlock))) = &g_mount_rwlock;
         pthread_rwlock_wrlock(mount_guard);
         pthread_mutex_lock(&g_lock);
+        mnt_hash_sync_write_locked();
+        int existing = mnt_hash_lookup_locked(name, strlen(name));
+        if (existing >= 0) {
+            const mount_t *m = &g_mnt[existing];
+            const char *backing = m->commit[0] ? m->commit : m->dir;
+            // A second save caller does not own the first caller's mount.
+            // Returning success would let either caller unmount the active transaction.
+            Result r = RES_MOUNT_NAME_EXISTS;
+            if (!txn) r = !strcmp(backing, dir) && m->ro == ro && m->immutable == immutable ? RES_OK : RES_PATH_EXISTS;
+            pthread_mutex_unlock(&g_lock); return r;
+        }
         int back = -1, root = -1;
         for (int i = 0; i < g_nmnt; i++) {
             const mount_t *m = &g_mnt[i];
             const char *backing = m->commit[0] ? m->commit : m->dir;
             int is_released = atomic_load_explicit(&m->released, memory_order_relaxed);
-            if (mnt_named(m, name)) {
-                // A second save caller does not own the first caller's mount.
-                // Returning success would let either caller unmount the active transaction.
-                Result r = RES_MOUNT_NAME_EXISTS;
-                if (!txn) r = !strcmp(backing, dir) && m->ro == ro && m->immutable == immutable ? RES_OK : RES_PATH_EXISTS;
-                pthread_mutex_unlock(&g_lock); return r;
-            }
             if (strcmp(backing, dir)) continue;
             if (txn && !is_released && m->txn_root >= 0) root = m->txn_root;
             if (!releasable || !m->releasable || !is_released) continue;
@@ -305,6 +399,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             strlcpy(g_mnt[back].overlay, ov, sizeof g_mnt[0].overlay);
             atomic_store_explicit(&g_mnt[back].released, 0, memory_order_release);
             atomic_fetch_add(&g_mnt[back].mount_gen, 1);
+            mnt_hash_insert_locked(back);
             reused = 1;
             pthread_mutex_unlock(&g_lock);
         } else {
@@ -355,6 +450,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             }
             strlcpy(mounted_dir, m->dir, sizeof mounted_dir);
             has_overlay = m->overlay[0] != 0;
+            mnt_hash_insert_locked(slot);
             pthread_mutex_unlock(&g_lock);
         }
     }
@@ -387,28 +483,29 @@ static int host_unmount(const char *name) {
         pthread_rwlock_t *mount_guard __attribute__((cleanup(rwlock_unlock))) = &g_mount_rwlock;
         pthread_rwlock_wrlock(mount_guard);
         pthread_mutex_lock(&g_lock);
-        for (int i = 0; i < g_nmnt; i++)
-            if (mnt_named(&g_mnt[i], name)) {
-                found = 1;
-                if (g_mnt[i].releasable) {
-                    atomic_store_explicit(&g_mnt[i].released, 1, memory_order_release);
-                    atomic_fetch_add(&g_mnt[i].mount_gen, 1);
-                    released_mi = i;
-                    strlcpy(released_dir, g_mnt[i].dir, sizeof released_dir);
-                    int txn = g_mnt[i].txn_root;
-                    if (txn >= 0) {
-                        int j = 0;
-                        while (j < g_nmnt && (atomic_load_explicit(&g_mnt[j].released, memory_order_relaxed) || g_mnt[j].txn_root != txn)) j++;
-                        if (j == g_nmnt) {
-                            // The next writable mount clones the committed save. Old writable handles cannot touch that transaction.
-                            pthread_rwlock_wrlock(&g_txn_lock[txn]);
-                            atomic_fetch_add(&g_mnt[txn].work_gen, 1);
-                            pthread_rwlock_unlock(&g_txn_lock[txn]);
-                        }
+        mnt_hash_sync_write_locked();
+        int i = name ? mnt_hash_lookup_locked(name, strlen(name)) : -1;
+        if (i >= 0) {
+            found = 1;
+            if (g_mnt[i].releasable) {
+                mnt_hash_remove_locked(i);
+                atomic_store_explicit(&g_mnt[i].released, 1, memory_order_release);
+                atomic_fetch_add(&g_mnt[i].mount_gen, 1);
+                released_mi = i;
+                strlcpy(released_dir, g_mnt[i].dir, sizeof released_dir);
+                int txn = g_mnt[i].txn_root;
+                if (txn >= 0) {
+                    int j = 0;
+                    while (j < g_nmnt && (atomic_load_explicit(&g_mnt[j].released, memory_order_relaxed) || g_mnt[j].txn_root != txn)) j++;
+                    if (j == g_nmnt) {
+                        // The next writable mount clones the committed save. Old writable handles cannot touch that transaction.
+                        pthread_rwlock_wrlock(&g_txn_lock[txn]);
+                        atomic_fetch_add(&g_mnt[txn].work_gen, 1);
+                        pthread_rwlock_unlock(&g_txn_lock[txn]);
                     }
                 }
-                break;
             }
+        }
         pthread_mutex_unlock(&g_lock);
     }
     if (released_mi >= 0) vf_invalidate_mount(released_mi);
@@ -582,11 +679,9 @@ static const char *normalize_rest(const char *rest, char *out, size_t n) {
         return rest;
     return norm_rest(rest, out, n) ? out : NULL;
 }
-// Resolve a path suffix on a snapshotted mount. Caller holds g_mnt_path_lock[mi->owner] when !mi->immutable.
+// Resolve an already-normalized path suffix on a snapshotted mount. Caller holds g_mnt_path_lock[mi->owner] when !mi->immutable.
 // create only allows the last component to not exist yet; intermediate directories still need an exact match.
-static int resolve_host_path(const mnt_info_t *mi, const char *overlay_spec, const char *rest_in, char *out, size_t n, int create) {
-    char normed[1024]; const char *rest = normalize_rest(rest_in, normed, sizeof normed);
-    if (!rest) return 0;
+static int resolve_host_path_normed(const mnt_info_t *mi, const char *overlay_spec, const char *rest, char *out, size_t n, int create) {
     if (overlay_spec && overlay_spec[0] && !create) return rom_overlay_path_spec(overlay_spec, mi->dir, mi->img, rest, out, n);
     strlcpy(out, mi->dir, n);
     while (*rest) {
@@ -602,6 +697,11 @@ static int resolve_host_path(const mnt_info_t *mi, const char *overlay_spec, con
         rest = end;
     }
     return 1;
+}
+static int resolve_host_path(const mnt_info_t *mi, const char *overlay_spec, const char *rest_in, char *out, size_t n, int create) {
+    char normed[1024]; const char *rest = normalize_rest(rest_in, normed, sizeof normed);
+    if (!rest) return 0;
+    return resolve_host_path_normed(mi, overlay_spec, rest, out, n, create);
 }
 static int set_guest_name(const char *hp, const char *path) {
     char fwd[1024]; path = fwd_slashes(path, fwd, sizeof fwd);
@@ -680,26 +780,23 @@ static void log_ro_write(const char *path) {
     if (k < 8) LOG("fs write to a read-only mount: %s", path);
     else if (k == 8) LOG("fs write to a read-only mount: %s (suppressing further messages)", path);
 }
-// Resolve a guest path's mount under g_mount_rwlock (released before disk I/O), acquire the per-mount rwlock
-// only for mutable mounts (read or write mode), and resolve the host path. Immutable mounts take no path lock.
-#define HP_MOUNT_BEGIN(path, create, mutating, wrlock_mode) \
-    char hp_fwd[1024], hp[1024]; \
-    const char *hp_p = fwd_slashes((path), hp_fwd, sizeof hp_fwd); \
-    const char *hp_c = hp_p ? strchr(hp_p, ':') : NULL; \
-    mnt_info_t hp_mi; \
-    char hp_ov[sizeof g_mnt[0].overlay]; \
-    if (!hp_c || !mnt_resolve_len(hp_p, (size_t)(hp_c - hp_p), &hp_mi, hp_ov, sizeof hp_ov)) { errno = ENOENT; return err_res("path", (path)); } \
+// Acquire the per-mount rwlock only for mutable mounts (read or write mode) and resolve the host path
+// from an already-resolved guest path (single g_mount_rwlock lookup completed in resolve_guest_path).
+#define HP_RESOLVED_BEGIN(rp, path, create, mutating, wrlock_mode) \
+    char hp[1024]; \
+    const mnt_info_t *hp_mi = &(rp).mi; \
+    if (!(rp).rest) { errno = (rp).norm_errno; return (mutating) ? save_txn_error("path", (path), hp_mi->ro, hp_mi->txn_root) : err_res("path", (path)); } \
     pthread_rwlock_t *path_guard __attribute__((cleanup(rwlock_unlock))) = NULL; \
-    if (!hp_mi.immutable) { \
+    if (!hp_mi->immutable) { \
         pthread_once(&g_mnt_path_lock_once, mnt_path_locks_init); \
-        path_guard = &g_mnt_path_lock[hp_mi.owner]; \
+        path_guard = &g_mnt_path_lock[hp_mi->owner]; \
         if (wrlock_mode) pthread_rwlock_wrlock(path_guard); else pthread_rwlock_rdlock(path_guard); \
     } \
-    int ro = hp_mi.ro; (void)ro; \
-    if (!resolve_host_path(&hp_mi, hp_ov, hp_c + 1, hp, sizeof hp, (create))) \
-        return (mutating) ? save_txn_error("path", (path), hp_mi.ro, hp_mi.txn_root) : err_res("path", (path))
-#define HP_READ(path) HP_MOUNT_BEGIN(path, 0, 0, 0)
-#define HP_WRITE(path, create) HP_MOUNT_BEGIN(path, create, 1, 1)
+    int ro = hp_mi->ro; (void)ro; \
+    if (!resolve_host_path_normed(hp_mi, (rp).overlay, (rp).rest, hp, sizeof hp, (create))) \
+        return (mutating) ? save_txn_error("path", (path), hp_mi->ro, hp_mi->txn_root) : err_res("path", (path))
+#define HP_RESOLVED_READ(rp, path) HP_RESOLVED_BEGIN(rp, path, 0, 0, 0)
+#define HP_RESOLVED_WRITE(rp, path, create) HP_RESOLVED_BEGIN(rp, path, create, 1, 1)
 #define RW() if (ro) { log_ro_write(hp); return RES_FAIL; }
 // Create directory / create file: if the target exists, answer "already exists" as a writable mount would -- that is the only failure the game understands (the original save storage never fails to write); with a generic failure it carries on with a null handle
 #define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; log_ro_write(hp); return RES_FAIL; }
@@ -812,8 +909,7 @@ HLE_FORCE("_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm", "fsp-srv; s
 static int host_mounted(const char *name) {
     if (!name) return 0;
     pthread_rwlock_rdlock(&g_mount_rwlock);
-    int found = 0;
-    for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) { found = 1; break; }
+    int found = mnt_hash_lookup_locked(name, strlen(name)) >= 0;
     pthread_rwlock_unlock(&g_mount_rwlock);
     return found;
 }
@@ -862,13 +958,38 @@ static int path_mount_name(const char *path, char *name, size_t n) {   // the mo
     memcpy(name, path, (size_t)(c - path)); name[c - path] = 0;
     return 1;
 }
-// The SDK's own definition of sym when path is on a mount only the SDK holds, else NULL (the host's call goes on as before)
-static void *sdk_path_call(const char *path, const char *sym) {
-    char name[0x30];
-    if (!path_mount_name(path, name, sizeof name) || host_mounted(name) || !sdk_mounted(name)) return NULL;
-    void *f = guest_sym(sym);
-    if (!f) LOG("[RED] fs %s is on the SDK's mount %s, but the SDK defines no %s", path, name, sym);
-    return f;
+// Single-pass guest path resolution: checks the host hash index first under one g_mount_rwlock read lock,
+// snapshots mnt_info_t and overlay once, and only falls back to sdk_mounted with no host lock held on a miss.
+static rp_kind_t resolve_guest_path(const char *path, const char *sdk_sym, resolved_path_t *rp) {
+    rp->overlay[0] = 0;
+    rp->p = NULL;
+    rp->colon = NULL;
+    rp->rest = NULL;
+    rp->norm_errno = 0;
+    rp->sdk_fn = NULL;
+    if (!path) { errno = ENOENT; return RP_NONE; }
+    const char *raw_colon = strchr(path, ':');
+    if (!raw_colon) { errno = ENOENT; return RP_NONE; }
+    size_t name_len = (size_t)(raw_colon - path);
+    if (mnt_resolve_len(path, name_len, &rp->mi, rp->overlay, sizeof rp->overlay)) {
+        rp->p = fwd_slashes(path, rp->fwd, sizeof rp->fwd);
+        rp->colon = rp->p + name_len;
+        rp->rest = normalize_rest(rp->colon + 1, rp->normed, sizeof rp->normed);
+        if (!rp->rest) rp->norm_errno = errno;
+        return RP_HOST;
+    }
+    if (sdk_sym && name_len < 0x30) {
+        char name[0x30];
+        memcpy(name, path, name_len);
+        name[name_len] = 0;
+        if (sdk_mounted(name)) {
+            void *f = guest_sym(sdk_sym);
+            if (!f) LOG("[RED] fs %s is on the SDK's mount %s, but the SDK defines no %s", path, name, sdk_sym);
+            if (f) { rp->sdk_fn = f; return RP_SDK; }
+        }
+    }
+    errno = ENOENT;
+    return RP_NONE;
 }
 // The SDK's own definition of sym for a handle the SDK opened (sdk_handle_known); NULL is reported, and the caller fails the call: the host's own code would take the SDK's pointer for its own handle
 static void *sdk_handle_sym(uint64_t h, const char *sym) {
@@ -884,7 +1005,13 @@ static Result sdk_opened(Result r, uint64_t *out, const char *close_sym) {
     if (close_h) close_h(*out);
     *out = 0; return RES_FAIL;
 }
-#define SDK_PATH(path, sym, type, ...) do { __typeof__(type) sdk_f = (__typeof__(type))sdk_path_call(path, sym); if (sdk_f) return sdk_f(__VA_ARGS__); } while (0)
+#define RESOLVE_OR_SDK(rp, path, sym, type, ...) \
+    resolved_path_t rp; \
+    do { \
+        rp_kind_t rk_ = resolve_guest_path((path), (sym), &(rp)); \
+        if (rk_ == RP_SDK) { __typeof__(type) sdk_f = (__typeof__(type))(rp).sdk_fn; return sdk_f(__VA_ARGS__); } \
+        if (rk_ != RP_HOST) return err_res("path", (path)); \
+    } while (0)
 #define SDK_HANDLE(h, sym, type, fail, ...) do { if (sdk_handle_known(h)) { __typeof__(type) sdk_f = (__typeof__(type))sdk_handle_sym(h, sym); return sdk_f ? sdk_f(__VA_ARGS__) : (fail); } } while (0)
 // IsMounted: the original SDK checks its own mount table, which the host's mounts never enter. Engage (IL2CPP) uses it to check whether "rom:" is mounted before opening a file; a "no" fails with an invalid-parameter error (0x57) and global-metadata.dat cannot be opened
 HLE_FORCE("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table, then the SDK's own (a RAM disk)", int, h_fs_IsMounted, const char *name) { return host_mounted(name) || sdk_mounted(name); }   // bool in w0: 1 / 0
@@ -895,8 +1022,7 @@ HLE_FORCE("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount tabl
     const char *c = path ? strchr(path, ':') : NULL;
     if (c) {
         pthread_rwlock_rdlock(&g_mount_rwlock);
-        int found = 0;
-        for (int i = 0; i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) { found = 1; break; }
+        int found = mnt_hash_lookup_locked(path, (size_t)(c - path)) >= 0;
         pthread_rwlock_unlock(&g_mount_rwlock);
         if (found) return 1;
     }
@@ -1474,12 +1600,9 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv; transactional save: the whole work d
     pthread_once(&g_mnt_path_lock_once, mnt_path_locks_init);
     int target = -1, txn = -1; uint64_t mount_gen = 0;
     pthread_rwlock_rdlock(&g_mount_rwlock);
-    for (int i = 0; name && i < g_nmnt; i++) {
-        if (!mnt_named(&g_mnt[i], name)) continue;
-        if (g_mnt[i].commit[0] && g_mnt[i].txn_root >= 0) {
-            target = i; txn = g_mnt[i].txn_root; mount_gen = atomic_load(&g_mnt[i].mount_gen);
-        }
-        break;
+    int i = name ? mnt_hash_lookup_locked(name, strlen(name)) : -1;
+    if (i >= 0 && g_mnt[i].commit[0] && g_mnt[i].txn_root >= 0) {
+        target = i; txn = g_mnt[i].txn_root; mount_gen = atomic_load(&g_mnt[i].mount_gen);
     }
     pthread_rwlock_unlock(&g_mount_rwlock);
     if (target < 0) return RES_OK;   // non-transactional mount: nothing to commit
@@ -1513,9 +1636,11 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKPKci", "fsp-srv; commit a validated mount list sha
     int target = -1, txn = -1, valid = 1; uint64_t mount_gen = 0;
     pthread_rwlock_rdlock(&g_mount_rwlock);
     for (int k = 0; k < count; k++) {
-        if (!names[k] || strnlen(names[k], sizeof g_mnt[0].name) == sizeof g_mnt[0].name) { valid = 0; break; }
-        int i = 0; while (i < g_nmnt && !mnt_named(&g_mnt[i], names[k])) i++;
-        if (i == g_nmnt || g_mnt[i].ro) { valid = 0; break; }
+        if (!names[k]) { valid = 0; break; }
+        size_t nl = strnlen(names[k], sizeof g_mnt[0].name);
+        if (nl == sizeof g_mnt[0].name) { valid = 0; break; }
+        int i = mnt_hash_lookup_locked(names[k], nl);
+        if (i < 0 || g_mnt[i].ro) { valid = 0; break; }
         if (!g_mnt[i].commit[0]) continue;
         if (target >= 0 && (strcmp(g_mnt[target].commit, g_mnt[i].commit) || strcmp(g_mnt[target].dir, g_mnt[i].dir))) {
             LOG("[RED] Commit mount list spans independent host saves; refused without a partial commit");
@@ -2046,40 +2171,26 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
     LOG("fs archive %s:%s: %d member%s replaced by files of the mod folders (%.1f MB, read past the archive's %.2f GB)", mnt_name, arh_rest, nmem, nmem == 1 ? "" : "s", added / 1e6, dn / 1e9);
     return p;
 }
-// 1 with *out a handle when path is an ARH1 index or archive the mod folders change; 0 to open it as usual
-static int vf_open(const char *path, int mode, uint64_t *out) {
+// 1 with *out a handle when path is an ARH1 index or archive the mod folders change; 0 to open it as usual.
+// Uses the already-resolved mount metadata and normalized subpath without re-acquiring g_mount_rwlock.
+static int vf_open_resolved(const resolved_path_t *rp, const char *path, int mode, uint64_t *out) {
     if (!path || (mode & (MODE_WRITE | MODE_APPEND))) return 0;
     size_t pl = strlen(path);
     if (pl < 5 || (strcmp(path + pl - 4, ".arh") && strcmp(path + pl - 4, ".ard"))) return 0;
-    char fwd[1024]; path = fwd_slashes(path, fwd, sizeof fwd);
-    const char *c = strchr(path, ':'); if (!c) return 0;
+    if (!rp->mi.ro || rp->mi.txn_root >= 0 || !rp->rest) return 0;   // archives live on read-only mounts
 
-    int mi = -1, is_arh = 0, immutable = 0, owner = -1;
-    uint64_t mount_gen = 0, asrc = 0, an = 0, dsrc = 0, dn = 0;
-    const romfs_img *img = NULL;
-    char stem[512], arh_rest[512], ard_rest[512], mnt_name[32], mnt_dir[1024], mnt_overlay[4096];
+    int mi = rp->mi.slot, is_arh = 0, immutable = rp->mi.immutable, owner = rp->mi.owner;
+    uint64_t mount_gen = rp->mi.mount_gen, asrc = 0, an = 0, dsrc = 0, dn = 0;
+    const romfs_img *img = rp->mi.img;
+    const char *mnt_dir = rp->mi.dir, *mnt_overlay = rp->overlay;
+    char stem[512], arh_rest[512], ard_rest[512], mnt_name[32];
     char arh_hp[1024] = "", ard_hp[1024] = "";
+    size_t nl = (size_t)(rp->colon - rp->p);
+    if (nl >= sizeof mnt_name) nl = sizeof mnt_name - 1;
+    memcpy(mnt_name, rp->p, nl);
+    mnt_name[nl] = 0;
     {
-        pthread_once(&g_mnt_path_lock_once, mnt_path_locks_init);
-        pthread_rwlock_rdlock(&g_mount_rwlock);
-        for (int i = 0; i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) { mi = i; break; }
-        int ok = mi >= 0 && !g_mnt[mi].commit[0] && g_mnt[mi].ro;
-        if (ok) {
-            const mount_t *m = &g_mnt[mi];
-            owner = mnt_lock_owner(mi);
-            immutable = m->immutable;
-            img = m->img;
-            mount_gen = atomic_load(&m->mount_gen);
-            strlcpy(mnt_name, m->name, sizeof mnt_name);
-            strlcpy(mnt_dir, m->dir, sizeof mnt_dir);
-            strlcpy(mnt_overlay, m->overlay, sizeof mnt_overlay);
-        }
-        pthread_rwlock_unlock(&g_mount_rwlock);
-        if (!ok) return 0;   // archives live on read-only mounts
-    }
-    {
-        char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed);
-        if (!rest) return 0;
+        const char *rest = rp->rest;
         size_t rl = strlen(rest);
         if (rl < 5 || rl - 4 >= sizeof stem - 4) return 0;
         if (strcmp(rest + rl - 4, ".arh") && strcmp(rest + rl - 4, ".ard")) return 0;
@@ -2120,7 +2231,7 @@ static int vf_open(const char *path, int mode, uint64_t *out) {
             vf_roots_free(&roots);
             if (ok) {
                 fslog_init();
-                if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files (cached)", (now_ns() - g_t0_ns) / 1e9, path, mode);
+                if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files (cached)", (now_ns() - g_t0_ns) / 1e9, rp->p, mode);
             }
             return ok;
         }
@@ -2163,38 +2274,43 @@ static int vf_open(const char *path, int mode, uint64_t *out) {
     vf_roots_free(&roots);
     if (opened) {
         fslog_init();
-        if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files", (now_ns() - g_t0_ns) / 1e9, path, mode);
+        if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files", (now_ns() - g_t0_ns) / 1e9, rp->p, mode);
     }
     return opened;
 }
 
 // ---------- Files ----------
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
-    Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");
-    if (sdk_open) return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs9CloseFileENS0_10FileHandleE");
-    if (vf_open(path, mode, out)) return RES_OK;
-    int mi; int64_t k;
-    if (img_path(path, &mi, &k)) {
+    resolved_path_t rp;
+    rp_kind_t rk = resolve_guest_path(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", &rp);
+    if (rk == RP_SDK) {
+        Result (*sdk_open)(uint64_t *, const char *, int) = (Result (*)(uint64_t *, const char *, int))rp.sdk_fn;
+        return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs9CloseFileENS0_10FileHandleE");
+    }
+    if (rk != RP_HOST) return err_res("path", path);
+    if (vf_open_resolved(&rp, path, mode, out)) return RES_OK;
+    int64_t k;
+    if (img_path_resolved(&rp, &k)) {
         if (k < 0) return err_res("open", path);
-        if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
+        if (!rp.mi.img->e[k].type) return RES_PATH_NOT_FOUND;
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
-        img_ent *ent = &g_mnt[mi].img->e[k];   // a damaged file is named once, at its first open
+        img_ent *ent = &rp.mi.img->e[k];   // a damaged file is named once, at its first open
         if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
             LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
-        *out = FH_OUT(IMG_HANDLE(mi, k));
-        fslog_open(IMG_HANDLE(mi, k), path);
+        *out = FH_OUT(IMG_HANDLE(rp.mi.slot, k));
+        fslog_open(IMG_HANDLE(rp.mi.slot, k), path);
         if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
         return RES_OK;
     }
     int write_mode = (mode & (MODE_WRITE | MODE_APPEND)) != 0;
-    HP_MOUNT_BEGIN(path, 0, write_mode, 0);
+    HP_RESOLVED_BEGIN(rp, path, 0, write_mode, 0);
     if (write_mode) RW();
     int fd = open(hp, write_mode ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
-    if (fd < 0) return write_mode ? save_txn_error("open", path, hp_mi.ro, hp_mi.txn_root) : err_res("open", hp);
+    if (fd < 0) return write_mode ? save_txn_error("open", path, hp_mi->ro, hp_mi->txn_root) : err_res("open", hp);
     uint16_t token = 0; uint64_t gen = 0;
-    if (hp_mi.txn_root >= 0) {
-        token = (uint16_t)(hp_mi.txn_root + 1);
-        gen = atomic_load(&g_mnt[hp_mi.txn_root].work_gen);
+    if (hp_mi->txn_root >= 0) {
+        token = (uint16_t)(hp_mi->txn_root + 1);
+        gen = atomic_load(&g_mnt[hp_mi->txn_root].work_gen);
     }
     if (path_guard) { pthread_rwlock_unlock(path_guard); path_guard = NULL; }
     struct stat st; fstat(fd, &st);
@@ -2386,31 +2502,31 @@ HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mod
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs10CreateFileEPKcl", Result (*)(const char *, int64_t), path, sz);
-    int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;   // as RW_CREATE answers on a read-only folder
-    HP_WRITE(path, 1); RW_CREATE();
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs10CreateFileEPKcl", Result (*)(const char *, int64_t), path, sz);
+    int64_t k; if (img_path_resolved(&rp, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;   // as RW_CREATE answers on a read-only folder
+    HP_RESOLVED_WRITE(rp, path, 1); RW_CREATE();
     int fd = open(hp, O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) return save_txn_error("create", path, hp_mi.ro, hp_mi.txn_root);
+    if (fd < 0) return save_txn_error("create", path, hp_mi->ro, hp_mi->txn_root);
     int rc = ftruncate(fd, sz); int e = errno; close(fd);
     if (!rc && set_guest_name(hp, path)) { rc = -1; e = errno; }
     if (rc) unlink(hp);
-    errno = e; return rc ? save_txn_error("create", path, hp_mi.ro, hp_mi.txn_root) : RES_OK;
+    errno = e; return rc ? save_txn_error("create", path, hp_mi->ro, hp_mi->txn_root) : RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs10DeleteFileEPKc", "fsp-srv → unlink(2)", Result, h_fs_DeleteFile, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs10DeleteFileEPKc", Result (*)(const char *), path);
-    HP_WRITE(path, 0); RW();
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs10DeleteFileEPKc", Result (*)(const char *), path);
+    HP_RESOLVED_WRITE(rp, path, 0); RW();
     if (!unlink(hp)) return RES_OK;
     // A directory is not a file to Horizon (save data keeps them in separate tables): DeleteFile finds no file there, answers PathNotFound and changes nothing. Apple's unlink(2)
     // gives EPERM for a directory (Linux EISDIR), which save_txn_error would take for the host's error and so refuse the save's next commit
     int e = errno; struct stat st;
     if ((e == EPERM || e == EISDIR) && !lstat(hp, &st) && S_ISDIR(st.st_mode)) { if (g_flag.fs) LOG("fs unlink of a directory, not found as a file: %s", path); return RES_PATH_NOT_FOUND; }
-    errno = e; return save_txn_error("unlink", path, hp_mi.ro, hp_mi.txn_root); }
+    errno = e; return save_txn_error("unlink", path, hp_mi->ro, hp_mi->txn_root); }
 HLE_FORCE("_ZN2nn2fs15CreateDirectoryEPKc", "fsp-srv → mkdir(2)", Result, h_fs_CreateDirectory, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs15CreateDirectoryEPKc", Result (*)(const char *), path);
-    int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;
-    HP_WRITE(path, 1); RW_CREATE();
-    if (mkdir(hp, 0755)) return save_txn_error("mkdir", path, hp_mi.ro, hp_mi.txn_root);
-    if (set_guest_name(hp, path)) { int e = errno; rmdir(hp); errno = e; return save_txn_error("mkdir name", path, hp_mi.ro, hp_mi.txn_root); }
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs15CreateDirectoryEPKc", Result (*)(const char *), path);
+    int64_t k; if (img_path_resolved(&rp, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;
+    HP_RESOLVED_WRITE(rp, path, 1); RW_CREATE();
+    if (mkdir(hp, 0755)) return save_txn_error("mkdir", path, hp_mi->ro, hp_mi->txn_root);
+    if (set_guest_name(hp, path)) { int e = errno; rmdir(hp); errno = e; return save_txn_error("mkdir name", path, hp_mi->ro, hp_mi->txn_root); }
     return RES_OK; }
 // Delete one directory entry: a directory with its tree, anything else (a symlink too, never followed) with unlink. lstat, not d_type: a filesystem may report DT_UNKNOWN
 static int rm_entry(const char *c) {
@@ -2431,37 +2547,37 @@ static int rm_tree(const char *p) {
     return rmdir(p);
 }
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", Result (*)(const char *), path);
-    HP_WRITE(path, 0); RW();
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", Result (*)(const char *), path);
+    HP_RESOLVED_WRITE(rp, path, 0); RW();
     struct stat st;
-    if (lstat(hp, &st)) return save_txn_error("rmtree", path, hp_mi.ro, hp_mi.txn_root);
-    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return save_txn_error("rmtree", path, hp_mi.ro, hp_mi.txn_root); }
+    if (lstat(hp, &st)) return save_txn_error("rmtree", path, hp_mi->ro, hp_mi->txn_root);
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return save_txn_error("rmtree", path, hp_mi->ro, hp_mi->txn_root); }
     // Rename the target directory to a unique hidden sibling inside the same mount under the mount write lock,
     // then release the write lock before running rm_tree synchronously so host errors still poison the save transaction.
     // Hold g_txn_lock[txn] in read mode across detached rm_tree so a concurrent Commit waits and never clones a half-deleted tree.
     char detached[1100] = "";
-    const char *slash = strcmp(hp, hp_mi.dir) ? strrchr(hp, '/') : NULL;
+    const char *slash = strcmp(hp, hp_mi->dir) ? strrchr(hp, '/') : NULL;
     if (slash) {
         uint64_t seq = atomic_fetch_add(&g_cleanup_seq, 1) + 1;
         if (snprintf(detached, sizeof detached, "%.*s/.dm-rm-%d-%llu", (int)(slash - hp), hp, (int)getpid(), (unsigned long long)seq) >= (int)sizeof detached)
             detached[0] = 0;
     }
-    if (!detached[0]) return rm_tree(hp) ? save_txn_error("rmtree", path, hp_mi.ro, hp_mi.txn_root) : RES_OK;
+    if (!detached[0]) return rm_tree(hp) ? save_txn_error("rmtree", path, hp_mi->ro, hp_mi->txn_root) : RES_OK;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    if (hp_mi.txn_root >= 0) {
+    if (hp_mi->txn_root >= 0) {
         pthread_once(&g_txn_lock_once, txn_locks_init);
-        txn_guard = &g_txn_lock[hp_mi.txn_root];
+        txn_guard = &g_txn_lock[hp_mi->txn_root];
         pthread_rwlock_rdlock(txn_guard);
     }
-    if (rename(hp, detached)) return save_txn_error("rmtree", path, hp_mi.ro, hp_mi.txn_root);
+    if (rename(hp, detached)) return save_txn_error("rmtree", path, hp_mi->ro, hp_mi->txn_root);
     if (path_guard) { pthread_rwlock_unlock(path_guard); path_guard = NULL; }
-    return rm_tree(detached) ? save_txn_error("rmtree", path, hp_mi.ro, hp_mi.txn_root) : RES_OK;
+    return rm_tree(detached) ? save_txn_error("rmtree", path, hp_mi->ro, hp_mi->txn_root) : RES_OK;
 }
 // empty a directory and keep the directory itself (13 Sentinels)
 HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", Result (*)(const char *), path);
-    HP_WRITE(path, 0); RW();
-    DIR *d = opendir(hp); if (!d) return save_txn_error("cleandir", path, hp_mi.ro, hp_mi.txn_root);
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", Result (*)(const char *), path);
+    HP_RESOLVED_WRITE(rp, path, 0); RW();
+    DIR *d = opendir(hp); if (!d) return save_txn_error("cleandir", path, hp_mi->ro, hp_mi->txn_root);
     struct dirent *e; char c[1024]; int rc = 0;
     while ((e = dir_next(d))) {
         if (!strncmp(e->d_name, ".dm-rm-", 7)) continue;
@@ -2469,7 +2585,7 @@ HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively d
         if ((rc = rm_entry(c))) break;
     }
     int err = errno; closedir(d);
-    if (rc || err) { errno = err; return save_txn_error("cleandir", path, hp_mi.ro, hp_mi.txn_root); }
+    if (rc || err) { errno = err; return save_txn_error("cleandir", path, hp_mi->ro, hp_mi->txn_root); }
     return RES_OK;
 }
 // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
@@ -2482,27 +2598,27 @@ HLE_FORCE("_ZN2nn2fs30DisableIndividualFileDataCacheEPKc", "fsp-srv read cache f
 HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache; unused by the host (DRAGON QUEST XI S's nninitStartup turns it off again after its start-up thread)", void, h_fs_DisableGlobalCache, void) {}
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs15DeleteDirectoryEPKc", Result (*)(const char *), path);
-    HP_WRITE(path, 0); RW(); return rmdir(hp) ? save_txn_error("rmdir", path, hp_mi.ro, hp_mi.txn_root) : RES_OK;
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs15DeleteDirectoryEPKc", Result (*)(const char *), path);
+    HP_RESOLVED_WRITE(rp, path, 0); RW(); return rmdir(hp) ? save_txn_error("rmdir", path, hp_mi->ro, hp_mi->txn_root) : RES_OK;
 }
-static Result rename_entry(const char *from, const char *to) {
-    HP_WRITE(from, 0); RW(); char hp2[1024];
+static Result rename_entry(const resolved_path_t *rp, const char *from, const char *to) {
+    HP_RESOLVED_WRITE(*rp, from, 0); RW(); char hp2[1024];
     char to_fwd[1024]; const char *to_p = fwd_slashes(to, to_fwd, sizeof to_fwd);
     const char *to_c = to_p ? strchr(to_p, ':') : NULL;
-    if (!to_c || !resolve_host_path(&hp_mi, hp_ov, to_c + 1, hp2, sizeof hp2, 1)) {
+    if (!to_c || !resolve_host_path(hp_mi, rp->overlay, to_c + 1, hp2, sizeof hp2, 1)) {
         if (!to_c) errno = ENOENT;
-        return save_txn_error("rename path", to, hp_mi.ro, hp_mi.txn_root);
+        return save_txn_error("rename path", to, hp_mi->ro, hp_mi->txn_root);
     }
     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
-    if (errno != ENOENT && errno != ENOTDIR) return save_txn_error("rename probe", to, hp_mi.ro, hp_mi.txn_root);
-    if (rename(hp, hp2)) return save_txn_error("rename", from, hp_mi.ro, hp_mi.txn_root);
+    if (errno != ENOENT && errno != ENOTDIR) return save_txn_error("rename probe", to, hp_mi->ro, hp_mi->txn_root);
+    if (rename(hp, hp2)) return save_txn_error("rename", from, hp_mi->ro, hp_mi->txn_root);
     if (dm_fs_test_fail("guestname") || set_guest_name(hp2, to)) { int e = errno ? errno : EIO;
         if (dm_fs_test_fail("renameback") || rename(hp2, hp)) {   // the rollback fails too: the file stays at the new path with wrong guest-name metadata, whatever the first error was; do not exit -- inside a transactional save, its commit is refused (committed version unchanged; recloning restores it). rename_any keeps both paths on one mount
             int re = errno, saved = 0;
-            if (!hp_mi.ro && hp_mi.txn_root >= 0) { save_poison_txn(hp_mi.txn_root, e); saved = 1; }
+            if (!hp_mi->ro && hp_mi->txn_root >= 0) { save_poison_txn(hp_mi->txn_root, e); saved = 1; }
             LOG("[RED] fs rename: writing the name metadata failed and so did the rollback errno=%d: %s stays at the new path%s", re, hp2, saved ? ", the save's commit will be refused" : "");
         }
-        errno = e; return save_txn_error("rename name", from, hp_mi.ro, hp_mi.txn_root); }
+        errno = e; return save_txn_error("rename name", from, hp_mi->ro, hp_mi->txn_root); }
     return RES_OK;
 }
 // Horizon's RenameFile and RenameDirectory find each path's file system by its mount name and refuse two before touching either (the two accessors must be one, ResultRenameToOtherFileSystem):
@@ -2510,17 +2626,17 @@ static Result rename_entry(const char *from, const char *to) {
 static Result rename_any(const char *from, const char *to, const char *sym) {
     char a[0x30], b[0x30];
     if (path_mount_name(from, a, sizeof a) && path_mount_name(to, b, sizeof b) && strcmp(a, b)) { LOG("fs rename %s → %s: two mounts, refused", from, to); return RES_RENAME_OTHER_FS; }
-    Result (*sdk_rename)(const char *, const char *) = sdk_path_call(from, sym);
-    return sdk_rename ? sdk_rename(from, to) : rename_entry(from, to);
+    RESOLVE_OR_SDK(rp, from, sym, Result (*)(const char *, const char *), from, to);
+    return rename_entry(&rp, from, to);
 }
 HLE_FORCE("_ZN2nn2fs10RenameFileEPKcS2_", "fsp-srv → rename(2)", Result, h_fs_RenameFile, const char *from, const char *to) { dm_thread_service_request(); return rename_any(from, to, "_ZN2nn2fs10RenameFileEPKcS2_"); }
 // The Great Ace Attorney Chronicles (SDK 10) imports it; a directory carries its guest name the same way as a file
 HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) { dm_thread_service_request(); return rename_any(from, to, "_ZN2nn2fs15RenameDirectoryEPKcS2_"); }
 HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → stat(2)", Result, h_fs_GetEntryType, int32_t *out, const char *path) { dm_thread_service_request();
-    SDK_PATH(path, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", Result (*)(int32_t *, const char *), out, path);
-    int mi; int64_t k;
-    if (img_path(path, &mi, &k)) { if (k < 0) return err_res("stat", path); *out = g_mnt[mi].img->e[k].type ? ENT_FILE : ENT_DIR; return RES_OK; }
-    HP_READ(path); struct stat st;
+    RESOLVE_OR_SDK(rp, path, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", Result (*)(int32_t *, const char *), out, path);
+    int64_t k;
+    if (img_path_resolved(&rp, &k)) { if (k < 0) return err_res("stat", path); *out = rp.mi.img->e[k].type ? ENT_FILE : ENT_DIR; return RES_OK; }
+    HP_RESOLVED_READ(rp, path); struct stat st;
     if (stat(hp, &st)) return err_res("stat", hp);
     *out = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; return RES_OK;
 }
@@ -2638,38 +2754,40 @@ done:
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     if (!path) { errno = EINVAL; return RES_FAIL; }
-    Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci");
-    if (sdk_open) return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE");
-    char fwd[1024], normed[1024], norm_path[1024];
-    const char *p = fwd_slashes(path, fwd, sizeof fwd), *c = strchr(p, ':'), *rest = NULL, *open_path = p;
-    if (c) {
-        rest = normalize_rest(c + 1, normed, sizeof normed);
-        if (!rest) return err_res("opendir", path);
-        if (rest != c + 1) {
-            if (snprintf(norm_path, sizeof norm_path, "%.*s:%s", (int)(c - p), p, rest) >= (int)sizeof norm_path) {
-                errno = ENAMETOOLONG; return err_res("opendir", path);
-            }
-            open_path = norm_path;
-        }
+    resolved_path_t rp;
+    rp_kind_t rk = resolve_guest_path(path, "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", &rp);
+    if (rk == RP_SDK) {
+        Result (*sdk_open)(uint64_t *, const char *, int) = (Result (*)(uint64_t *, const char *, int))rp.sdk_fn;
+        return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE");
     }
-    int mi; int64_t k;
-    if (img_path(open_path, &mi, &k)) {   // an image directory: its children are one immutable run in the image index, streamed by cursor without allocating a snapshot
-        if (k >= 0 && g_mnt[mi].img->e[k].type) errno = ENOTDIR, k = -1;
+    if (rk != RP_HOST) return err_res("opendir", path);
+    if (!rp.rest) { errno = rp.norm_errno; return err_res("opendir", path); }
+    char norm_path[1024];
+    const char *open_path = rp.p;
+    if (rp.rest != rp.colon + 1) {
+        if (snprintf(norm_path, sizeof norm_path, "%.*s:%s", (int)(rp.colon - rp.p), rp.p, rp.rest) >= (int)sizeof norm_path) {
+            errno = ENAMETOOLONG; return err_res("opendir", path);
+        }
+        open_path = norm_path;
+    }
+    int64_t k;
+    if (img_path_resolved(&rp, &k)) {   // an image directory: its children are one immutable run in the image index, streamed by cursor without allocating a snapshot
+        if (k >= 0 && rp.mi.img->e[k].type) errno = ENOTDIR, k = -1;
         if (k < 0) return err_res("opendir", path);
-        const romfs_img *m = g_mnt[mi].img; const img_ent *x = &m->e[k];
+        const romfs_img *m = rp.mi.img; const img_ent *x = &m->e[k];
         dirh_t *h = calloc(1, sizeof *h);
         if (!h) return err_res("directory allocation", path);
         h->img = m; h->img_first = x->a; h->img_count = x->b; h->mode = mode; h->lock_owner = -1; h->immutable = 1; strlcpy(h->path, open_path, sizeof h->path);
         *out = (uint64_t)h; return RES_OK;
     }
-    HP_READ(open_path); DIR *d = opendir(hp);
+    HP_RESOLVED_READ(rp, open_path); DIR *d = opendir(hp);
     if (!d) return err_res("opendir", hp);
     dirh_t *h = calloc(1, sizeof *h);
     if (!h) { int e = errno; closedir(d); errno = e; return err_res("directory allocation", hp); }
     h->d = d; strlcpy(h->path, hp, sizeof h->path); h->mode = mode;
-    h->lock_owner = hp_mi.owner; h->immutable = hp_mi.immutable;
-    if (hp_ov[0]) {
-        if (dir_snapshot(h, &hp_mi, hp_ov, rest)) { int err = errno; closedir(d); free(h); errno = err; return err_res("opendir", hp); }
+    h->lock_owner = hp_mi->owner; h->immutable = hp_mi->immutable;
+    if (rp.overlay[0]) {
+        if (dir_snapshot(h, hp_mi, rp.overlay, rp.rest)) { int err = errno; closedir(d); free(h); errno = err; return err_res("opendir", hp); }
         closedir(d); h->d = NULL;
     }
     *out = (uint64_t)h; return RES_OK;
