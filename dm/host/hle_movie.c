@@ -494,39 +494,172 @@ vpx_codec_err_t md_vpx_open(vpx_codec_ctx_t *ctx, int vp9, unsigned w, unsigned 
     if (!e && vp9) vpx_codec_control(ctx, VP9D_SET_ROW_MT, 1);
     return e;
 }
-// I420 → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
-void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < w || ch < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
-    for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], cw);
-    int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2;
-    for (int y = 0; y < ch2 && y < h / 2; y++) {
-        const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
-        uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
+// I420 → NV12 into separate Y and UV planes with caller-specified strides; a smaller picture is padded with black (Y=16, UV=128), a larger one cropped
+void md_i420_to_nv12(const uint8_t *sy, const uint8_t *su, const uint8_t *sv,
+                     size_t sys, size_t sus, size_t svs, int sw, int sh,
+                     uint8_t *dy, size_t dys, uint8_t *duv, size_t duvs, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) {
+        for (int y = 0; y < dh; y++) memset(dy + (size_t)y * dys, 16, (size_t)dw);
+        for (int y = 0; y < dh / 2; y++) memset(duv + (size_t)y * duvs, 128, (size_t)dw);
+    }
+    for (int y = 0; y < ch; y++) memcpy(dy + (size_t)y * dys, sy + (size_t)y * sys, (size_t)cw);
+    int npairs = (cw + 1) / 2;
+    if (npairs > dw / 2) npairs = dw / 2;
+    int ch2 = (ch + 1) / 2, dh2 = dh / 2;
+    for (int y = 0; y < ch2 && y < dh2; y++) {
+        const uint8_t *u = su + (size_t)y * sus, *v = sv + (size_t)y * svs;
+        uint8_t *o = duv + (size_t)y * duvs;
         int x = 0;
-        for (; x + 16 <= cw2; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
-        for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= npairs; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
+#endif
+        for (; x < npairs; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
-// I420 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
-void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    int full = im->range == VPX_CR_FULL_RANGE, b709 = im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720);
+// NV12 → NV12 into separate Y and UV planes with caller-specified strides; a smaller picture is padded with black (Y=16, UV=128), a larger one cropped
+void md_nv12_to_nv12(const uint8_t *sy, const uint8_t *suv,
+                     size_t sys, size_t suvs, int sw, int sh,
+                     uint8_t *dy, size_t dys, uint8_t *duv, size_t duvs, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) {
+        for (int y = 0; y < dh; y++) memset(dy + (size_t)y * dys, 16, (size_t)dw);
+        for (int y = 0; y < dh / 2; y++) memset(duv + (size_t)y * duvs, 128, (size_t)dw);
+    }
+    for (int y = 0; y < ch; y++) memcpy(dy + (size_t)y * dys, sy + (size_t)y * sys, (size_t)cw);
+    int npairs = (cw + 1) / 2;
+    if (npairs > dw / 2) npairs = dw / 2;
+    int ch2 = (ch + 1) / 2, dh2 = dh / 2;
+    size_t uv_bytes = (size_t)npairs * 2;
+    for (int y = 0; y < ch2 && y < dh2; y++) memcpy(duv + (size_t)y * duvs, suv + (size_t)y * suvs, uv_bytes);
+}
+typedef struct {
+    int Y, RV, GU, GV, BU, y0;            // 16-bit fixed point (scalar reference & odd-width tail)
+    int16_t qY, qRV, qGU, qGV, qBU;       // Q13 fixed point for ARM64 NEON vqrdmulhq_s16 → Q4 intermediates
+} md_yuv_coeffs;
+static md_yuv_coeffs md_yuv_matrix(vpx_color_space_t cs, vpx_color_range_t range, int dh) {
+    int full = range == VPX_CR_FULL_RANGE;
+    int m = cs == VPX_CS_UNKNOWN ? (dh >= 720 ? VPX_CS_BT_709 : VPX_CS_BT_601) : (int)cs;
     double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
-    double rv = b709 ? 1.5748 : 1.402, gu = b709 ? 0.1873 : 0.3441, gv = b709 ? 0.4681 : 0.7141, bu = b709 ? 1.8556 : 1.772;
-    int Y = (int)(ky * 65536), RV = (int)(rv * kc * 65536), GU = (int)(gu * kc * 65536), GV = (int)(gv * kc * 65536), BU = (int)(bu * kc * 65536), y0 = full ? 0 : 16;
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < w || ch < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
+    double rv, gu, gv, bu;
+    if (m == VPX_CS_BT_709) { rv = 1.5748; gu = 0.1873; gv = 0.4681; bu = 1.8556; }
+    else if (m == VPX_CS_BT_2020) { rv = 1.4746; gu = 0.1646; gv = 0.5714; bu = 1.8814; }
+    else { rv = 1.402; gu = 0.3441; gv = 0.7141; bu = 1.772; }
+    md_yuv_coeffs c;
+    c.Y = (int)(ky * 65536); c.RV = (int)(rv * kc * 65536); c.GU = (int)(gu * kc * 65536);
+    c.GV = (int)(gv * kc * 65536); c.BU = (int)(bu * kc * 65536); c.y0 = full ? 0 : 16;
+    c.qY = (int16_t)(ky * 8192 + 0.5); c.qRV = (int16_t)(rv * kc * 8192 + 0.5);
+    c.qGU = (int16_t)(gu * kc * 8192 + 0.5); c.qGV = (int16_t)(gv * kc * 8192 + 0.5);
+    c.qBU = (int16_t)(bu * kc * 8192 + 0.5);
+    return c;
+}
+#if defined(__ARM_NEON) || defined(__aarch64__)
+// 16 Y pixels and 8 chroma pairs (u8, v8) → 16 RGBA pixels stored at o (64 bytes).
+// Inputs are shifted left 6 (max 16320) and multiplied by Q13 coefficients via vqrdmulhq_s16 into Q4 (max sum ~8840 < 32767, zero overflow).
+static inline void md_neon_16_rgba(const uint8_t *py, uint8x8_t u8, uint8x8_t v8, uint8_t *o,
+                                   int16x8_t vy0, int16x8_t v128, int16x8_t cY, int16x8_t cRV,
+                                   int16x8_t cGU, int16x8_t cGV, int16x8_t cBU, uint8x16_t va) {
+    int16x8_t us = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), v128), 6);
+    int16x8_t vs = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), v128), 6);
+    int16x8_t rv = vqrdmulhq_s16(vs, cRV);
+    int16x8_t bu = vqrdmulhq_s16(us, cBU);
+    int16x8_t guv = vaddq_s16(vqrdmulhq_s16(us, cGU), vqrdmulhq_s16(vs, cGV));
+    int16x8_t rv_lo = vzip1q_s16(rv, rv), rv_hi = vzip2q_s16(rv, rv);
+    int16x8_t bu_lo = vzip1q_s16(bu, bu), bu_hi = vzip2q_s16(bu, bu);
+    int16x8_t guv_lo = vzip1q_s16(guv, guv), guv_hi = vzip2q_s16(guv, guv);
+    uint8x16_t y16 = vld1q_u8(py);
+    int16x8_t y_lo = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y16))), vy0), 6);
+    int16x8_t y_hi = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(y16)), vy0), 6);
+    int16x8_t l_lo = vqrdmulhq_s16(y_lo, cY), l_hi = vqrdmulhq_s16(y_hi, cY);
+    uint8x16_t r_u8 = vcombine_u8(vqrshrun_n_s16(vaddq_s16(l_lo, rv_lo), 4), vqrshrun_n_s16(vaddq_s16(l_hi, rv_hi), 4));
+    uint8x16_t g_u8 = vcombine_u8(vqrshrun_n_s16(vsubq_s16(l_lo, guv_lo), 4), vqrshrun_n_s16(vsubq_s16(l_hi, guv_hi), 4));
+    uint8x16_t b_u8 = vcombine_u8(vqrshrun_n_s16(vaddq_s16(l_lo, bu_lo), 4), vqrshrun_n_s16(vaddq_s16(l_hi, bu_hi), 4));
+    uint8x16x4_t rgba = { { r_u8, g_u8, b_u8, va } };
+    vst4q_u8(o, rgba);
+}
+#endif
+static void md_rgba_pad_black(uint8_t *dst, size_t dstride, int dw, int dh) {
+    for (int y = 0; y < dh; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * dstride);
+        for (int x = 0; x < dw; x++) row[x] = 0xff000000u;
+    }
+}
+// I420 → RGBA with caller-specified stride: by colour space and range (BT.601 / BT.709 / BT.2020; when undeclared BT.709 from 720 lines up, else BT.601); a smaller picture is padded with black, a larger one cropped
+void md_i420_to_rgba(const uint8_t *sy, const uint8_t *su, const uint8_t *sv,
+                     size_t sys, size_t sus, size_t svs, int sw, int sh,
+                     vpx_color_space_t cs, vpx_color_range_t range,
+                     uint8_t *dst, size_t dstride, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    md_yuv_coeffs c = md_yuv_matrix(cs, range, dh);
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) md_rgba_pad_black(dst, dstride, dw, dh);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int16x8_t vy0 = vdupq_n_s16((int16_t)c.y0), v128 = vdupq_n_s16(128);
+    int16x8_t cY = vdupq_n_s16(c.qY), cRV = vdupq_n_s16(c.qRV), cGU = vdupq_n_s16(c.qGU), cGV = vdupq_n_s16(c.qGV), cBU = vdupq_n_s16(c.qBU);
+    uint8x16_t va = vdupq_n_u8(255);
+#endif
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     for (int y = 0; y < ch; y++) {
-        const uint8_t *py = im->planes[0] + (size_t)y * im->stride[0], *pu = im->planes[1] + (size_t)(y >> 1) * im->stride[1], *pv = im->planes[2] + (size_t)(y >> 1) * im->stride[2];
-        uint8_t *o = dst + (size_t)y * w * 4;
-        for (int x = 0; x < cw; x++) {
-            int l = (py[x] - y0) * Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
-            int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
+        const uint8_t *py = sy + (size_t)y * sys, *pu = su + (size_t)(y >> 1) * sus, *pv = sv + (size_t)(y >> 1) * svs;
+        uint8_t *o = dst + (size_t)y * dstride;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= cw; x += 16)
+            md_neon_16_rgba(py + x, vld1_u8(pu + (x >> 1)), vld1_u8(pv + (x >> 1)), o + 4 * x, vy0, v128, cY, cRV, cGU, cGV, cBU, va);
+#endif
+        for (; x < cw; x++) {
+            int l = (py[x] - c.y0) * c.Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
+            int r = (l + c.RV * v + 32768) >> 16, g = (l - c.GU * u - c.GV * v + 32768) >> 16, b = (l + c.BU * u + 32768) >> 16;
             o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
         }
     }
     #undef CL
+}
+// NV12 → RGBA with caller-specified stride: same colour matrices, range, cropping, and black padding as md_i420_to_rgba
+void md_nv12_to_rgba(const uint8_t *sy, const uint8_t *suv,
+                     size_t sys, size_t suvs, int sw, int sh,
+                     vpx_color_space_t cs, vpx_color_range_t range,
+                     uint8_t *dst, size_t dstride, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    md_yuv_coeffs c = md_yuv_matrix(cs, range, dh);
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) md_rgba_pad_black(dst, dstride, dw, dh);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int16x8_t vy0 = vdupq_n_s16((int16_t)c.y0), v128 = vdupq_n_s16(128);
+    int16x8_t cY = vdupq_n_s16(c.qY), cRV = vdupq_n_s16(c.qRV), cGU = vdupq_n_s16(c.qGU), cGV = vdupq_n_s16(c.qGV), cBU = vdupq_n_s16(c.qBU);
+    uint8x16_t va = vdupq_n_u8(255);
+#endif
+    #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *py = sy + (size_t)y * sys, *puv = suv + (size_t)(y >> 1) * suvs;
+        uint8_t *o = dst + (size_t)y * dstride;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= cw; x += 16) {
+            uint8x8x2_t uv = vld2_u8(puv + x);
+            md_neon_16_rgba(py + x, uv.val[0], uv.val[1], o + 4 * x, vy0, v128, cY, cRV, cGU, cGV, cBU, va);
+        }
+#endif
+        for (; x < cw; x++) {
+            int cx = x & ~1;
+            int l = (py[x] - c.y0) * c.Y, u = puv[cx] - 128, v = puv[cx + 1] - 128;
+            int r = (l + c.RV * v + 32768) >> 16, g = (l - c.GU * u - c.GV * v + 32768) >> 16, b = (l + c.BU * u + 32768) >> 16;
+            o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
+        }
+    }
+    #undef CL
+}
+// I420 → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
+void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    md_i420_to_nv12(im->planes[0], im->planes[1], im->planes[2], (size_t)im->stride[0], (size_t)im->stride[1], (size_t)im->stride[2],
+                    (int)im->d_w, (int)im->d_h, dst, (size_t)w, dst + (size_t)w * h, (size_t)w, w, h);
+}
+// I420 → RGBA (native texture mode): stride 4 w, compatibility wrapper over md_i420_to_rgba
+void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    md_i420_to_rgba(im->planes[0], im->planes[1], im->planes[2], (size_t)im->stride[0], (size_t)im->stride[1], (size_t)im->stride[2],
+                    (int)im->d_w, (int)im->d_h, im->cs, im->range, dst, (size_t)w * 4, w, h);
 }
 // decode one packet into output slot slot: 1 = a picture came out, 0 = none (hidden frame or error)
 static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
