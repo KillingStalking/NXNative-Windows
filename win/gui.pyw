@@ -4,9 +4,11 @@
 # (app name, bundle ID org.nxnativewindows.<title ID>, language, frame-rate counter) and shows its JSON progress events.
 # The pipeline packs every game file in one folder; when the picked files share their folder with other games' files, they are hard-linked (copied on another drive)
 # into a folder of their own first. Start: double-click Build-IPA-GUI.bat in the repository root, or this file (pythonw).
-import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk
+import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, webbrowser
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
+
+URL_RE = re.compile(r'https?://[^\s<>"\')]+')
 
 WIN = Path(__file__).resolve().parent
 REPO = WIN.parent
@@ -284,6 +286,7 @@ class BuildButton(tk.Canvas):
     def __init__(self, master, command):
         super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
         self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
+        self._pulse, self._pulse_id = 0.0, None
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done') and self.command()); self.bind('<Configure>', lambda e: self.draw())
@@ -291,11 +294,30 @@ class BuildButton(tk.Canvas):
     def _h(self, v): self.hover = v; self.draw()
     def _f(self, v): self.focused = v; self.draw()
 
+    def _start_pulse(self):
+        if self._pulse_id is None:
+            self._pulse_id = self.after(40, self._tick_pulse)
+
+    def _stop_pulse(self):
+        if self._pulse_id is not None:
+            try: self.after_cancel(self._pulse_id)
+            except tk.TclError: pass
+            self._pulse_id = None
+
+    def _tick_pulse(self):
+        self._pulse_id = None
+        if self.state != 'indeterminate' or not self.winfo_exists(): return
+        self._pulse = (self._pulse + 0.03) % 1.0
+        self.draw()
+        self._pulse_id = self.after(40, self._tick_pulse)
+
     def set(self, state, label=None, frac=None, sub=None):
         self.state = state
         if label is not None: self.label = label
         if frac is not None: self.frac = max(0.0, min(1.0, frac))
         if sub is not None: self.sub = sub
+        if state == 'indeterminate': self._start_pulse()
+        else: self._stop_pulse()
         self.configure(cursor='hand2' if state in ('ready', 'done') else 'arrow'); self.draw()
 
     def _pill(self, w, upto, grad):   # fast stadium fill: <= 32 horizontal bands clipped by rounded caps (instead of ~800 per-pixel lines)
@@ -327,6 +349,14 @@ class BuildButton(tk.Canvas):
         if self.state == 'disabled':
             rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
             self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
+        elif self.state == 'indeterminate':
+            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
+            bar_w = max(h, int(w * 0.28))
+            t = 0.5 - 0.5 * math.cos(self._pulse * 2 * math.pi)
+            x1 = t * max(0, w - bar_w)
+            rounded(self, x1, 3, x1 + bar_w, 3 + h, h // 2, fill=PINK_LO, outline='')
+            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
+            self.create_text(w - 24, self.H // 2, text='…', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
         elif self.state == 'running':
             rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
             if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
@@ -348,7 +378,9 @@ class App(tk.Tk):
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
         self.library = library.Library(STATE / 'library.json')
-        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = False
+        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = self.maint_cancelled = False
+        self.maint_proc = None
+        self.maint_kind = ''
         self.current = self.browser = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
@@ -368,7 +400,8 @@ class App(tk.Tk):
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
-        self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
+        self._settings_win = None
+        self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details, self.warn = None, queue.Queue(), None, None, 0, 1, False, []
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
         self.after(500, self._tick)
@@ -439,9 +472,11 @@ class App(tk.Tk):
         self.queue_link = Link(nav, 'Queue', lambda: self._browse('Queue'), bg=BG, size=10)
         self.queue_link.pack(side='left', padx=16)
         Link(nav, 'History', lambda: self._browse('History'), bg=BG, size=10).pack(side='left')
-        Link(nav, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='right')
+        self.settings_link = Link(nav, 'Settings', self._open_settings, bg=BG, color=MUTED)
+        self.settings_link.pack(side='right')
+        Link(nav, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='right', padx=(0, 16))
         self.update_link = Link(nav, 'Updates', self._updates, bg=BG, color=MUTED)
-        self.update_link.pack(side='right', padx=16)
+        self.update_link.pack(side='right', padx=(0, 16))
         self.live = tk.Label(wrap, text='', bg=BG, fg=PINK_HI, font=(FONT, 10, 'bold'), anchor='w')
         self.live.pack(fill='x')
 
@@ -746,7 +781,7 @@ class App(tk.Tk):
         what = 'The IPA and its data folder are' if self.split else 'The IPA is'
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
         else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
-        if not self.proc and not self.staging:
+        if not self.proc and not self.staging and not self.maintenance:
             is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
             if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
             else: self.btn.set('disabled', 'Add game files and prod.keys to start')
@@ -1170,9 +1205,33 @@ class App(tk.Tk):
         self.update_link.configure(text='Update available' if url else 'Updates')
         if automatic: return
         if url and messagebox.askyesno('Windows updates', msg + '\n\nOpen the fork in your browser?'):
-            import webbrowser
-            webbrowser.open(url)
+            self._open_url(url)
         elif not url: messagebox.showinfo('Windows updates', msg)
+
+    def _open_url(self, url):
+        webbrowser.open(url)
+
+    def _open_settings(self):
+        if self._settings_win and self._settings_win.winfo_exists():
+            self._settings_win.lift(); return self._settings_win
+        win = tk.Toplevel(self)
+        win.title('NXNative Settings'); win.configure(bg=BG); win.geometry('460x180'); win.resizable(False, False)
+        self._settings_win = win
+        dark_title_bar(win)
+        tk.Label(win, text='Settings', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(anchor='w', padx=18, pady=(16, 10))
+        automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
+        def toggle():
+            self.s['check_updates'] = bool(automatic.get())
+            save_settings(self.s)
+        cb = tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
+                            bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                            font=(FONT, 10), **focus_style(BG))
+        cb.pack(anchor='w', padx=18, pady=(4, 14))
+        win._check_updates_var = automatic
+        win._check_updates_cb = cb
+        Ghost(win, 'Close', win.destroy, bg=BG, height=30).pack(anchor='e', padx=18, pady=(0, 14))
+        win.bind('<Escape>', lambda e: win.destroy())
+        return win
 
     def _setup(self):
         if self.proc or self.staging or self.maintenance or self.running_queue: return
@@ -1180,22 +1239,37 @@ class App(tk.Tk):
                 'Install missing Python packages, .NET 10, LLVM, Vulkan SDK, Zstandard and the local ARM32 compiler?\n\n'
                 'WinGet package and source agreements will be accepted. Apple downloads are separate.',
                 parent=self._doctor_win): return
-        self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32'])
+        self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32', '--progress', 'json'],
+                          label='Setting up tools…', kind='setup')
 
-    def _maintenance(self, cmd):
+    def _maintenance(self, cmd, label='Setting up tools…', kind='setup'):
         if self.proc or self.staging or self.maintenance or self.running_queue: return
         self.maintenance = True
-        self._pill('Setting up tools…', MUTED)
+        self.maint_cancelled = False
+        self.maint_proc = None
+        self.maint_kind = kind
+        self.n = 1
+        self._pill(label, MUTED)
+        self.btn.set('indeterminate', label, 0.0)
+        self.status.configure(text='', fg=MUTED)
+        self.cancel.pack(side='right', padx=(14, 0))
         if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.destroy()
         if not self.details: self._toggle_details()
         self.after_idle(lambda: self._canvas.yview_moveto(1))
         def task():
+            popen_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {'start_new_session': True}
             try:
                 env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
                 with subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      text=True, encoding='utf-8', errors='replace', env=env,
-                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as p:
-                    for line in p.stdout: self.q.put(('line', line.rstrip()))
+                                      text=True, encoding='utf-8', errors='replace', bufsize=1, env=env, **popen_kw) as p:
+                    self.maint_proc = p
+                    if self.maint_cancelled:
+                        self._terminate_process(p)
+                    for line in p.stdout:
+                        line = line.rstrip('\n')
+                        try: ev = json.loads(line) if line.startswith('{') else None
+                        except ValueError: ev = None
+                        self.q.put(('ev', ev) if isinstance(ev, dict) else ('line', line))
                     rc = p.wait()
             except OSError as exc:
                 self.q.put(('line', str(exc))); rc = 1
@@ -1226,13 +1300,6 @@ class App(tk.Tk):
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
         if os.name == 'nt':
             Ghost(btns, 'Install missing', self._setup, bg=BG, height=30).pack(side='left', padx=(0, 8))
-        automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
-        def toggle():
-            self.s['check_updates'] = automatic.get()
-            save_settings(self.s)
-        tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
-                       bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
-                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
         Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 
@@ -1243,16 +1310,40 @@ class App(tk.Tk):
         sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
         for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
             txt.tag_configure(tag, foreground=col)
+        txt.tag_configure('link', foreground=PINK_HI, underline=True)
+        txt.tag_bind('link', '<Enter>', lambda e, t=txt: t.configure(cursor='hand2'))
+        txt.tag_bind('link', '<Leave>', lambda e, t=txt: t.configure(cursor=''))
         self._doctor_box = txt
         self._render_doctor_dialog()
+
+    def _insert_linked_text(self, t, text, default_tag='dim', start_idx=0):
+        pos = 0
+        idx = start_idx
+        for m in URL_RE.finditer(text):
+            raw = m.group(0)
+            url = raw.rstrip('.,;:')
+            end = m.start() + len(url)
+            if m.start() > pos:
+                t.insert('end', text[pos:m.start()], default_tag)
+            tag = f'url_{idx}'
+            idx += 1
+            t.insert('end', url, ('link', tag))
+            t.tag_bind(tag, '<Button-1>', lambda e, u=url: self._open_url(u))
+            pos = end
+        if pos < len(text):
+            t.insert('end', text[pos:], default_tag)
+        return idx
 
     def _render_doctor_dialog(self):
         if not self._doctor_box or not self._doctor_box.winfo_exists(): return
         t = self._doctor_box
         t.configure(state='normal'); t.delete('1.0', 'end')
+        for tag in t.tag_names():
+            if tag.startswith('url_'): t.tag_delete(tag)
         if not self.doctor_results:
             t.insert('end', 'Checking toolchain…\n', 'dim')
         else:
+            url_idx = 0
             for r in self.doctor_results:
                 ok = r.get('ok')
                 req = r.get('required', True)
@@ -1262,19 +1353,21 @@ class App(tk.Tk):
                 if r.get('detail'): t.insert('end', f': {r["detail"]}', 'dim')
                 t.insert('end', '\n')
                 if not ok and r.get('how'):
-                    t.insert('end', f'       → {r["how"]}\n', 'dim')
+                    t.insert('end', '       → ', 'dim')
+                    url_idx = self._insert_linked_text(t, r['how'], 'dim', url_idx)
+                    t.insert('end', '\n', 'dim')
         t.configure(state='disabled')
 
     def _extract_xip(self):
-        if self.proc or self.staging:
+        if self.proc or self.staging or self.maintenance or self.running_queue:
             messagebox.showinfo('Busy', 'Wait for the current task to finish before extracting Xcode.xip.')
             return
         xip = filedialog.askopenfilename(title='Choose Xcode_*.xip', initialdir=self._initial(), filetypes=[('Xcode XIP archive', '*.xip'), ('All files', '*.*')])
         if not xip: return
         if not self.details: self._toggle_details()
         self._write(f'\nExtracting iPhoneOS.sdk from {xip}…\n', 'pink')
-        cmd = [console_python(), '-u', str(WIN / 'sdk/extract_xip.py'), xip]
-        self._maintenance(cmd)
+        cmd = [console_python(), '-u', str(WIN / 'sdk/extract_xip.py'), xip, '--progress', 'json']
+        self._maintenance(cmd, label='Extracting Xcode.xip…', kind='xip')
 
     # ---- build ----
     def _save_prefs(self):
@@ -1417,19 +1510,34 @@ class App(tk.Tk):
             self.q.put(('ev', ev) if isinstance(ev, dict) else ('line', line))
         self.q.put(('exit', p.wait()))
 
+    def _terminate_process(self, proc):
+        if not proc or proc.poll() is not None:
+            return False
+        try:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            else:
+                try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError: proc.terminate()
+        except OSError:
+            pass
+        return True
+
     def _cancel(self):
         self.running_queue = False
         if self.proc and self.proc.poll() is None:
-            if os.name == 'nt':
-                subprocess.run(['taskkill', '/PID', str(self.proc.pid), '/T', '/F'], capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            else:
-                try: os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
-                except OSError: self.proc.terminate()
+            self._terminate_process(self.proc)
             self._write('Cancelled.\n', 'red'); self.cancelled = True
         elif self.staging:
             self.cancelled = True
             self.status.configure(text='Cancelling staging…', fg=MUTED)
             self._write('Cancelled.\n', 'red')
+        elif self.maintenance:
+            self.maint_cancelled = True
+            self._terminate_process(self.maint_proc)
+            self.status.configure(text='Cancelling…', fg=MUTED)
+            self._write('Cancelling setup…\n', 'red')
 
     def _pump(self):
         try:
@@ -1451,7 +1559,21 @@ class App(tk.Tk):
                 elif kind == 'updates': self._update_result(*v)
                 elif kind == 'maintenance':
                     self.maintenance = False
-                    self._write('Setup complete.\n' if not v else f'Setup needs attention (exit {v}). See details above.\n', 'ok' if not v else 'red')
+                    self.maint_proc = None
+                    cancelled = self.maint_cancelled
+                    self.maint_cancelled = False
+                    maint_kind = self.maint_kind
+                    self.maint_kind = ''
+                    self.cancel.pack_forget()
+                    self._refresh()
+                    if cancelled:
+                        self._write('Setup cancelled.\n', 'red')
+                        if maint_kind == 'xip':
+                            self._write('Partial files may remain in win/sdk/out; re-running extraction will overwrite them.\n', 'dim')
+                        self.status.configure(text='Setup cancelled.', fg=BAD)
+                    else:
+                        self._write('Setup complete.\n' if not v else f'Setup needs attention (exit {v}). See details above.\n', 'ok' if not v else 'red')
+                        self.status.configure(text='Setup complete.' if not v else f'Setup needs attention (exit {v}).', fg=OK if not v else BAD)
                     import importlib, toolchain
                     importlib.invalidate_caches()
                     toolchain._TOOL_CACHE.clear()
@@ -1467,14 +1589,17 @@ class App(tk.Tk):
     def _event(self, ev):
         e = ev.get('ev')
         if e == 'game':
-            for field in ('name', 'title_id', 'version', 'build'):
-                if ev.get(field): self.current[field] = ev[field]
-            if ev.get('icon'): self.current['cover'] = ev['icon']
+            if self.current is not None:
+                for field in ('name', 'title_id', 'version', 'build'):
+                    if ev.get(field): self.current[field] = ev[field]
+                if ev.get('icon'): self.current['cover'] = ev['icon']
         elif e == 'stage':
             k, self.n = ev.get('k', 0), max(ev.get('n', 1), 1); self.k = k
-            self.btn.set('running', self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
+            state = 'indeterminate' if ev.get('indeterminate') else 'running'
+            self.btn.set(state, self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
         elif e == 'step':
-            self.btn.set('running', self._stage_text(ev.get('k', 1), ev.get('name', ''), ev.get('step', '')))
+            state = 'indeterminate' if ev.get('indeterminate') else 'running'
+            self.btn.set(state, self._stage_text(ev.get('k', 1), ev.get('name', ''), ev.get('step', '')))
         elif e == 'progress':
             k, f = ev.get('k', 1), ev.get('frac')
             if f is not None: self.btn.set('running', frac=(k - 1 + f) / self.n)
@@ -1487,20 +1612,21 @@ class App(tk.Tk):
             self.status.configure(text='   ·   '.join(parts))
         elif e == 'stage_end':
             ok = ev.get('ok', True)
-            self.stages.append(dict(name=ev.get('name', ''), seconds=float(ev.get('elapsed') or 0),
-                                    reused='reused' in (ev.get('summary') or ''), ok=ok))
+            if self.proc:
+                self.stages.append(dict(name=ev.get('name', ''), seconds=float(ev.get('elapsed') or 0),
+                                        reused='reused' in (ev.get('summary') or ''), ok=ok))
             self._write(f'{"✓" if ok else "✗"}  {ev.get("name", "")}', 'ok' if ok else 'red')
             self._write(f'   {ev.get("elapsed", 0):.0f} s' + (f' · {ev["summary"]}' if ev.get('summary') else '') + '\n', 'dim')
             self.btn.set('running', frac=ev.get('k', 0) / self.n)
         elif e == 'say':
             msg = ev.get('msg', '')
-            if msg.startswith('work folder (') and '): ' in msg:
+            if self.current is not None and msg.startswith('work folder (') and '): ' in msg:
                 self.current['build'] = msg.split('): ', 1)[1]
             m = re.search(r'done: (.+?\.ipa)\b', msg)
             if m: self.out_ipa = m.group(1)
             cap = parse_capture_ipa(msg)
             if cap: self.cap_info = cap
-            if '[RED]' in msg: self.warn.append(msg.split('[RED]', 1)[1].strip())
+            if self.proc and '[RED]' in msg: self.warn.append(msg.split('[RED]', 1)[1].strip())
             self._write(msg + '\n', 'red' if '[RED]' in msg else 'dim')
 
     def _done(self, rc):
@@ -1590,8 +1716,9 @@ class App(tk.Tk):
 
     def _close(self):
         if self.maintenance:
-            messagebox.showinfo('Setup running', 'Let setup finish before closing the builder.'); return
-        if (self.proc and self.proc.poll() is None) or self.staging:
+            if not messagebox.askyesno('Setup running', 'Stop setup and close?'): return
+            self._cancel()
+        elif (self.proc and self.proc.poll() is None) or self.staging:
             if not messagebox.askyesno('Build running', 'Stop the build and close?'): return
             self._cancel()
         self._save_prefs()

@@ -5,7 +5,7 @@
 # Symlinks inside the SDK are written as copies of their targets (Windows symlinks need extra rights); the SDK-name alias (iPhoneOS<ver>.sdk → iPhoneOS.sdk) is skipped.
 # Usage: extract_xip.py <Xcode.xip> [output folder (default win/sdk/out)]
 # Get Xcode from https://developer.apple.com/download/all/ (a free Apple ID); the Xcode and Apple SDKs Agreement applies to what you extract.
-import concurrent.futures as cf, lzma, os, shutil, struct, sys, time, zlib
+import argparse, concurrent.futures as cf, json, lzma, os, shutil, struct, sys, time, zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -132,10 +132,11 @@ CANARY = b'NULLcanary'   # the data of a hard link whose bytes another entry of 
 def is_canary(head, size): return size >= len(CANARY) and head.startswith(CANARY) and not head[len(CANARY):].strip(b'\0')
 
 
-def scan(f, start, length, out_root=None):
+def scan(f, start, length, out_root=None, on_progress=None):
     """Pass 1: for each SDK file whose data is a canary, the inode key (ino, size) it needs, and which keys some entry carries real bytes for"""
     root = Path(out_root).resolve() if out_root is not None else Path.cwd().resolve()
     need, have, r = {}, set(), Reader(stream(f, start, length, os.cpu_count() or 4))
+    last = 0.0
     for name, mode, ino, size, pad in entries(r):
         if mode & 0o170000 == 0o100000 and size:
             head = r.read(min(size, 64)); r.skip(size - len(head))
@@ -150,50 +151,95 @@ def scan(f, start, length, out_root=None):
             else: have.add((ino, size))
         else: r.skip(size)
         r.skip(pad)
+        if on_progress is not None:
+            now = time.monotonic()
+            if now - last >= 0.25:
+                last = now
+                done_b = min(max(0, f.tell() - start), length)
+                on_progress(done_b, length)
+    if on_progress is not None:
+        on_progress(length, length)
     return need, have
 
 
-def materialize(out, links):
+def materialize(out, links, on_progress=None):
     """write each symlink as a copy of its target, resolving links through links (Versions/Current → A) until nothing more resolves"""
     out_root = Path(out).resolve()
     todo = [(rel, t) for rel, t in links if '/' in rel.rstrip('/')]   # not the SDK-name alias next to the SDK folder
+    total = len(todo)
+    resolved = 0
+    last = 0.0
     while True:
         left = []
         for rel, target in todo:
             dst = safe_child(out_root, rel)
             if dst is None:
-                print(f'  link {rel} → {target}: unsafe destination, skipped'); continue
+                print(f'  link {rel} → {target}: unsafe destination, skipped'); resolved += 1; continue
             src = safe_link_target(out_root, dst, target)
             if src is None:
-                print(f'  link {rel} → {target}: unsafe target, skipped'); continue
-            if dst.exists() or dst.is_symlink(): continue
+                print(f'  link {rel} → {target}: unsafe target, skipped'); resolved += 1; continue
+            if dst.exists() or dst.is_symlink(): resolved += 1; continue
             if not src.exists(): left.append((rel, target)); continue
             if src.is_dir():
                 if dst.is_relative_to(src):
-                    print(f'  link {rel} → {target}: recursive target, skipped'); continue
+                    print(f'  link {rel} → {target}: recursive target, skipped'); resolved += 1; continue
                 shutil.copytree(src, dst)
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
+            resolved += 1
+            if on_progress is not None:
+                now = time.monotonic()
+                if now - last >= 0.25:
+                    last = now
+                    on_progress(resolved, total)
         if len(left) == len(todo):
             for rel, target in left: print(f'  link {rel} → {target}: target not in the SDK, skipped')
+            if on_progress is not None:
+                on_progress(total, total)
             return
         todo = left
 
 
+def _emit(ev):
+    print(json.dumps(ev), flush=True)
+
+
 def main():
-    if len(sys.argv) < 2: sys.exit(__doc__ or 'usage: extract_xip.py <Xcode.xip> [out]')
-    xip = Path(sys.argv[1]); out = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent / 'out'
+    parser = argparse.ArgumentParser(description='Extract iPhoneOS.sdk from Xcode_*.xip')
+    parser.add_argument('xip', help='Path to Xcode_*.xip')
+    parser.add_argument('out', nargs='?', default=None, help='Output folder (default: win/sdk/out)')
+    parser.add_argument('--progress', choices=('plain', 'json'), default='plain', help='Progress output format')
+    args = parser.parse_args()
+    xip = Path(args.xip)
+    out = Path(args.out) if args.out else Path(__file__).resolve().parent / 'out'
+    json_mode = args.progress == 'json'
     out.mkdir(parents=True, exist_ok=True)
     out_root = out.resolve()
     t0, n, links = time.time(), 0, []
     with open(xip, 'rb') as f:
         start, length, enc = xar_content(f)
-        print(f'xip: Content {length / 2**30:.1f} GB ({enc or "raw"}); writing the iPhoneOS SDK to {out}', flush=True)
-        need, have = scan(f, start, length, out_root)
+        intro = f'xip: Content {length / 2**30:.1f} GB ({enc or "raw"}); writing the iPhoneOS SDK to {out}'
+        if json_mode: _emit({'ev': 'say', 'msg': intro})
+        else: print(intro, flush=True)
+
+        t1 = time.monotonic()
+        if json_mode:
+            _emit({'ev': 'stage', 'k': 1, 'n': 3, 'name': 'Scanning Xcode.xip'})
+        scan_cb = (lambda d, tot: _emit({'ev': 'progress', 'k': 1, 'frac': (d / tot if tot else 1.0), 'done': d, 'total': tot, 'unit': 'B'})) if json_mode else None
+        need, have = scan(f, start, length, out_root, on_progress=scan_cb)
         lost = sum(len(v) for k, v in need.items() if k not in have)
-        print(f'  pass 1: {sum(map(len, need.values()))} SDK files are hard links whose bytes another entry carries' + (f' ({lost} with no carrier)' if lost else ''), flush=True)
+        hardlinks_n = sum(map(len, need.values()))
+        p1_msg = f'  pass 1: {hardlinks_n} SDK files are hard links whose bytes another entry carries' + (f' ({lost} with no carrier)' if lost else '')
+        if json_mode:
+            _emit({'ev': 'stage_end', 'k': 1, 'n': 3, 'name': 'Scanning Xcode.xip', 'elapsed': round(time.monotonic() - t1, 2), 'ok': True, 'summary': f'{hardlinks_n} hard links'})
+        else:
+            print(p1_msg, flush=True)
+
+        t2 = time.monotonic()
+        if json_mode:
+            _emit({'ev': 'stage', 'k': 2, 'n': 3, 'name': 'Extracting iPhoneOS SDK'})
         r = Reader(stream(f, start, length, os.cpu_count() or 4))
-        last, done = time.time(), set()
+        last, last_json, done = time.time(), 0.0, set()
         for name, mode, ino, size, pad in entries(r):
             i = name.find(WANT)
             rel = name[i + len(WANT):] if i >= 0 else None
@@ -230,17 +276,44 @@ def main():
                 if dst is not None and kind == 0o040000: dst.mkdir(parents=True, exist_ok=True)
                 r.skip(size)
             r.skip(pad)
-            if time.time() - last > 10: last = time.time(); print(f'  {r.total / 2**30:.1f} GB read, {n} SDK files', flush=True)
-    materialize(out_root, links)
+            if json_mode:
+                now = time.monotonic()
+                if now - last_json >= 0.25:
+                    last_json = now
+                    done_b = min(max(0, f.tell() - start), length)
+                    _emit({'ev': 'progress', 'k': 2, 'frac': (done_b / length if length else 1.0), 'done': done_b, 'total': length, 'unit': 'B', 'note': f'{n} SDK files'})
+            elif time.time() - last > 10:
+                last = time.time()
+                print(f'  {r.total / 2**30:.1f} GB read, {n} SDK files', flush=True)
+        if json_mode:
+            _emit({'ev': 'progress', 'k': 2, 'frac': 1.0, 'done': length, 'total': length, 'unit': 'B', 'note': f'{n} SDK files'})
+            _emit({'ev': 'stage_end', 'k': 2, 'n': 3, 'name': 'Extracting iPhoneOS SDK', 'elapsed': round(time.monotonic() - t2, 2), 'ok': True, 'summary': f'{n} files'})
+
+    t3 = time.monotonic()
+    if json_mode:
+        _emit({'ev': 'stage', 'k': 3, 'n': 3, 'name': 'Finalizing SDK symlinks'})
+    mat_cb = (lambda d, tot: _emit({'ev': 'progress', 'k': 3, 'frac': (d / tot if tot else 1.0), 'done': d, 'total': tot, 'unit': 'links'})) if json_mode else None
+    materialize(out_root, links, on_progress=mat_cb)
+    if json_mode:
+        _emit({'ev': 'stage_end', 'k': 3, 'n': 3, 'name': 'Finalizing SDK symlinks', 'elapsed': round(time.monotonic() - t3, 2), 'ok': True, 'summary': f'{len(links)} links'})
+
     def _has_canary(p):
         sz = p.stat().st_size
         if sz < len(CANARY): return False
         with p.open('rb') as f: return is_canary(f.read(64), sz)
     bad = [p for p in out.rglob('*') if p.is_file() and _has_canary(p)]
-    if bad: print(f'  WARNING: {len(bad)} files still hold a canary, e.g. {bad[0]}')
+    if bad:
+        warn = f'  WARNING: {len(bad)} files still hold a canary, e.g. {bad[0]}'
+        if json_mode: _emit({'ev': 'say', 'msg': warn})
+        else: print(warn)
     sdks = sorted(p for p in out.iterdir() if p.suffix == '.sdk' and p.is_dir())
-    print(f'done in {time.time() - t0:.0f} s: {n} files; SDK folders: {", ".join(p.name for p in sdks) or "none"}')
-    if sdks: print(f'set it with: NXW_IOS_SDK={sdks[-1]}  (or "ios_sdk" in win/toolchain.json)')
+    done_msg = f'done in {time.time() - t0:.0f} s: {n} files; SDK folders: {", ".join(p.name for p in sdks) or "none"}'
+    if json_mode: _emit({'ev': 'say', 'msg': done_msg})
+    else: print(done_msg)
+    if sdks:
+        set_msg = f'set it with: NXW_IOS_SDK={sdks[-1]}  (or "ios_sdk" in win/toolchain.json)'
+        if json_mode: _emit({'ev': 'say', 'msg': set_msg})
+        else: print(set_msg)
 
 
 if __name__ == '__main__':

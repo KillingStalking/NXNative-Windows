@@ -2,10 +2,13 @@
 import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
+import io
 import json
+import lzma
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,9 +17,12 @@ import time
 import unittest
 from unittest import mock
 import zipfile
+import zlib
 
 WIN = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(WIN), str(WIN.parent / 'scripts')]
+sys.path[:0] = [str(WIN), str(WIN / 'sdk'), str(WIN.parent / 'scripts')]
+import doctor
+import extract_xip
 import library
 import package_windows
 import setup_windows
@@ -238,7 +244,12 @@ class Builder(unittest.TestCase):
         gui.App._doctor = lambda app: None
         gui.enable_file_drop = lambda *a: None
         app = gui.App()
-        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        def _cleanup():
+            try:
+                if app.winfo_exists(): app.destroy()
+            except gui.tk.TclError:
+                pass
+        self.addCleanup(_cleanup)
         app.withdraw()
         return gui, app
 
@@ -429,4 +440,241 @@ class Builder(unittest.TestCase):
             scan_release.set()
             time.sleep(.05)
             app.update()
+
+    @staticmethod
+    def _build_synthetic_xip(cpio_bytes):
+        xz = lzma.compress(cpio_bytes, format=lzma.FORMAT_XZ)
+        pbzx = b'pbzx' + struct.pack('>Q', 1 << 24) + struct.pack('>QQ', 1 << 24, len(xz)) + xz
+        toc_xml = (
+            f'<xar><toc><file><name>Content</name><data><offset>0</offset>'
+            f'<length>{len(pbzx)}</length><encoding style="application/octet-stream"/></data></file></toc></xar>'
+        ).encode('utf-8')
+        toc_c = zlib.compress(toc_xml)
+        hdr = b'xar!' + struct.pack('>HHQQI', 28, 1, len(toc_c), len(toc_xml), 0)
+        return hdr + toc_c + pbzx
+
+    @staticmethod
+    def _odc(name, mode, data, ino=1):
+        nb = name.encode('utf-8') + b'\0'
+        hdr = f'070707000000{ino:06o}{mode:06o}00000000000000000100000000000000000{len(nb):06o}{len(data):011o}'.encode('ascii')
+        return hdr + nb + data
+
+    def test_extract_xip_progress_json_and_plain(self):
+        sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
+        cpio = (
+            self._odc(sdk + 'iPhoneOS.sdk', 0o040755, b'', ino=1) +
+            self._odc(sdk + 'iPhoneOS.sdk/SDKSettings.json', 0o100644, b'{"Version": "26.0"}', ino=2) +
+            self._odc(sdk + 'iPhoneOS.sdk/usr/include/a.h', 0o100644, b'int a;', ino=3) +
+            self._odc(sdk + 'iPhoneOS.sdk/usr/include/b.h', 0o120755, b'a.h', ino=4) +
+            self._odc('TRAILER!!!', 0, b'', ino=0)
+        )
+        xip = self.root / 'Xcode_26.xip'
+        xip.write_bytes(self._build_synthetic_xip(cpio))
+
+        out_json = self.root / 'out_json'
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['extract_xip.py', str(xip), str(out_json), '--progress', 'json']), \
+             mock.patch.object(sys, 'stdout', buf):
+            extract_xip.main()
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        stages = [e for e in events if e.get('ev') == 'stage']
+        stage_ends = [e for e in events if e.get('ev') == 'stage_end']
+        progress = [e for e in events if e.get('ev') == 'progress']
+        self.assertEqual([s['k'] for s in stages], [1, 2, 3])
+        self.assertEqual([s['k'] for s in stage_ends], [1, 2, 3])
+        self.assertTrue(all(s['n'] == 3 for s in stages))
+        self.assertEqual({p['k'] for p in progress}, {1, 2, 3})
+        self.assertEqual((out_json / 'iPhoneOS.sdk/usr/include/b.h').read_bytes(), b'int a;')
+
+        # Default plain mode keeps non-JSON output
+        out_plain = self.root / 'out_plain'
+        buf_plain = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['extract_xip.py', str(xip), str(out_plain)]), \
+             mock.patch.object(sys, 'stdout', buf_plain):
+            extract_xip.main()
+        plain_lines = [line for line in buf_plain.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(line.startswith('xip: Content') for line in plain_lines))
+        self.assertFalse(any(line.startswith('{') for line in plain_lines))
+
+    def test_setup_windows_progress_json_and_plain(self):
+        rows = [
+            dict(name='python module PIL', ok=False, how='pip install pillow'),
+            dict(name='LLVM clang (20+)', ok=False, how='https://github.com/llvm/llvm-project/releases'),
+            dict(name='iPhoneOS SDK 26+', ok=True, how=''),
+        ]
+        ok_proc = subprocess.CompletedProcess([], 0)
+        buf = io.StringIO()
+        with mock.patch.object(setup_windows.os, 'name', 'nt'), \
+             mock.patch.object(setup_windows, 'Path', type(self.root)), \
+             mock.patch.object(setup_windows.doctor, 'checks', return_value=rows), \
+             mock.patch.object(setup_windows.subprocess, 'run', return_value=ok_proc), \
+             mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet'), \
+             mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply', '--progress', 'json']), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = setup_windows.main()
+        self.assertEqual(rc, 0)
+        json_events = [json.loads(line) for line in buf.getvalue().splitlines() if line.startswith('{')]
+        stages = [e for e in json_events if e.get('ev') == 'stage']
+        stage_ends = [e for e in json_events if e.get('ev') == 'stage_end']
+        self.assertEqual(len(stages), 4)
+        self.assertEqual(len(stage_ends), 4)
+        self.assertTrue(all(s.get('indeterminate') is True and s['n'] == 4 for s in stages))
+        self.assertEqual([s['k'] for s in stages], [1, 2, 3, 4])
+
+        # Default plain mode emits no JSON events
+        buf_plain = io.StringIO()
+        with mock.patch.object(setup_windows.os, 'name', 'nt'), \
+             mock.patch.object(setup_windows, 'Path', type(self.root)), \
+             mock.patch.object(setup_windows.doctor, 'checks', return_value=rows), \
+             mock.patch.object(setup_windows.subprocess, 'run', return_value=ok_proc), \
+             mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet'), \
+             mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply']), \
+             mock.patch.object(sys, 'stdout', buf_plain):
+            rc = setup_windows.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(line.startswith('{') for line in buf_plain.getvalue().splitlines()))
+
+    def test_doctor_https_urls(self):
+        rows = {r['name']: r for r in doctor.checks()}
+        self.assertIn('https://developer.apple.com/download', rows['iPhoneOS SDK 26+']['how'])
+        self.assertIn('https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows',
+                      rows['Metal compiler (iphoneos)']['how'])
+        self.assertIn('https://vulkan.lunarg.com', rows['spirv-cross']['how'])
+        self.assertIn('https://github.com/facebook/zstd/releases', rows['zstd']['how'])
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_maintenance_progress_cancel_and_close(self):
+        gui, app = self._make_gui_app()
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        seen_kwargs = []
+
+        def fake_popen(cmd, **kwargs):
+            seen_kwargs.append(kwargs)
+            proc = mock.MagicMock()
+            proc.pid = 4242
+            proc.poll.return_value = None
+            proc.__enter__.return_value = proc
+            proc.__exit__.return_value = False
+            def lines():
+                yield json.dumps(dict(ev='stage', k=1, n=3, name='Scanning Xcode.xip')) + '\n'
+                yield json.dumps(dict(ev='progress', k=1, frac=0.5, done=512, total=1024, unit='B')) + '\n'
+                started.set()
+                release.wait(5)
+            proc.stdout = lines()
+            proc.wait.return_value = -15
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen):
+            app._maintenance(['python', 'extract_xip.py', 'Xcode.xip', '--progress', 'json'],
+                             label='Extracting Xcode.xip…', kind='xip')
+            self.assertTrue(app.maintenance)
+            self.assertEqual(app.btn.state, 'indeterminate')
+            self.assertTrue(app.cancel.winfo_manager())
+            self.assertTrue(started.wait(2))
+            deadline = time.monotonic() + 3
+            while app.btn.state != 'running' and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertIsNotNone(app.maint_proc)
+            self.assertEqual(app.btn.state, 'running')
+            self.assertGreater(app.btn.frac, 0.0)
+            if os.name == 'nt':
+                self.assertIn('creationflags', seen_kwargs[0])
+            else:
+                self.assertTrue(seen_kwargs[0].get('start_new_session'))
+
+            # _close asks confirmation and respects False
+            with mock.patch.object(gui.messagebox, 'askyesno', return_value=False) as ask:
+                app._close()
+                ask.assert_called_once_with('Setup running', 'Stop setup and close?')
+                self.assertTrue(app.winfo_exists())
+                self.assertFalse(app.maint_cancelled)
+
+            # Cancelling tolerates OSError from killpg/taskkill and still resets UI
+            with mock.patch.object(gui.subprocess, 'run', side_effect=OSError('gone')), \
+                 mock.patch.object(os, 'getpgid', side_effect=OSError('gone'), create=True), \
+                 mock.patch.object(os, 'killpg', side_effect=OSError('gone'), create=True):
+                app._cancel()
+            self.assertTrue(app.maint_cancelled)
+            release.set()
+            deadline = time.monotonic() + 5
+            while app.maintenance and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.maintenance)
+            self.assertIsNone(app.maint_proc)
+            self.assertFalse(app.maint_cancelled)
+            self.assertFalse(app.cancel.winfo_manager())
+            self.assertIn(app.btn.state, ('ready', 'disabled'))
+            log_text = app.log.get('1.0', 'end')
+            self.assertIn('Setup cancelled.', log_text)
+            self.assertIn('win/sdk/out', log_text)
+
+        # _close with askyesno=True cancels active maintenance and destroys the window
+        app.maintenance = True
+        app.maint_proc = mock.MagicMock()
+        app.maint_proc.poll.return_value = None
+        with mock.patch.object(gui.messagebox, 'askyesno', return_value=True) as ask, \
+             mock.patch.object(app, '_terminate_process') as term:
+            app._close()
+            ask.assert_called_once_with('Setup running', 'Stop setup and close?')
+            term.assert_called_once()
+            with self.assertRaises(gui.tk.TclError):
+                app.winfo_exists()
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_doctor_clickable_links_and_settings_persistence(self):
+        gui, app = self._make_gui_app()
+        app.doctor_results = [
+            dict(name='iPhoneOS SDK 26+', ok=False, required=True, detail='not found',
+                 how='python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from https://developer.apple.com/download, free Apple ID)'),
+            dict(name='Metal compiler (iphoneos)', ok=False, required=True, detail='not found',
+                 how='Metal Developer Tools for Windows: https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID)'),
+        ]
+        app._open_doctor()
+        app.update()
+
+        # Startup update toggle must NOT live in Toolchain Check anymore
+        checkbuttons = [w for w in app._doctor_win.winfo_children() if w.winfo_class() == 'Checkbutton']
+        self.assertEqual(checkbuttons, [])
+
+        # URLs are tagged with 'link' and invoking their click binding opens webbrowser
+        txt = app._doctor_box
+        ranges = txt.tag_ranges('link')
+        linked_urls = [txt.get(ranges[i], ranges[i + 1]) for i in range(0, len(ranges), 2)]
+        self.assertEqual(linked_urls, [
+            'https://developer.apple.com/download',
+            'https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows',
+        ])
+        opened = []
+        with mock.patch.object(gui.webbrowser, 'open', side_effect=opened.append):
+            app._doctor_win.update()
+            for i in range(0, len(ranges), 2):
+                txt.see(ranges[i])
+                app._doctor_win.update()
+                bbox = txt.bbox(ranges[i])
+                self.assertIsNotNone(bbox)
+                txt.event_generate('<Motion>', x=bbox[0] + 2, y=bbox[1] + 2)
+                txt.event_generate('<Button-1>', x=bbox[0] + 2, y=bbox[1] + 2)
+                app._doctor_win.update()
+        self.assertEqual(opened, linked_urls)
+        app._doctor_win.destroy()
+
+        # Settings dialog toggles and persists check_updates
+        self.assertFalse(app.s.get('check_updates', True))
+        win = app._open_settings()
+        app.update()
+        win._check_updates_cb.invoke()
+        app.update()
+        self.assertTrue(app.s['check_updates'])
+        saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertTrue(saved['check_updates'])
+        win._check_updates_cb.invoke()
+        app.update()
+        self.assertFalse(app.s['check_updates'])
+        saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertFalse(saved['check_updates'])
+        win.destroy()
 

@@ -67,14 +67,14 @@ def checks():
     sdk = tc.ios_sdk()
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26, f'{sdk} {ver} {build}' if sdk else 'not found',
-        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"')
+        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from https://developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"')
 
     for sdkname, m, ml, rc, txt in (('iphoneos', m_ios, ml_ios, rc_ios, txt_ios), ('macosx', m_mac, ml_mac, rc_mac, txt_mac)):
         add(f'Metal compiler ({sdkname})', m and ml and rc == 0, (txt.splitlines() or [str(m or 'not found')])[0],
-            'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"')
+            'Metal Developer Tools for Windows: https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"')
 
-    for tool, how, req in (('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True),
-                           ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True),
+    for tool, how, req in (('spirv-cross', 'Vulkan SDK for Windows (https://vulkan.lunarg.com) or https://github.com/KhronosGroup/SPIRV-Cross/releases; or set "spirv_cross_dir"', True),
+                           ('zstd', 'https://github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True),
                            ('glslang', 'Vulkan SDK for Windows; only OpenGL games need it', False),
                            ('glslangValidator', 'Vulkan SDK for Windows; only OpenGL games need it', False)):
         p = tc.tool_on_path(tool)
