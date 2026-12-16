@@ -44,6 +44,7 @@ class JobSelection(unittest.TestCase):
     def test_python_tool_runs_lint_python_and_tool_tests(self):
         self.assertEqual(check_ci.select_jobs(['scripts/check_ci.py']), ['lint-python', 'tool-tests'])
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/dmsh_pull.py']), ['lint-python', 'tool-tests'])
+        self.assertEqual(check_ci.select_jobs(['win/gui.pyw']), ['lint-python'])
 
         # Provably leaf scripts/tools narrow to the tests referencing them (+ env switch check), without Metal warmup.
         script_plan = check_ci.select_tool_tests(['scripts/check_ci.py'])

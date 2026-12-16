@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Checks the Windows toolchain the nxnative Windows port needs and says how to get what is missing. Exit code 0 = everything a build needs is there.
 # Usage: win/doctor.py [--json]
-import concurrent.futures as cf, importlib, importlib.util, json, os, re, subprocess, sys
+import concurrent.futures as cf, importlib, importlib.util, json, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import toolchain as tc

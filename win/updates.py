@@ -37,11 +37,13 @@ def installed():
 
 def check():
     local = installed()
-    if version(local):
+    local_v = version(local)
+    if local_v is not None:
         tags = [r['tag_name'] for r in fetch('releases?per_page=100') if not r.get('draft') and
-                not r.get('prerelease') and version(r['tag_name'])]
-        latest = max(tags, key=version, default=local)
-        if version(latest) > version(local):
+                not r.get('prerelease') and version(r['tag_name']) is not None]
+        latest = max(tags, key=lambda tag: version(tag) or (), default=local)
+        latest_v = version(latest)
+        if latest_v is not None and latest_v > local_v:
             return f'{latest} is available. You have {local}.', WEB + '/releases/tag/' + latest
         return f'{local} is current.', ''
     if re.fullmatch('[a-f0-9]{40}', local):

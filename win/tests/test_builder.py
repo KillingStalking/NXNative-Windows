@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from unittest import mock
 import zipfile
@@ -174,7 +175,8 @@ class Builder(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
     def test_gui_queue_survives_failure_and_pauses_on_cancel(self):
         spec = importlib.util.spec_from_loader('gui_test', SourceFileLoader('gui_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
         library.save(gui.SETTINGS, {'check_updates': False})
@@ -231,7 +233,8 @@ class Builder(unittest.TestCase):
 
     def _make_gui_app(self):
         spec = importlib.util.spec_from_loader('gui_test', SourceFileLoader('gui_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
         library.save(gui.SETTINGS, {'check_updates': False})

@@ -5,7 +5,7 @@
 # Code patches become rewriter cuts (dm/tools/patch_nso.py "Registered patches": the original bytes are asserted, then replaced before the rewrite), so they reach the iPhone
 # as the profile's own patches do: they apply only to the module whose build ID they name, and a patch for another game version is reported and skipped.
 # A patch overlapping a cut the game profile already makes is skipped too (the profile's fix wins). RomFS files are overlaid on the packed version's RomFS by hard links.
-import os, re, struct, sys
+import os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent

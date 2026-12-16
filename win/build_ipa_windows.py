@@ -131,6 +131,8 @@ def _prepare_auto_sdk_cuts(repo, exe_dir, out_json, log=print):
         sys.path.insert(0, str(repo / 'dm/tools'))
         import nso_syms, nso_match, struct
         spec = importlib.util.spec_from_file_location('_nxw_sdk_patches', sdk_pf)
+        if spec is None or spec.loader is None:
+            return None
         sdk_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(sdk_mod)
         def _save_stamp(has_cuts):
@@ -416,6 +418,8 @@ def main():
 
     if Path(getattr(sys.modules.get('sitecustomize'), '__file__', '') or '').resolve() != (SHIM / 'sitecustomize.py').resolve():
         _spec = importlib.util.spec_from_file_location('nxw_shim', SHIM / 'sitecustomize.py')
+        if _spec is None or _spec.loader is None:
+            raise RuntimeError(f'Cannot load {SHIM / "sitecustomize.py"}')
         _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
 
     sys.path.insert(0, str(WIN))
@@ -446,6 +450,8 @@ def main():
     os.environ['XLATE'] = str(xl_exe)
 
     spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'Cannot load {REPO / "scripts/build_ipa_from_nsp.py"}')
     up = importlib.util.module_from_spec(spec)
     sys.modules['build_ipa_from_nsp'] = up
     spec.loader.exec_module(up)

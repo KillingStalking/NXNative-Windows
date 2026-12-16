@@ -1,4 +1,4 @@
-# Python lint and types over scripts/ and the tools under dm/: ruff (lint rules for bugs, never formatting) and pyright in basic mode, configured in pyproject.toml.
+# Python lint and types over scripts/, the tools under dm/, and win/: ruff (lint rules for bugs, never formatting) and pyright in basic mode, configured in pyproject.toml.
 # A ratchet: the findings the code had when this came in are in dm/tools/lint_python_baseline.tsv, so the job fails only on a new finding, and on a fixed one still
 # listed there (`python3 dm/tools/lint_python.py --update` shrinks it). On a pull request the baseline may not grow over the base branch's either.
 # ty (Astral's type checker, beta) runs beside it as advisory: its findings go to the job summary and never fail the build.
@@ -7,10 +7,10 @@ name: lint-python
 
 on:
   pull_request:
-    paths: ['**.py', pyproject.toml, .github/requirements/lint.txt, .github/workflows/lint-python.yml, dm/tools/lint_python_baseline.tsv]
+    paths: ['**.py', '**.pyw', pyproject.toml, .github/requirements/lint.txt, .github/workflows/lint-python.yml, dm/tools/lint_python_baseline.tsv]
   push:
     branches: [main]
-    paths: ['**.py', pyproject.toml, .github/requirements/lint.txt, .github/workflows/lint-python.yml, dm/tools/lint_python_baseline.tsv]
+    paths: ['**.py', '**.pyw', pyproject.toml, .github/requirements/lint.txt, .github/workflows/lint-python.yml, dm/tools/lint_python_baseline.tsv]
   workflow_dispatch:
 
 permissions:

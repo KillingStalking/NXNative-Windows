@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import time
+from typing import Any
 
 WIN = Path(__file__).resolve().parent
 ROOT = WIN.parent
@@ -60,7 +61,7 @@ def key(files):
     return hashlib.sha256('\0'.join(paths).encode()).hexdigest()[:24]
 
 
-def selection(files, prefs):
+def selection(files, prefs) -> dict[str, Any]:
     files = list(map(str, files))
     if not files or any(Path(f).suffix.lower() not in EXTENSIONS for f in files):
         raise ValueError('Choose a game file first.')

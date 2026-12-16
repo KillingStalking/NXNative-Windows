@@ -369,7 +369,10 @@ class ProbeMetalTT(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, '', '')
         build_app.subprocess.run = fake_run
         try:
-            self.assertIn("iOS 27.0", build_app.probe_metal_tt('g18p', '27.0'))
+            err = build_app.probe_metal_tt('g18p', '27.0')
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertIn("iOS 27.0", err)
             self.assertIsNone(build_app.probe_metal_tt('g18p', '26.0'))
         finally:
             build_app.tc.metal_tool = orig_tool
@@ -864,6 +867,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
         cmd = gui.build_cli_args(
@@ -893,6 +897,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_palette_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_palette_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -983,7 +988,7 @@ class DoctorAndGui(unittest.TestCase):
             self.assertGreaterEqual(ratio, 3.0, f'{name} contrast {ratio:.2f}:1 < 3.0:1')
 
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
-        import love_shaders, zbic
+        import love_shaders, zbic  # pyright: ignore[reportMissingImports]  # optional zbic package (installed in win-tests.yml)
         # Build a minimal valid ZBIC-compressed NSO0 (flag bit 7 + segment 0/1/2 compressed bits)
         seg0 = b'\x1f\x20\x03\xd5' * (0x1000 // 4)
         seg1 = b'not-a-love-game\0' + b'\0' * (0x1000 - 16)
@@ -1158,6 +1163,7 @@ class WinSpawnShaderPool(unittest.TestCase):
         if 'fcntl' not in sys.modules:
             import importlib.util as _iu
             _sp = _iu.spec_from_file_location('_nxw_shim_test', WIN / 'pyshim/sitecustomize.py')
+            assert _sp is not None and _sp.loader is not None
             _sp.loader.exec_module(_iu.module_from_spec(_sp))
         sys.path.insert(0, str(REPO / 'dm/tools'))
         import shader_cache
@@ -1332,6 +1338,7 @@ class Achievements(unittest.TestCase):
         patch_py = (REPO / 'dm/tools/patch_nso.py').read_text(encoding='utf-8')
         m_c = re.search(r'OBS_ACHIEVEMENT\s*=\s*(\d+)', dm_h)
         self.assertIsNotNone(m_c, 'OBS_ACHIEVEMENT missing in dm/host/dm.h')
+        assert m_c is not None
         self.assertIn('OBS_ACHIEVEMENT', patch_py)
         self.assertIn(f', {m_c.group(1)}', patch_py)
 
@@ -1374,7 +1381,7 @@ class RomfsOverlayAndIcons(unittest.TestCase):
 
     def test_make_icons_center_crops_non_square(self):
         try:
-            from PIL import Image
+            from PIL import Image  # pyright: ignore[reportMissingImports]  # optional Pillow package
         except ImportError:
             self.skipTest('Pillow not installed')
         with tempfile.TemporaryDirectory() as d:

@@ -54,8 +54,12 @@ def xar_content(f):
     for fe in ET.fromstring(toc).iter('file'):
         if (fe.findtext('name') or '') == 'Content':
             d = fe.find('data')
-            enc = d.find('encoding').get('style') if d.find('encoding') is not None else ''
-            return heap + int(d.findtext('offset')), int(d.findtext('length')), enc
+            if d is None: sys.exit('invalid Content entry in the xip')
+            enc_el = d.find('encoding')
+            enc = (enc_el.get('style') or '') if enc_el is not None else ''
+            off_txt, len_txt = d.findtext('offset'), d.findtext('length')
+            if off_txt is None or len_txt is None: sys.exit('invalid Content data in the xip')
+            return heap + int(off_txt), int(len_txt), enc
     sys.exit('no Content file in the xip')
 
 

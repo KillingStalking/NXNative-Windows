@@ -3,7 +3,7 @@
 # libvpx, dav1d, iOS front end, win/ios/Launcher.m, win/ios/compat_rt.c) for a game profile,
 # without needing game files. Verifies clang, ld64.lld, Metal compiler, iPhoneOS SDK, and macho_sign.
 # Usage: python win/compile_check.py [game id (default 010015100B514000)] [work folder]
-import plistlib, subprocess, sys, tempfile
+import subprocess, sys, tempfile
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent
