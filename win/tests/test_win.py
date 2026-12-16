@@ -1075,6 +1075,56 @@ class Achievements(unittest.TestCase):
         self.assertIsNotNone(fa.validate_trigger('mem:badtype:main+0x10==1'))
         self.assertIsNotNone(fa.validate_trigger('save:u32:slot0.sav==1'))
 
+    def test_traversal_save_paths_and_unsafe_ids_rejected(self):
+        import fetch_achievements as fa
+        # Valid nested relative save path is allowed
+        self.assertIsNone(fa.validate_trigger('save:exists:slot0/save.dat && contains:slot0/save.dat:OK && u8:slot0/save.dat@0==0x4f'))
+
+        # Traversal, absolute, backslash, and dot segments must be rejected
+        for bad_trig in (
+            'save:exists:../canary_outside_save.txt',
+            'save:contains:../canary_outside_save.txt:NX_CANARY_MARKER_42',
+            'save:u8:../canary_outside_save.txt@0==0x4e',
+            'save:exists:/etc/passwd',
+            'save:exists:\\windows\\win.ini',
+            'save:exists:sub\\..\\secret.sav',
+            'save:exists:./valid.sav',
+            'save:exists:slot0//save.dat',
+            'save:exists:slot0/../../escape.sav',
+        ):
+            self.assertIsNotNone(fa.validate_trigger(bad_trig), f'expected error for {bad_trig!r}')
+
+        # Catalog with 1 valid trigger and 3 traversal triggers reports errors for all 3 traversal rows
+        tsv = '\n'.join([
+            'id\ttitle\tdescription\tglobal_pct\thidden\ttrigger',
+            'baseline_valid\tValid Save\tChecks file inside save dir\t50.0\t0\tsave:exists:valid.sav',
+            'trav_exists\tExists Probe\tProbes file outside save dir\t10.0\t0\tsave:exists:../canary_outside_save.txt',
+            'trav_contains\tContains Probe\tSearches file outside save dir\t10.0\t0\tsave:contains:../canary_outside_save.txt:NX_CANARY_MARKER_42',
+            'trav_offset\tOffset Probe\tReads byte outside save dir\t10.0\t0\tsave:u8:../canary_outside_save.txt@0==0x4e',
+        ]) + '\n'
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'achievements.tsv'
+            p.write_text(tsv, encoding='utf-8')
+            _, errs = fa.validate_catalog(p, check_icons=False)
+            self.assertEqual(len(errs), 3, f'expected 3 traversal errors, got: {errs}')
+
+            # Unsafe achievement IDs must be rejected by validate_catalog
+            bad_ids_tsv = '\n'.join([
+                'id\ttitle\tdescription\tglobal_pct\thidden\ttrigger',
+                '../escape\tBad 1\tdesc\t0.0\t0\thook',
+                'dir/name\tBad 2\tdesc\t0.0\t0\thook',
+                'dir\\name\tBad 3\tdesc\t0.0\t0\thook',
+                '..\tBad 4\tdesc\t0.0\t0\thook',
+                'a..b\tBad 5\tdesc\t0.0\t0\thook',
+            ]) + '\n'
+            p_ids = Path(d) / 'bad_ids.tsv'
+            p_ids.write_text(bad_ids_tsv, encoding='utf-8')
+            _, id_errs = fa.validate_catalog(p_ids, check_icons=False)
+            self.assertEqual(len(id_errs), 5, f'expected 5 unsafe-ID errors, got: {id_errs}')
+
+        self.assertEqual(fa.sanitize_icon_stem('..'), 'achievement')
+        self.assertEqual(fa.sanitize_icon_stem('../foo'), 'achievement')
+
     def test_obs_achievement_constant_and_wiring_parity(self):
         import re
         dm_h = (REPO / 'dm/host/dm.h').read_text(encoding='utf-8')
