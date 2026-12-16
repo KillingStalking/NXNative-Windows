@@ -126,21 +126,23 @@ struct AppSettingsView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(state.libraryFolders, id: \.self) { folder in
                                 HStack {
-                                    Image(systemName: "folder").foregroundStyle(.secondary)
+                                    Image(systemName: "folder")
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
                                     Text(folder)
                                         .font(.caption.monospaced())
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     Spacer()
-                                    Button(role: .destructive) {
+                                    AccessibleIconButton(
+                                        systemImage: "trash",
+                                        accessibilityLabel: "Remove library folder \(folder)",
+                                        help: "Remove folder from library scan list",
+                                        role: .destructive
+                                    ) {
                                         state.removeLibraryFolder(folder)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .accessibleIconTarget()
                                     }
                                     .buttonStyle(.borderless)
-                                    .help("Remove folder from library scan list")
-                                    .accessibilityLabel("Remove \(folder)")
                                 }
                             }
 
@@ -166,9 +168,13 @@ struct AppSettingsView: View {
                             Text("Applies one cloud saves folder (<title ID>/save.dmsync) to every built Mac app in your library.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                TextField("Folder path or 'icloud'", text: $state.globalCloudSavesFolder)
-                                    .textFieldStyle(.roundedBorder)
+                            AccessibleFieldRow(
+                                title: "Shared Cloud Saves Folder",
+                                placeholder: "Folder path or 'icloud'",
+                                text: $state.globalCloudSavesFolder,
+                                showLabel: false,
+                                spacing: 8
+                            ) {
                                 Button("Choose…") {
                                     let panel = NSOpenPanel()
                                     panel.canChooseFiles = false
@@ -177,6 +183,7 @@ struct AppSettingsView: View {
                                         state.globalCloudSavesFolder = url.path
                                     }
                                 }
+                                .accessibilityLabel("Choose Shared Cloud Saves Folder")
                                 Button("iCloud") {
                                     state.globalCloudSavesFolder = "icloud"
                                 }
@@ -185,6 +192,7 @@ struct AppSettingsView: View {
                                 Button("Apply to All \(state.games.count) Games") {
                                     state.applyGlobalCloudSavesToAllGames()
                                     cloudAppliedFeedback = true
+                                    AccessibilityAnnouncer.announce("Updated cloudSaves.folder for all library apps.")
                                 }
                                 .controlSize(.small)
                                 .disabled(state.games.isEmpty)
@@ -260,14 +268,15 @@ struct AppSettingsView: View {
         trailingButton: (title: String, action: () -> Void)? = nil,
         onChanged: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 10) {
-            Text(title)
-                .font(.subheadline)
-                .frame(width: 120, alignment: .leading)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { onChanged() }
-            Button("Choose…") {
+        AccessiblePathRow(
+            title: title,
+            placeholder: placeholder,
+            text: text,
+            labelWidth: 120,
+            labelFont: .subheadline,
+            spacing: 10,
+            onSubmit: onChanged,
+            onChoose: {
                 let panel = NSOpenPanel()
                 panel.canChooseFiles = chooseFiles ?? !chooseDirectories
                 panel.canChooseDirectories = chooseDirectories
@@ -280,6 +289,7 @@ struct AppSettingsView: View {
                     onChanged()
                 }
             }
+        ) {
             if let trailingButton {
                 Button(trailingButton.title, action: trailingButton.action)
             }
