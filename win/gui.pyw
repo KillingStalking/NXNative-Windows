@@ -123,12 +123,16 @@ def enable_file_drop(win, callback):
 
 def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
                    app_name='', lang='Auto', bundle_id='', show_fps=True, icon='',
-                   mods_dir='', pso_ios_min='Auto', clean_obj=False):
+                   mods_dir='', pso_ios_min='Auto', clean_obj=False,
+                   build_root='', work_dir='', shader_files=False, aoc_dir='',
+                   program='', package='', needs_keys=None):
     """Build the argv list for win/build_ipa_windows.py from GUI options (pure helper for tests & GUI)."""
     cmd = [console_python(), '-u', str(WIN / 'build_ipa_windows.py'), str(folder), '--progress', 'json']
-    if keys and not is_nup: cmd += ['-k', str(keys)]
+    emit_keys = bool(keys) and (not is_nup if needs_keys is None else bool(needs_keys))
+    if emit_keys: cmd += ['-k', str(keys)]
     if out: cmd += ['-o', str(out)]
     if split: cmd += ['--romfs', 'separate']
+    if shader_files: cmd += ['--shader-files']
     cmd += ['--entitlements' if iml else '--no-entitlements']
     if app_name.strip(): cmd += ['--app-name', app_name.strip()]
     if lang and lang != 'Auto': cmd += ['-l', lang]
@@ -137,8 +141,44 @@ def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
     if icon.strip(): cmd += ['--icon', icon.strip()]
     if mods_dir.strip(): cmd += ['--mods', mods_dir.strip()]
     if pso_ios_min and pso_ios_min != 'Auto': cmd += ['--pso-ios-min', pso_ios_min]
+    if work_dir.strip(): cmd += ['--work-dir', work_dir.strip()]
+    elif build_root.strip(): cmd += ['--build-root', build_root.strip()]
+    if aoc_dir.strip(): cmd += ['--aoc-dir', aoc_dir.strip()]
+    prog_s = '' if program is None else str(program).strip()
+    if prog_s: cmd += ['--program', prog_s]
+    if package.strip(): cmd += ['-p', package.strip()]
     if clean_obj: cmd += ['--clean-obj']
     return cmd
+
+
+def validate_launch_options(*, is_nup=False, build_root='', work_dir='', aoc_dir='', program=''):
+    """Validate Advanced options before launching win/build_ipa_windows.py. Returns (title, message) or None."""
+    wd = work_dir.strip()
+    br = build_root.strip()
+    if wd:
+        p = Path(wd)
+        if p.exists() and not p.is_dir():
+            return ('Work dir', f'The configured Work Dir is a file, not a folder:\n{wd}')
+        if not p.is_dir() and not p.parent.is_dir():
+            return ('Work dir', f'The parent folder for Work Dir does not exist:\n{p.parent}\n\nReconnect the drive or choose another folder in Advanced options.')
+    elif br:
+        if not Path(br).is_dir():
+            return ('Builds folder', f'The configured Builds Folder does not exist:\n{br}\n\nReconnect the drive or choose another folder in Advanced options.')
+    aoc = aoc_dir.strip()
+    if aoc:
+        if not is_nup:
+            return ('DLC folder', 'DLC folder (--aoc-dir) is only supported for Switch 2 .nup inputs.')
+        if not Path(aoc).is_dir():
+            return ('DLC folder', f'The selected DLC folder does not exist:\n{aoc}')
+    prog_s = '' if program is None else str(program).strip()
+    if prog_s:
+        try:
+            val = int(prog_s)
+        except ValueError:
+            val = -1
+        if val < 0:
+            return ('Program index', 'Program index (--program) must be a non-negative integer (e.g. 0, 1, 2).')
+    return None
 
 
 def parse_capture_ipa(msg):
@@ -361,6 +401,12 @@ class App(tk.Tk):
         self.icon_var = tk.StringVar(value=self.s.get('icon', ''))
         self.mods_var = tk.StringVar(value=self.s.get('mods_dir', ''))
         self.pso_min_var = tk.StringVar(value=self.s.get('pso_ios_min', 'Auto'))
+        self.build_root_var = tk.StringVar(value=self.s.get('build_root', ''))
+        self.work_dir_var = tk.StringVar(value=self.s.get('work_dir', ''))
+        self.shader_files_var = tk.BooleanVar(value=bool(self.s.get('shader_files', False)))
+        self.aoc_dir_var = tk.StringVar(value=self.s.get('aoc_dir', ''))
+        self.program_var = tk.StringVar(value=str(self.s.get('program', '')))
+        self.package_var = tk.StringVar(value=self.s.get('package', ''))
         self.clean_obj_var = tk.BooleanVar(value=False)
         self.mods_enabled_var = tk.BooleanVar(value=self.s.get('mods_enabled', True))
         self.achievements_var = tk.BooleanVar(value=self.s.get('achievements', True))
@@ -606,14 +652,37 @@ class App(tk.Tk):
         lbl(1, 2, 'PSO iOS min')
         ttk.Combobox(grid, textvariable=self.pso_min_var, values=PSO_TARGETS, state='readonly', style='Dark.TCombobox', width=12).grid(row=1, column=3, sticky='ew', pady=5)
 
-        lbl(2, 0, 'Custom icon')
-        icon_f = tk.Frame(grid, bg=CARD); icon_f.grid(row=2, column=1, columnspan=3, sticky='ew', pady=5)
+        lbl(2, 0, 'Version (-p)')
+        self._entry(grid, self.package_var).grid(row=2, column=1, sticky='ew', pady=5, ipady=4)
+        lbl(2, 2, 'Program index')
+        self._entry(grid, self.program_var).grid(row=2, column=3, sticky='ew', pady=5, ipady=4)
+
+        lbl(3, 0, 'Builds folder')
+        br_f = tk.Frame(grid, bg=CARD); br_f.grid(row=3, column=1, columnspan=3, sticky='ew', pady=5)
+        self._entry(br_f, self.build_root_var).pack(side='left', fill='x', expand=True, ipady=4)
+        Link(br_f, 'Browse', self._pick_build_root).pack(side='left', padx=(8, 4))
+        Link(br_f, 'Clear', lambda: self.build_root_var.set(''), color=MUTED).pack(side='left')
+
+        lbl(4, 0, 'Work dir')
+        wd_f = tk.Frame(grid, bg=CARD); wd_f.grid(row=4, column=1, columnspan=3, sticky='ew', pady=5)
+        self._entry(wd_f, self.work_dir_var).pack(side='left', fill='x', expand=True, ipady=4)
+        Link(wd_f, 'Browse', self._pick_work_dir).pack(side='left', padx=(8, 4))
+        Link(wd_f, 'Clear', lambda: self.work_dir_var.set(''), color=MUTED).pack(side='left')
+
+        lbl(5, 0, 'DLC folder')
+        aoc_f = tk.Frame(grid, bg=CARD); aoc_f.grid(row=5, column=1, columnspan=3, sticky='ew', pady=5)
+        self._entry(aoc_f, self.aoc_dir_var).pack(side='left', fill='x', expand=True, ipady=4)
+        Link(aoc_f, 'Browse', self._pick_aoc_dir).pack(side='left', padx=(8, 4))
+        Link(aoc_f, 'Clear', lambda: self.aoc_dir_var.set(''), color=MUTED).pack(side='left')
+
+        lbl(6, 0, 'Custom icon')
+        icon_f = tk.Frame(grid, bg=CARD); icon_f.grid(row=6, column=1, columnspan=3, sticky='ew', pady=5)
         self._entry(icon_f, self.icon_var).pack(side='left', fill='x', expand=True, ipady=4)
         Link(icon_f, 'Browse', self._pick_icon).pack(side='left', padx=(8, 4))
         Link(icon_f, 'Clear', lambda: self.icon_var.set(''), color=MUTED).pack(side='left')
 
-        lbl(3, 0, 'Mods folder')
-        mods_f = tk.Frame(grid, bg=CARD); mods_f.grid(row=3, column=1, columnspan=3, sticky='ew', pady=5)
+        lbl(7, 0, 'Mods folder')
+        mods_f = tk.Frame(grid, bg=CARD); mods_f.grid(row=7, column=1, columnspan=3, sticky='ew', pady=5)
         self._entry(mods_f, self.mods_var).pack(side='left', fill='x', expand=True, ipady=4)
         Link(mods_f, 'Browse', self._pick_mods).pack(side='left', padx=(8, 4))
         Link(mods_f, 'Auto', lambda: (self.mods_var.set(''), self._update_mods_summary()), color=MUTED).pack(side='left')
@@ -626,6 +695,13 @@ class App(tk.Tk):
                            activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), **focus_style(CARD),
                            command=self._update_mods_summary).pack(side='left', padx=(0, 18))
         Link(features, 'View catalog', self._catalog).pack(side='right')
+
+        shader_row = tk.Frame(parent, bg=CARD); shader_row.pack(fill='x', pady=(4, 2))
+        tk.Checkbutton(shader_row, text='Split shaders (--shader-files)', variable=self.shader_files_var, bg=CARD, fg=TEXT,
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0,
+                       **focus_style(CARD)).pack(side='left', padx=(0, 10))
+        tk.Label(shader_row, text='AltStore 2 GiB limit: also choose App + data folder (--romfs separate)',
+                 bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', fill='x', expand=True)
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
         tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
@@ -652,8 +728,9 @@ class App(tk.Tk):
             p = Path(explicit)
             return p if p.is_dir() else None
         if not self.files: return None
-        p = Path(self.files[0]).parent / 'mods'
-        return p if p.is_dir() else None
+        first = Path(self.files[0])
+        cands = [first / 'mods', first.parent / 'mods'] if first.is_dir() else [first.parent / 'mods']
+        return next((c for c in cands if c.is_dir()), None)
 
     def _update_mods_summary(self):
         if not hasattr(self, 'mods_lbl'): return
@@ -674,6 +751,21 @@ class App(tk.Tk):
         except Exception:
             self.mods_lbl.configure(text=f'Mods folder: {md}', fg=MUTED)
 
+    def _pick_build_root(self):
+        if self.proc or self.staging: return
+        d = filedialog.askdirectory(title='Choose Builds Folder', initialdir=self.build_root_var.get().strip() or self._initial())
+        if d: self.build_root_var.set(str(Path(d)))
+
+    def _pick_work_dir(self):
+        if self.proc or self.staging: return
+        d = filedialog.askdirectory(title='Choose Work Dir override', initialdir=self.work_dir_var.get().strip() or self._initial())
+        if d: self.work_dir_var.set(str(Path(d)))
+
+    def _pick_aoc_dir(self):
+        if self.proc or self.staging: return
+        d = filedialog.askdirectory(title='Choose Switch 2 DLC folder (--aoc-dir)', initialdir=self.aoc_dir_var.get().strip() or self._initial())
+        if d: self.aoc_dir_var.set(str(Path(d)))
+
     def _pick_icon(self):
         if self.proc or self.staging: return
         f = filedialog.askopenfilename(title='Choose app icon', initialdir=self._initial(), filetypes=[('Images', '*.png *.jpg *.jpeg'), ('All files', '*.*')])
@@ -692,6 +784,8 @@ class App(tk.Tk):
             if p.is_file():
                 ext = p.suffix.lower()
                 if ext in GAME_EXT:
+                    if any(Path(x).is_dir() for x in self.files):
+                        self.files = []
                     sp = str(p)
                     if sp not in self.files: self.files.append(sp); added = True
                 elif ext == '.keys' or p.name.lower() == 'prod.keys':
@@ -699,10 +793,18 @@ class App(tk.Tk):
                 elif ext in ('.png', '.jpg', '.jpeg') and self.adv_open:
                     self.icon_var.set(str(p))
             elif p.is_dir():
-                if p.name.lower() == 'mods' or (p / 'exefs').is_dir() or (p / 'romfs').is_dir():
+                if library.is_game_folder(p):
+                    sp = str(p)
+                    if self.files != [sp]:
+                        self._apply_options({})
+                        self.files = [sp]
+                    added = True
+                elif library.is_mods_folder(p):
                     self.mods_var.set(str(p)); self._update_mods_summary()
                 else:
                     found = sorted(str(x) for x in p.iterdir() if x.is_file() and x.suffix.lower() in GAME_EXT)
+                    if found and any(Path(x).is_dir() for x in self.files):
+                        self.files = []
                     for f in found:
                         if f not in self.files: self.files.append(f); added = True
                     if not self.keys and (p / 'prod.keys').is_file():
@@ -720,8 +822,13 @@ class App(tk.Tk):
             for i, f in enumerate(self.files):
                 p = Path(f); r = Surface(self.rows, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x', pady=(0, 6))
                 rb = r.body; rb.configure(bg=FIELD)
-                tid = title_id([f])   # base titles end in 000, updates in 800, DLC in anything else
-                kind = (p.suffix[1:].upper() if not tid else 'BASE' if tid.endswith('000') else 'UPD' if tid.endswith('800') else 'DLC')
+                if p.is_dir():
+                    kind = 'BLD' if library.is_existing_build_folder(p) else 'DUMP'
+                    size_txt = 'Existing build folder' if kind == 'BLD' else 'Extracted dump folder'
+                else:
+                    tid = title_id([f])   # base titles end in 000, updates in 800, DLC in anything else
+                    kind = (p.suffix[1:].upper() if not tid else 'BASE' if tid.endswith('000') else 'UPD' if tid.endswith('800') else 'DLC')
+                    size_txt = human(p.stat().st_size) if p.exists() else 'missing'
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
                 name = p.name if len(p.name) < 62 else p.name[:58] + '…'
                 tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
@@ -730,14 +837,18 @@ class App(tk.Tk):
                 x.bind('<Button-1>', lambda e, i=i: self._remove(i))
                 x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
                 x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
-                tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
+                tk.Label(rb, text=size_txt, bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
         rb = r.body; rb.configure(bg=FIELD)
+        needs_keys = library.requires_keys(self.files)
         if self.keys:
             Badge(rb, 'KEY', bg=FIELD, size=32).pack(side='left')
             tk.Label(rb, text=self.keys, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
             tk.Label(rb, text='✓', bg=FIELD, fg=OK, font=(FONT, 11, 'bold')).pack(side='right', padx=4)
+        elif self.files and not needs_keys:
+            Badge(rb, 'KEY', bg=FIELD, size=32, fill=FIELD_HI, fg=OK).pack(side='left')
+            tk.Label(rb, text='Optional for this input (not required)', bg=FIELD, fg=OK, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
         else:
             Badge(rb, 'KEY', bg=FIELD, size=32, fill=FIELD_HI, fg=FAINT).pack(side='left')
             tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
@@ -747,8 +858,7 @@ class App(tk.Tk):
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
         else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
         if not self.proc and not self.staging:
-            is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
-            if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
+            if self.files and (self.keys or not needs_keys): self.btn.set('ready', 'Build IPA')
             else: self.btn.set('disabled', 'Add game files and prod.keys to start')
         self._update_mods_summary()
         self.after_idle(self._fit_all)
@@ -761,6 +871,8 @@ class App(tk.Tk):
         fs = filedialog.askopenfilenames(title='Choose game files', initialdir=self._initial(), filetypes=[('Switch / Switch 2 games', '*.nsp *.xci *.nsz *.xcz *.nup'), ('All files', '*.*')])
         if fs:
             self.s['dir'] = str(Path(fs[0]).parent)
+            if any(Path(x).is_dir() for x in self.files):
+                self.files = []
             for f in fs:
                 if str(Path(f)) not in self.files: self.files.append(str(Path(f)))
             self._after_pick()
@@ -769,20 +881,30 @@ class App(tk.Tk):
         if self.proc or self.staging: return
         d = filedialog.askdirectory(title='Choose the game folder', initialdir=self._initial())
         if not d: return
+        p = Path(d)
         self.s['dir'] = d
-        found = sorted(str(p) for p in Path(d).iterdir() if p.suffix.lower() in GAME_EXT)
-        if not found: messagebox.showwarning('No game files', f'No NSP / XCI / NSZ / XCZ files in\n{d}'); return
-        if len({title_id([f])[:12] for f in found if title_id([f])}) > 1:
-            messagebox.showinfo('More than one game', 'This folder holds several games. Remove the other games\' files from the list (✕).')
-        if not set(found).intersection(self.files): self._apply_options({})
-        self.files = found
-        if not self.keys and (Path(d) / 'prod.keys').is_file(): self.keys = str(Path(d) / 'prod.keys')
-        self._after_pick()
+        found = sorted(str(x) for x in p.iterdir() if x.is_file() and x.suffix.lower() in GAME_EXT)
+        if found:
+            if len({title_id([f])[:12] for f in found if title_id([f])}) > 1:
+                messagebox.showinfo('More than one game', 'This folder holds several games. Remove the other games\' files from the list (✕).')
+            if not set(found).intersection(self.files): self._apply_options({})
+            self.files = found
+            if not self.keys and (p / 'prod.keys').is_file(): self.keys = str(p / 'prod.keys')
+            self._after_pick()
+            return
+        if library.is_game_folder(p):
+            sp = str(p)
+            if self.files != [sp]:
+                self._apply_options({})
+                self.files = [sp]
+            self._after_pick()
+            return
+        messagebox.showwarning('No game files', f'No NSP / XCI / NSZ / XCZ / NUP files, extracted dump, or build folder in\n{d}')
 
     def _after_pick(self):
         if self.files and (game := self.library.games.get(library.key(self.files))):
             self._apply_options(game['options'])
-        if not self.keys:
+        if not self.keys and library.requires_keys(self.files):
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
                 if k.is_file(): self.keys = str(k); break
@@ -963,7 +1085,10 @@ class App(tk.Tk):
             opt = g['options']
             line(('App + data' if opt['split'] else 'Single IPA') + '  ·  ' + opt['lang'], PINK_HI)
             count = len(g['files'])
-            line(f'{count} {"file" if count == 1 else "files"} in {Path(g["files"][0]).parent}', MUTED, 9)
+            if count == 1 and Path(g['files'][0]).is_dir():
+                line(f'Folder: {g["files"][0]}', MUTED, 9)
+            else:
+                line(f'{count} {"file" if count == 1 else "files"} in {Path(g["files"][0]).parent}', MUTED, 9)
             if tab == 'History':
                 stages = g.get('stages', [])
                 reused = sum(s['reused'] for s in stages)
@@ -982,7 +1107,7 @@ class App(tk.Tk):
                 if query.get().casefold() not in (g['name'] + ' ' + g['title_id']).casefold(): continue
                 status = g.get('status', 'Saved')
                 if tab == 'Queue': status = 'Running' if i == 0 and self.queued_job else 'Waiting'
-                elif tab == 'Library' and not all(Path(f).is_file() for f in g['files']): status = 'Missing files'
+                elif tab == 'Library' and not all(Path(f).exists() for f in g['files']): status = 'Missing files'
                 when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if tab == 'History' else duration(g.get('elapsed'))
                 rows[str(i)] = g
                 table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when))
@@ -1289,16 +1414,38 @@ class App(tk.Tk):
             icon=self.icon_var.get().strip(),
             mods_dir=self.mods_var.get().strip(),
             pso_ios_min=self.pso_min_var.get(),
+            build_root=self.build_root_var.get().strip(),
+            work_dir=self.work_dir_var.get().strip(),
+            shader_files=bool(self.shader_files_var.get()),
+            aoc_dir=self.aoc_dir_var.get().strip(),
+            program=self.program_var.get().strip(),
+            package=self.package_var.get().strip(),
         )
         save_settings(self.s)
 
     def _start(self, queued=False):
         if self.maintenance or self.proc or self.staging or (self.running_queue and not queued): return
-        if not self.files or any(not Path(f).is_file() for f in self.files):
+        is_folder_input = len(self.files) == 1 and Path(self.files[0]).is_dir()
+        if not self.files:
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+        if is_folder_input:
+            if not library.is_game_folder(self.files[0]):
+                messagebox.showwarning('Game files', 'The selected folder is not a valid extracted dump or build folder.'); return
+        elif any(not Path(f).is_file() for f in self.files):
             messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
         is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
-        if not is_nup and not Path(self.keys).is_file():
+        needs_keys = library.requires_keys(self.files)
+        if needs_keys and not Path(self.keys).is_file():
             messagebox.showwarning('prod.keys', 'Choose your prod.keys file before starting.'); return
+        err = validate_launch_options(
+            is_nup=is_nup,
+            build_root=self.build_root_var.get(),
+            work_dir=self.work_dir_var.get(),
+            aoc_dir=self.aoc_dir_var.get(),
+            program=self.program_var.get(),
+        )
+        if err:
+            messagebox.showwarning(err[0], err[1]); return
         self._save_prefs()
         try:
             game = library.selection(self.files, self.s)
@@ -1320,6 +1467,7 @@ class App(tk.Tk):
             files=list(self.files),
             keys=self.keys,
             is_nup=is_nup,
+            needs_keys=needs_keys,
             out=self.out,
             split=self.split,
             iml=self.iml,
@@ -1331,10 +1479,16 @@ class App(tk.Tk):
             mods_enabled=bool(self.mods_enabled_var.get()),
             mods_active=self._active_mods_dir(),
             pso_ios_min=self.pso_min_var.get(),
+            build_root=self.build_root_var.get(),
+            work_dir=self.work_dir_var.get(),
+            shader_files=bool(self.shader_files_var.get()),
+            aoc_dir=self.aoc_dir_var.get(),
+            program=self.program_var.get(),
+            package=self.package_var.get(),
             clean_obj=bool(self.clean_obj_var.get()),
             achievements=bool(self.achievements_var.get()),
         )
-        if is_nup and len(self.files) == 1:
+        if (is_nup or is_folder_input) and len(self.files) == 1:
             return self._launch_build(snap, Path(snap['files'][0]), None)
         self.staging, self.cancelled = True, False
         self.current, self.stages, self.queued_job = game, [], queued
@@ -1354,10 +1508,14 @@ class App(tk.Tk):
     def _launch_build(self, snap, folder, copied):
         mods = (snap['mods_active'] or next((d for d in (Path(folder) / 'mods', Path(snap['files'][0]).parent / 'mods') if d.is_dir()), None)) if snap['mods_enabled'] else None
         cmd = build_cli_args(
-            folder, keys=snap['keys'], is_nup=snap['is_nup'], out=snap['out'], split=snap['split'], iml=snap['iml'],
+            folder, keys=snap['keys'], is_nup=snap['is_nup'], needs_keys=snap['needs_keys'],
+            out=snap['out'], split=snap['split'], iml=snap['iml'],
             app_name=snap['app_name'], lang=snap['lang'], bundle_id=snap['bundle_id'],
             show_fps=snap['show_fps'], icon=snap['icon'],
             mods_dir=str(mods) if mods else '', pso_ios_min=snap['pso_ios_min'],
+            build_root=snap['build_root'], work_dir=snap['work_dir'],
+            shader_files=snap['shader_files'], aoc_dir=snap['aoc_dir'],
+            program=snap['program'], package=snap['package'],
             clean_obj=snap['clean_obj'],
         )
         self.clean_obj_var.set(False)

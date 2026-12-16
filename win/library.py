@@ -12,8 +12,85 @@ import time
 WIN = Path(__file__).resolve().parent
 ROOT = WIN.parent
 EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz', '.nup')
+PACKAGE_EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz')
 DEFAULTS = dict(app_name='', lang='Auto', bundle_id='', icon='', mods_dir='', pso_ios_min='Auto',
-                show_fps=True, split=False, iml=True, out='', achievements=True, mods_enabled=True)
+                show_fps=True, split=False, iml=True, out='', achievements=True, mods_enabled=True,
+                build_root='', work_dir='', shader_files=False, aoc_dir='', program='', package='')
+
+
+def _has_packages(folder):
+    try:
+        return any(p.is_file() and p.suffix.lower() in PACKAGE_EXTENSIONS for p in folder.iterdir())
+    except OSError:
+        return False
+
+
+def is_dump_folder(path):
+    """Whether path is an extracted Switch / Switch 2 dump folder (base/exefs, exefs/main.npdm, or updates/<ver>/exefs/main.npdm)."""
+    p = Path(path)
+    if not p.is_dir() or _has_packages(p):
+        return False
+    if (p / 'base' / 'exefs').is_dir() or (p / 'exefs' / 'main.npdm').is_file():
+        return True
+    updates = p / 'updates'
+    if updates.is_dir():
+        try:
+            if any(c.is_dir() and c.name.isdigit() and (c / 'exefs' / 'main.npdm').is_file() for c in updates.iterdir()):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def is_existing_build_folder(path):
+    """Whether path is an existing <TitleID>_build folder containing extract/v*."""
+    p = Path(path)
+    if not p.is_dir() or _has_packages(p):
+        return False
+    ex = p / 'extract'
+    if not ex.is_dir():
+        return False
+    try:
+        return any(c.is_dir() and re.fullmatch(r'v(?:0|[1-9]\d*)', c.name) for c in ex.iterdir())
+    except OSError:
+        return False
+
+
+def is_game_folder(path):
+    """Whether path is a directly buildable game directory (extracted dump or existing build folder)."""
+    return is_dump_folder(path) or is_existing_build_folder(path)
+
+
+def is_mods_folder(path):
+    """Whether path looks like a Switch mods folder rather than a game dump or build folder."""
+    p = Path(path)
+    if not p.is_dir() or is_game_folder(p):
+        return False
+    if p.name.lower() == 'mods':
+        return True
+    if (p / 'romfs').is_dir() or ((p / 'exefs').is_dir() and not (p / 'exefs' / 'main.npdm').is_file()):
+        return True
+    try:
+        for child in p.iterdir():
+            if child.is_file() and child.suffix.lower() in ('.ips', '.pchtxt'):
+                return True
+            if child.is_dir() and not (child / 'exefs' / 'main.npdm').is_file():
+                if (child / 'romfs').is_dir() or (child / 'exefs').is_dir():
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def requires_keys(files):
+    """Whether the current selection needs prod.keys (.nup, dump folders, and existing build folders do not)."""
+    if not files:
+        return False
+    if all(Path(f).suffix.lower() == '.nup' for f in files):
+        return False
+    if len(files) == 1 and is_game_folder(files[0]):
+        return False
+    return True
 
 
 def save(path, data):
@@ -37,10 +114,13 @@ def save(path, data):
 def identify(files):
     """Prefer the base title, even when an update or DLC was selected first."""
     ids = [m[1].upper() for f in files if (m := re.search(r'\[([0-9a-fA-F]{16})\]', Path(f).name))]
+    if not ids:
+        ids = [m[1].upper() for f in files if (m := re.fullmatch(r'([0-9a-fA-F]{16})_build', Path(f).name, re.I))]
     tid = next((i for i in ids if i.endswith('000')), '')
     if not tid and ids:
         tid = next((i[:-3] + '000' for i in ids if i.endswith('800')), ids[0])
-    stem = Path(files[0]).stem
+    first = Path(files[0])
+    stem = first.name if first.is_dir() else first.stem
     name = re.split(r'\s*\[(?:[0-9a-fA-F]{16}|v\d+)\]', stem)[0].strip() or stem
     version = max((int(v) for f in files for v in re.findall(r'\[v(\d+)\]', Path(f).name, re.I)), default=None)
     if tid:
@@ -62,7 +142,14 @@ def key(files):
 
 def selection(files, prefs):
     files = list(map(str, files))
-    if not files or any(Path(f).suffix.lower() not in EXTENSIONS for f in files):
+    if not files:
+        raise ValueError('Choose a game file first.')
+    if len(files) == 1 and is_game_folder(files[0]):
+        return dict(id=key(files), files=files, **identify(files),
+                    options={k: prefs.get(k, v) for k, v in DEFAULTS.items()})
+    if any(Path(f).is_dir() for f in files):
+        raise ValueError('Add each extracted dump or build folder as a separate game.')
+    if any(Path(f).suffix.lower() not in EXTENSIONS for f in files):
         raise ValueError('Choose a game file first.')
     if any(f.lower().endswith('.nup') for f in files) and len(files) != 1:
         raise ValueError('Add each NUP as a separate game.')
@@ -77,6 +164,8 @@ def selection(files, prefs):
 def stage_folder(files):
     """Keep distinct selections and extraction caches separate. Never remove game inputs."""
     files = [Path(f).resolve() for f in files]
+    if len(files) == 1 and is_game_folder(files[0]):
+        return files[0], None
     info = selection(files, {})
     parent = files[0].parent
     def inputs(folder):
@@ -181,9 +270,11 @@ class Library:
 
 
 def cover_path(game):
-    for value in (game['options']['icon'], game.get('cover')):
+    opts = game.get('options', {})
+    for value in (opts.get('icon', ''), game.get('cover')):
         if value and Path(value).is_file(): return Path(value)
-    folder = Path(game['files'][0]).parent
+    first = Path(game['files'][0])
+    folder = first if first.is_dir() else first.parent
     for name in ('cover.jpg', 'cover.png', 'icon.jpg'):
         if (folder / name).is_file(): return folder / name
     return None
@@ -209,9 +300,28 @@ def cache_groups(games, win=WIN):
         tid = game.get('title_id', '')
         if not re.fullmatch('[0-9A-Fa-f]{16}', tid) or not game.get('build'): continue
         root = Path(game['build'])
-        parent = Path(game['files'][0]).absolute().parent
-        if not root.is_absolute() or root.name.lower() != tid.lower() + '_build' or root in seen: continue
-        if root.parent != parent and not (root.parent.parent == parent and root.parent.name.endswith('_nxw')): continue
+        if not root.is_absolute() or root in seen: continue
+        opts = game.get('options', {})
+        first = Path(game['files'][0]).absolute()
+        parent = first.parent
+        allowed = False
+        work_opt = (opts.get('work_dir') or '').strip()
+        if work_opt and root == Path(work_opt).absolute():
+            allowed = True
+        elif root.name.lower() == tid.lower() + '_build':
+            allowed_parents = {parent, first}
+            build_root_opt = (opts.get('build_root') or '').strip()
+            if build_root_opt:
+                allowed_parents.add(Path(build_root_opt).absolute())
+                try:
+                    allowed_parents.add(Path(build_root_opt).resolve())
+                except OSError:
+                    pass
+            if (root == first
+                    or root.parent in allowed_parents
+                    or (root.parent.parent == parent and root.parent.name.endswith('_nxw'))):
+                allowed = True
+        if not allowed: continue
         seen.add(root)
         yield game['name'] + ' · shaders', entries(root, 'shader/cache', r'cas(?:-[0-9a-f]{12})?\.db')
         for variant in ('ipa', 'ipa-speedfix'):
