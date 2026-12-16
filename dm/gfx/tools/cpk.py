@@ -6,8 +6,9 @@
 # Usage: cpk.py <file.cpk> [--extract <dir> [<name regex>]] lists (or extracts) the files.
 import re, struct, sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from extract_paths import safe_extract_path as _safe_extract_path
 from romfs import open
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 
 def unmask(b):
     """An @UTF table stored masked (Unicorn Overlord's CPKs): each byte XOR the low byte of a 16-bit value that starts at 0x655f and is multiplied by 0x4115 after every byte"""
@@ -121,19 +122,10 @@ def read(path, ent):
 
 def safe_extract_path(out_dir: Path, entry_name: str) -> Path:
     """Resolve an archive entry path inside out_dir, rejecting traversal, absolute/drive paths, NULs, and symlinks escaping out_dir."""
-    if '\0' in entry_name:
-        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
-    norm = entry_name.replace('\\', '/')
-    if norm.startswith('/') or PureWindowsPath(entry_name).drive or PureWindowsPath(norm).drive:
-        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
-    parts = PurePosixPath(norm).parts
-    if not parts or any(part == '..' for part in parts):
-        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
-    root = out_dir.resolve()
-    dst = root.joinpath(*parts).resolve()
-    if dst == root or not dst.is_relative_to(root):
-        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
-    return dst
+    try:
+        return _safe_extract_path(out_dir, entry_name, allow_backslash=True)
+    except ValueError as exc:
+        raise ValueError(f'unsafe CPK entry path: {entry_name!r}') from exc
 
 
 if __name__ == '__main__':
