@@ -5,7 +5,7 @@
 # Code patches become rewriter cuts (dm/tools/patch_nso.py "Registered patches": the original bytes are asserted, then replaced before the rewrite), so they reach the iPhone
 # as the profile's own patches do: they apply only to the module whose build ID they name, and a patch for another game version is reported and skipped.
 # A patch overlapping a cut the game profile already makes is skipped too (the profile's fix wins). RomFS files are overlaid on the packed version's RomFS by hard links.
-import os, re, struct, sys
+import os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,17 +79,6 @@ def parse_pchtxt(text):
             recs.append((off, val))
     flush()
     return groups
-
-
-def module_images(exe_dir, names):
-    import nso2elf
-    out = {}
-    for n in names:
-        p = Path(exe_dir) / n
-        if p.is_file():
-            img, segs, bss, bid = nso2elf.load(str(p))
-            out[bid.hex()[:32]] = (n, img, segs[0][0] + segs[0][1])
-    return out
 
 
 def _module_headers(exe_dir, names):

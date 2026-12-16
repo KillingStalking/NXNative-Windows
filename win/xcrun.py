@@ -6,7 +6,7 @@
 #   xcrun -sdk iphoneos clang [args]            LLVM clang -target arm64-apple-ios<IOS_DEPLOYMENT> -isysroot <iPhoneOS SDK> (compile_check.py); -o /dev/null becomes NUL
 #   xcrun [-sdk ...] --show-sdk-version | --show-sdk-build-version | --show-sdk-path
 # Anything else exits 127 with a message naming the call, so a missing mapping is visible in the build log instead of a silent wrong result.
-import os, subprocess, sys
+import subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import toolchain as tc
