@@ -52,7 +52,7 @@ Click **Show in folder** when the build finishes. The `.ipa` is usually beside t
 | What you see | First thing to try |
 | --- | --- |
 | Setup cannot find WinGet | Install or update **App Installer** in the Microsoft Store, then reopen setup. |
-| A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json` and edit the relevant paths. |
+| A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, browse for the folder under **Tool paths** in the Toolchain dialog (saved to `%LOCALAPPDATA%\NXNative\toolchain.json`) or copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json`. |
 | Build stopped | Open **History**, select the failed job and click **Show logs**. Check the first `[RED]` line. Stage logs are in `<TitleID>_build\logs\`. |
 | A game version warning | Compare your installed update with the [games table](../dm/games/README.md#games). Untested builds may miss fixes. |
 | The IPA is too big to install | Rebuild with [App + data folder](#large-games). |
@@ -62,11 +62,22 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 ## Updating
 
-**Updates** checks the Windows fork at startup and on demand. A release checks for a newer stable Windows version. A Git checkout checks for new commits on the fork’s main branch. Both ask before opening a browser. Installation is manual.
+**Updates** checks the Windows fork at startup and on demand. A packaged Windows release checks for a newer stable `win-v*` version and can update itself in place. A Git checkout or read-only install folder checks for updates and offers to open GitHub in your browser instead.
 
-1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
-2. Close the builder, extract the new ZIP into a fresh folder and run **Setup-Windows.bat** there. Keep your previous folder until the new tool check passes. If the SDK lives in the previous folder, extract it again or point the new tool configuration to it.
-3. Open **Build-IPA-GUI.bat** in the new folder. Your library and preferences live in `%LOCALAPPDATA%\NXNative`. Leave game folders in place so saved paths still work.
+1. When **Update available** appears in the upper-right corner, click it and confirm **Install Windows update** (finish any active build, queue, or setup task first).
+2. The builder downloads `NXNative-<tag>.zip` and its `.sha256` checksum over HTTPS, verifies the SHA-256 digest before extracting, stages the new release, migrates any legacy `win\sdk\out` or `win\toolchain.json` into `%LOCALAPPDATA%\NXNative`, swaps the files after closing, and relaunches **Build-IPA-GUI.bat**. If a file is locked during the swap, the previous release is restored automatically.
+3. Your extracted iPhoneOS SDK (`%LOCALAPPDATA%\NXNative\sdk`), tool paths (`%LOCALAPPDATA%\NXNative\toolchain.json`), library, and preferences live in `%LOCALAPPDATA%\NXNative` and persist across updates without re-extracting Xcode. Leave game folders in place so saved paths still work.
+
+<details>
+<summary>Manual ZIP update (fallback)</summary>
+
+If you prefer to update manually or installed into a read-only folder:
+
+1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename and compare it with the matching `.sha256` asset.
+2. Close the builder, extract the new ZIP into a fresh folder, and run **Setup-Windows.bat** if new dependencies were added.
+3. Open **Build-IPA-GUI.bat** in the new folder. Any SDK in `%LOCALAPPDATA%\NXNative\sdk` and tool overrides in `%LOCALAPPDATA%\NXNative\toolchain.json` are detected automatically.
+
+</details>
 
 ## Library and batch builds
 

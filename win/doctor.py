@@ -60,14 +60,14 @@ def checks():
     add('package extractor (nx_extract)', nx.exists(), str(nx), 'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract')
 
     version = re.search(r'clang version (\d+)', txt_cl)
-    add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
+    add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in the Toolchain dialog / %LOCALAPPDATA%\\NXNative\\toolchain.json')
     lld = tc.llvm_tool('ld64.lld')
     add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''), 'ships with LLVM for Windows (bin/ld64.lld.exe)')
 
     sdk = tc.ios_sdk()
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26, f'{sdk} {ver} {build}' if sdk else 'not found',
-        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"')
+        'python win/sdk/extract_xip.py <Xcode_26.xip> (extracts to %LOCALAPPDATA%\\NXNative\\sdk on Windows), or browse for iPhoneOS.sdk in the Toolchain dialog')
 
     for sdkname, m, ml, rc, txt in (('iphoneos', m_ios, ml_ios, rc_ios, txt_ios), ('macosx', m_mac, ml_mac, rc_mac, txt_mac)):
         add(f'Metal compiler ({sdkname})', m and ml and rc == 0, (txt.splitlines() or [str(m or 'not found')])[0],
