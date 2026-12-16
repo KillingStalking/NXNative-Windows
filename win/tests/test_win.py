@@ -1010,6 +1010,286 @@ class DoctorAndGui(unittest.TestCase):
             self.assertFalse(love_shaders.is_love(p))
 
 
+class GuiAccessibility(unittest.TestCase):
+    @staticmethod
+    def _load_gui():
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_a11y_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_a11y_mod', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def _make_app(self, gui, tmpdir):
+        import tkinter as tk
+        try:
+            probe = tk.Tk()
+            probe.destroy()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk display unavailable: {exc}')
+        state_dir = Path(tmpdir) / 'state'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        patches = [
+            mock.patch.object(gui, 'STATE', state_dir),
+            mock.patch.object(gui, 'SETTINGS', state_dir / 'settings.json'),
+            mock.patch.object(gui, 'load_settings', return_value={'check_updates': False}),
+            mock.patch.object(gui, 'save_settings', lambda d: None),
+            mock.patch.object(gui.App, '_doctor', lambda self: None),
+            mock.patch.object(gui.App, '_updates', lambda self, automatic=False: None),
+            mock.patch.object(gui.App, '_pump', lambda self: None),
+            mock.patch.object(gui.App, '_tick', lambda self: None),
+            mock.patch.object(gui, 'dark_title_bar', lambda w: None),
+            mock.patch.object(gui, 'enable_file_drop', lambda w, cb: None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        app = gui.App()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.geometry('640x480')
+        app.update_idletasks()
+        app.update()
+        app._fit_all()
+        app.update_idletasks()
+        app.update()
+        return app
+
+    @staticmethod
+    def _focus_chain(root, limit=200):
+        chain = []
+        w = root
+        for _ in range(limit):
+            nxt = w.tk_focusNext()
+            if nxt is None or nxt in chain:
+                break
+            chain.append(nxt)
+            w = nxt
+        return chain
+
+    def test_scroll_into_view_fraction_math(self):
+        gui = self._load_gui()
+        fn = gui.scroll_into_view_fraction
+        # Content fits entirely in viewport -> no scroll
+        self.assertIsNone(fn(100, 140, 400, 0.0, 1.0))
+        self.assertIsNone(fn(100, 140, 0, 0.0, 0.5))
+        # Already visible inside [0, 400] of 1000 -> no scroll
+        self.assertIsNone(fn(100, 150, 1000, 0.0, 0.4, pad=16))
+        # Below viewport [0, 400] of 1000 -> scrolls down with padding
+        frac = fn(500, 550, 1000, 0.0, 0.4, pad=16)
+        self.assertIsNotNone(frac)
+        self.assertAlmostEqual(frac, (550 + 16 - 400) / 1000, places=6)
+        # Above viewport [400, 800] of 1000 -> scrolls up with padding
+        frac_up = fn(200, 240, 1000, 0.4, 0.8, pad=16)
+        self.assertIsNotNone(frac_up)
+        self.assertAlmostEqual(frac_up, (200 - 16) / 1000, places=6)
+        # Widget taller than viewport -> aligns top of widget with viewport top
+        frac_tall = fn(500, 980, 1000, 0.0, 0.4, pad=16)
+        self.assertIsNotNone(frac_tall)
+        self.assertAlmostEqual(frac_tall, (500 - 16) / 1000, places=6)
+        # Clamped at top boundary -> already at 0.0 returns None
+        self.assertIsNone(fn(4, 34, 1000, 0.0, 0.4, pad=16))
+        # Clamped at bottom boundary -> already at 0.6 returns None
+        self.assertIsNone(fn(960, 995, 1000, 0.6, 1.0, pad=16))
+
+    def test_dialogs_use_accessible_dialog_helper(self):
+        src = (WIN / 'gui.pyw').read_text(encoding='utf-8')
+        self.assertIn('class AccessibleDialog(tk.Toplevel):', src)
+        self.assertNotIn('tk.Toplevel(self)', src)
+
+    def test_accessible_dialog_lifecycle_and_destroyed_opener(self):
+        import tkinter as tk
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            opener = tk.Button(app, text='Open')
+            opener.pack()
+            app.update()
+            opener.focus_force()
+            app.update()
+            dlg = gui.AccessibleDialog(app, title='Test Dialog', geometry='300x200')
+            entry = tk.Entry(dlg)
+            entry.pack()
+            dlg.set_initial_focus(entry)
+            app.update_idletasks()
+            app.update()
+            self.assertEqual(str(dlg.transient()), str(app))
+            self.assertIs(dlg.focus_get() or dlg.focus_lastfor(), entry)
+            # Escape closes and restores focus to opener
+            dlg.event_generate('<Escape>')
+            app.update_idletasks()
+            app.update()
+            self.assertFalse(dlg.winfo_exists())
+            self.assertIs(app.focus_get() or app.focus_lastfor(), opener)
+            # Destroyed opener does not raise on close
+            temp_opener = tk.Button(app, text='Temp')
+            temp_opener.pack()
+            app.update()
+            temp_opener.focus_force()
+            app.update()
+            dlg2 = gui.AccessibleDialog(app, title='Test Dialog 2', geometry='300x200')
+            temp_opener.destroy()
+            dlg2.close()
+            self.assertFalse(dlg2.winfo_exists())
+
+    def test_creation_order_nav_actions_browse_and_doctor(self):
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            chain = self._focus_chain(app, limit=300)
+            link_texts = [w.cget('text') for w in chain if isinstance(w, gui.Link)]
+            # nav visual left-to-right order: Library, Queue, History, Updates, Cache
+            nav_expected = ['Library', 'Queue  0', 'History', 'Updates', 'Cache']
+            nav_indices = [link_texts.index(t) for t in nav_expected]
+            self.assertEqual(nav_indices, sorted(nav_indices), f'nav order wrong: {link_texts}')
+            # Card 1 actions visual left-to-right order: New game, Add to queue, Save to library
+            act_expected = ['New game', 'Add to queue', 'Save to library']
+            act_indices = [link_texts.index(t) for t in act_expected]
+            self.assertEqual(act_indices, sorted(act_indices), f'actions order wrong: {link_texts}')
+
+            # _browse: table precedes footer action buttons
+            win = app._browse('Library')
+            app.update_idletasks(); app.update()
+            b_chain = self._focus_chain(win, limit=100)
+            table_idx = b_chain.index(win.table)
+            footer_btns = [w for w in win.footer.winfo_children() if w in b_chain]
+            self.assertTrue(footer_btns)
+            self.assertTrue(all(table_idx < b_chain.index(b) for b in footer_btns))
+            win.close()
+
+            # _open_doctor: log text box precedes bottom startup-update checkbox
+            doc = app._open_doctor()
+            app.update_idletasks(); app.update()
+            d_chain = self._focus_chain(doc, limit=100)
+            import tkinter as tk
+            cbs = [w for w in d_chain if isinstance(w, tk.Checkbutton)]
+            self.assertEqual(len(cbs), 1)
+            self.assertLess(d_chain.index(app._doctor_box), d_chain.index(cbs[0]))
+            doc.close()
+
+    def test_canvas_autoscroll_and_keyboard_scroll(self):
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            app._canvas.yview_moveto(0.0)
+            app.update()
+            # Ensure canvas overflows at 640x480
+            self.assertLess(app._canvas.yview()[1], 1.0)
+
+            # Focusing below-the-fold controls auto-scrolls them into the visible viewport
+            for widget in (app.tiles[0], app.btn, app.det_link, app.log):
+                widget.focus_force()
+                app.update_idletasks()
+                app.update()
+                bbox = app._canvas.bbox('all')
+                content_h = bbox[3] - bbox[1]
+                top_f, bot_f = app._canvas.yview()
+                v_top, v_bot = top_f * content_h, bot_f * content_h
+                w_top = widget.winfo_rooty() - app._inner.winfo_rooty()
+                w_bot = w_top + widget.winfo_height()
+                self.assertGreaterEqual(w_top, v_top - 2, f'{widget} top clipped above viewport')
+                self.assertLessEqual(w_bot, v_bot + 2, f'{widget} bottom clipped below viewport')
+
+            # Keyboard Page Up / Page Down and Up / Down scroll self._canvas
+            app._canvas.yview_moveto(0.0)
+            app.update()
+            app.pill.focus_force()
+            app.update()
+            app.pill.event_generate('<Next>')
+            app.update()
+            after_next = app._canvas.yview()[0]
+            self.assertGreater(after_next, 0.0)
+            app.pill.event_generate('<Prior>')
+            app.update()
+            self.assertLess(app._canvas.yview()[0], after_next)
+            app.pill.event_generate('<Down>')
+            app.update()
+            after_down = app._canvas.yview()[0]
+            self.assertGreater(after_down, 0.0)
+            app.pill.event_generate('<Up>')
+            app.update()
+            self.assertLess(app._canvas.yview()[0], after_down)
+
+            # Arrow keys inside tk.Text (self.log) do not scroll outer canvas
+            app.log.focus_force()
+            app.update()
+            pos_before = app._canvas.yview()[0]
+            app.log.event_generate('<Up>')
+            app.log.event_generate('<Down>')
+            app.update()
+            self.assertAlmostEqual(app._canvas.yview()[0], pos_before, places=4)
+
+    def test_browse_in_place_tabs_and_dialog_scrollbars(self):
+        import tkinter as tk
+        from tkinter import ttk
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            app.queue_link.focus_force()
+            app.update()
+            win = app._browse('Library')
+            app.update_idletasks(); app.update()
+            self.assertIsInstance(win, gui.AccessibleDialog)
+            self.assertIs(win.focus_get(), win.table)
+
+            # Switching tabs via tab link reuses the same Toplevel and keeps focus on the tab link
+            win.set_tab('Queue', focus_target='tab')
+            app.update_idletasks(); app.update()
+            self.assertIs(app.browser, win)
+            self.assertEqual(win.current_tab, 'Queue')
+            self.assertIs(win.focus_get(), win.tabs['Queue'][0])
+
+            # Switching via _browse('History') reuses the same Toplevel and focuses table
+            win2 = app._browse('History')
+            app.update_idletasks(); app.update()
+            self.assertIs(win2, win)
+            self.assertEqual(win.current_tab, 'History')
+            self.assertEqual(tuple(win.table['columns'])[-1], 'Built')
+            self.assertIs(win.focus_get(), win.table)
+
+            win.event_generate('<Escape>')
+            app.update_idletasks(); app.update()
+            self.assertFalse(win.winfo_exists())
+            self.assertIs(app.focus_get() or app.focus_lastfor(), app.queue_link)
+
+            # _cache has vertical scrollbar and Escape dismissal
+            with mock.patch.object(gui.library, 'cache_groups', return_value=[]):
+                cwin = app._cache()
+                app.update_idletasks(); app.update()
+                self.assertIsInstance(cwin, gui.AccessibleDialog)
+                sbs = [w for f in cwin.winfo_children() for w in f.winfo_children() if isinstance(w, ttk.Scrollbar)]
+                lbs = [w for f in cwin.winfo_children() for w in f.winfo_children() if isinstance(w, tk.Listbox)]
+                self.assertEqual(len(sbs), 1)
+                self.assertEqual(len(lbs), 1)
+                self.assertIs(cwin.focus_get() or cwin.focus_lastfor(), lbs[0])
+                lbs[0].focus_force(); app.update()
+                cwin.event_generate('<Escape>')
+                app.update_idletasks(); app.update()
+                self.assertFalse(cwin.winfo_exists())
+
+            # _catalog has vertical scrollbar, focus_style(BORDER), and Escape dismissal
+            catalogs = sorted((REPO / 'dm/games').glob('*/achievements.tsv'))
+            self.assertTrue(catalogs)
+            tid = catalogs[0].parent.name
+            fake_nsp = Path(d) / f'TestGame [{tid}].nsp'
+            fake_nsp.write_bytes(b'')
+            app.files = [str(fake_nsp)]
+            cat_win = app._catalog()
+            app.update_idletasks(); app.update()
+            self.assertIsInstance(cat_win, gui.AccessibleDialog)
+            c_sbs = [w for f in cat_win.winfo_children() for w in f.winfo_children() if isinstance(w, ttk.Scrollbar)]
+            c_txts = [w for f in cat_win.winfo_children() for w in f.winfo_children() if isinstance(w, tk.Text)]
+            self.assertEqual(len(c_sbs), 1)
+            self.assertEqual(len(c_txts), 1)
+            self.assertEqual(int(c_txts[0].cget('highlightthickness')), gui.FOCUS_THICKNESS)
+            self.assertEqual(c_txts[0].cget('highlightcolor'), gui.FOCUS_COLOR)
+            self.assertIs(cat_win.focus_get() or cat_win.focus_lastfor(), c_txts[0])
+            c_txts[0].focus_force(); app.update()
+            cat_win.event_generate('<Escape>')
+            app.update_idletasks(); app.update()
+            self.assertFalse(cat_win.winfo_exists())
+
+
 class SdkAutoCuts(unittest.TestCase):
     def _synth_sdk(self, sym_name=b'_ZN2nn2os6detail20AddressRegionManagerC2Ev', include_align=True):
         img = bytearray(0x2000)
