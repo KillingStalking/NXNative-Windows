@@ -50,11 +50,14 @@ for n in names:
     flags.append(f'-Wl,-segprot,__DM{tag}{n}W,rw,rw')
     if hdr.get('ARCH', '').strip() in ('32', '0x32'):
         # loader.c map_image32 remaps signed AArch64 code and copies the original image and PC index.
-        for sect, ext in ((f'__TEXT,__dm{tag}{n}tr', 'tr.bin'), (f'__DM{tag}{n}W,__img', 'bin'), (f'__DATA,__dm{tag}{n}ix', 'tr.idx')):
-            assert all(len(x) <= 16 for x in sect.split(','))
-            path = os.path.abspath(f'{out}/{n}.{ext}')
-            sz = os.path.getsize(path)
-            asm.append(f'    .section {sect}'); place(asm, path, sz, 0, r16(sz))
+        sects = (f'__TEXT,__dm{tag}{n}tr', f'__DM{tag}{n}W,__img', f'__DATA,__dm{tag}{n}ix')
+        assert all(len(x) <= 16 for s in sects for x in s.split(','))
+        tr = os.path.abspath(f'{out}/{n}.tr.bin'); tr_sz = os.path.getsize(tr)
+        img = os.path.abspath(f'{out}/{n}.bin')
+        ix = os.path.abspath(f'{out}/{n}.tr.idx')
+        asm.append(f'    .section {sects[0]}'); place(asm, tr, tr_sz, 0, r16(tr_sz))
+        asm += [f'    .section {sects[1]}', '    .p2align 14', f'    .incbin "{img}"']
+        asm += [f'    .section {sects[2]}', '    .p2align 3', f'    .incbin "{ix}"']
         continue
     bin_, sz, parts = pieces(n, hdr)
     for sect, (lo, hi) in zip((f'__TEXT,__dm{tag}{n}x0', f'__DM{tag}{n}W,__img', f'__TEXT,__dm{tag}{n}x1', f'__TEXT,__dm{tag}{n}x2'), parts):

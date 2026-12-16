@@ -151,10 +151,19 @@ class HostSources(unittest.TestCase):
             flags = build_app.py(script, '--tag', 'p1', root, asm, 'main')
             text = asm.read_text(encoding='utf-8')
             self.assertEqual(flags, '-Wl,-segprot,__DMp1mainW,rw,rw')
-            for section, ext in (('__TEXT,__dmp1maintr', 'tr.bin'), ('__DMp1mainW,__img', 'bin'), ('__DATA,__dmp1mainix', 'tr.idx')):
-                part = text.split('.section ' + section)[1].split('.section')[0]
-                self.assertIn(f'main.{ext}"', part)
-                self.assertIn('.p2align 14', part)
+            tr_part = text.split('.section __TEXT,__dmp1maintr')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.tr.bin")}", 0x0, 0x10', tr_part)
+            self.assertIn('.p2align 14', tr_part)
+            self.assertIn('.space 0x3ff0', tr_part)
+            img_part = text.split('.section __DMp1mainW,__img')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.bin")}"\n', img_part)
+            self.assertIn('.p2align 14', img_part)
+            self.assertNotIn('.space', img_part)
+            ix_part = text.split('.section __DATA,__dmp1mainix')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.tr.idx")}"\n', ix_part)
+            self.assertIn('.p2align 3', ix_part)
+            self.assertNotIn('.space', ix_part)
+            self.assertNotIn('.p2align 14', ix_part)
             fixups.write_text('# TEXT_END 4000\n# PATCH_OFF c000\n# KEY_PAGE_OFF 8000\n# KEY_PAGE_SIZE 4000\n', encoding='utf-8')
             (root / 'main.patched.bin').write_bytes(bytes(0x10000))
             build_app.py(script, root, asm, 'main')
