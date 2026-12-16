@@ -961,6 +961,15 @@ class DoctorAndGui(unittest.TestCase):
             ('PINK_HI on CARD', gui.PINK_HI, gui.CARD),
             ('PINK_HI on PINK_DEEP', gui.PINK_HI, gui.PINK_DEEP),
             ('PINK_HI on LOG_BG', gui.PINK_HI, gui.LOG_BG),
+            # Freshness badges and Rebuild Outdated button
+            ('WARN on CARD', gui.WARN, gui.CARD),
+            ('WARN on WARN_BG', gui.WARN, gui.WARN_BG),
+            ('WARN on BG', gui.WARN, gui.BG),
+            ('TEXT on WARN_BG', gui.TEXT, gui.WARN_BG),
+            ('TEXT on WARN_LO', gui.TEXT, gui.WARN_LO),
+            ('TEXT on WARN_ACT', gui.TEXT, gui.WARN_ACT),
+            ('INFO on CARD', gui.INFO, gui.CARD),
+            ('INFO on BG', gui.INFO, gui.BG),
         ]
         for name, fg, bg in text_pairs:
             ratio = contrast(fg, bg)
