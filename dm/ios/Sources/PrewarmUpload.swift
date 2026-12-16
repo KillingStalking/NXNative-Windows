@@ -19,7 +19,7 @@ private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
 enum PrewarmUpload {
     static let setting = "prewarm.upload"
     static let label = "Contribute prewarm lists automatically"
-    static let detail = "Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox."
+    static let detail = "Downloads the latest community prewarm list and shares only newly discovered shader entries, along with the game ID and version, to help improve future updates."
     static let filteredHeader = "# prewarm-filtered-v2"
     private static let receipt = "prewarm.uploadedDigest"
     private static let maxBytes = 32 * 1024 * 1024
@@ -465,7 +465,7 @@ enum PrewarmManifestUpdate {
     static func installedSummary(file: URL? = destinationFile, defaults: UserDefaults = .standard) -> String? {
         guard let file, FileManager.default.fileExists(atPath: file.path) else { return nil }
         let count = defaults.integer(forKey: rowsKey)
-        if count > 0 { return "Downloaded list active (\(count.formatted()) pipelines)." }
+        if count > 0 { return "Downloaded list active (\(count.formatted()) shader entries)." }
         return "Downloaded prewarm list active."
     }
 
@@ -718,9 +718,9 @@ struct PrewarmManifestSetting: View {
                             updating = false
                             switch result {
                             case .updated(let n):
-                                status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
+                                status = "Updated (\(n.formatted()) shader entries). New shaders will prepare on next launch."
                             case .upToDate(let n):
-                                status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
+                                status = n > 0 ? "Already up to date (\(n.formatted()) shader entries)." : "Already up to date."
                             case .notFound:
                                 status = "No online prewarm list for this game yet."
                             case .failed(let message):

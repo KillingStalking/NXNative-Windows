@@ -883,9 +883,9 @@ struct PrewarmManifestRow: View {
                     updating = false
                     switch result {
                     case .updated(let n):
-                        status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
+                        status = "Updated (\(n.formatted()) shader entries). New shaders will prepare on next launch."
                     case .upToDate(let n):
-                        status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
+                        status = n > 0 ? "Already up to date (\(n.formatted()) shader entries)." : "Already up to date."
                     case .notFound:
                         status = "No online prewarm list for this game yet."
                     case .failed(let message):

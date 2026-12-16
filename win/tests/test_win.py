@@ -772,6 +772,74 @@ print('signatures ok')
         self.assertIn('configureRowInContentView:', launcher_m)
         self.assertIn('overrideUserInterfaceStyle = UIUserInterfaceStyleDark', launcher_m)
 
+    def test_launcher_advanced_settings_split(self):
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Requirement 1: DmSetting parses level and exposes basic
+        self.assertIn('s.level = json_str(d, @"level");', launcher_m)
+        self.assertIn('- (BOOL)basic { return [self.level isEqualToString:@"basic"]; }', launcher_m)
+        # Requirement 2: DmLauncherModel filtered queries and advanced changed count
+        for sel in ('basicSettings', 'sectionsForBasic:(BOOL)basic', 'inSection:(NSString *)sec basic:(BOOL)basic', 'advancedSections', 'advancedChangedCount'):
+            self.assertIn(sel, launcher_m)
+        # Requirement 3: UINavigationController wrapping DmSettingsVC with Advanced settings row + badge
+        self.assertIn('UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];', launcher_m)
+        self.assertIn('self.navigationItem.backButtonTitle = @"Back";', launcher_m)
+        self.assertIn('UITableViewCellAccessoryDisclosureIndicator', launcher_m)
+        self.assertIn('cfg.text = @"Advanced settings";', launcher_m)
+        self.assertIn('[self.m advancedChangedCount]', launcher_m)
+        self.assertIn('[self.navigationController pushViewController:adv animated:YES];', launcher_m)
+        # Requirement 4: DmAdvancedSettingsVC renders non-basic sections, LAN peers, and Reset to tested defaults
+        self.assertIn('@interface DmAdvancedSettingsVC : DmSettingsBaseVC <UITextFieldDelegate>', launcher_m)
+        adv_start = launcher_m.index('@implementation DmAdvancedSettingsVC')
+        settings_start = launcher_m.index('@implementation DmSettingsVC')
+        adv_body = launcher_m[adv_start:settings_start]
+        settings_body = launcher_m[settings_start:launcher_m.index('@interface DmLauncherVC')]
+        self.assertIn('kLanPeersRowMarker', adv_body)
+        self.assertIn('Reset to tested defaults', adv_body)
+        self.assertIn('[self.m advancedSections]', adv_body)
+        self.assertNotIn('kLanPeersRowMarker', settings_body)
+        self.assertNotIn('Reset to tested defaults', settings_body)
+        self.assertIn('[self.m basicSettings]', settings_body)
+
+    def test_player_facing_copy_has_no_internal_jargon(self):
+        import re
+        jargon = ('pso_user.tsv', 'DM_USER', 'DM_NICK', 'env.txt', '32 UTF-8 bytes', 'control characters', 'pipelines', 'errno')
+        # Check Objective-C @"..." string literals in win/ios/Launcher.m (excluding file path / env key literals)
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Allowed technical literals: file name lookup @"pso_user.tsv" in dm_prewarm_upload_schedule
+        for m in re.finditer(r'@"((?:[^"\\]|\\.)*)"', launcher_m):
+            lit = m.group(1)
+            if lit == 'pso_user.tsv':
+                continue
+            for term in jargon:
+                self.assertNotIn(term, lit, f'jargon {term!r} in win/ios/Launcher.m literal @"{lit}"')
+        # Check Swift string literals in LauncherUsers.swift, PrewarmUpload.swift, LauncherRow.swift
+        swift_allowed = {
+            'dm/ios/Sources/LauncherUsers.swift': {'DM_USER', 'DM_NICK'},
+            'dm/ios/Sources/PrewarmUpload.swift': {'pso_user.tsv'},
+            'dm/ios/Sources/LauncherRow.swift': {'env.txt', '/dm/env.txt', 'Packed into the app (dm/env.txt)', 'Documents/env.txt'},
+        }
+        for rel, allowed in swift_allowed.items():
+            src = (REPO / rel).read_text(encoding='utf-8')
+            for line in src.splitlines():
+                stripped = line.strip()
+                if stripped.startswith('//'):
+                    continue
+                for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', line):
+                    lit = m.group(1)
+                    if lit in allowed or lit.endswith('/env.txt'):
+                        continue
+                    for term in jargon:
+                        self.assertNotIn(term, lit, f'jargon {term!r} in {rel} literal "{lit}"')
+        # Check front_ios.m save failure alert keeps stderr errno log but omits errno from alert message
+        front_m = (REPO / 'dm/ios/Sources/front_ios.m').read_text(encoding='utf-8')
+        fn_start = front_m.index('void front_save_failed(int err)')
+        fn_body = front_m[fn_start:front_m.index('\n}', fn_start) + 2]
+        self.assertIn('errno=%d', fn_body)
+        for m in re.finditer(r'@"((?:[^"\\]|\\.)*)"', fn_body):
+            self.assertNotIn('errno', m.group(1))
+        # Validation function remains intact
+        self.assertIn('dm_account_nick_valid(', launcher_m)
+
     def test_info_plist_matches_project_yml(self):
         import re, build_app
         yml_lines = (REPO / 'dm/ios/project.yml').read_text(encoding='utf-8').splitlines()
