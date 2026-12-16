@@ -888,6 +888,185 @@ class DoctorAndGui(unittest.TestCase):
         ))
         self.assertIsNone(gui.parse_capture_ipa('[RED] unrelated failure'))
 
+    def test_gui_log_pump_batching_and_cap(self):
+        import importlib.util, queue
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_pump_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_pump_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        self.assertEqual(gui.MAX_LOG_LINES, 2000)
+        self.assertEqual(gui.PUMP_MAX_ITEMS, 500)
+
+        class FakeText:
+            def __init__(self):
+                self.state = 'disabled'
+                self.text = ''
+                self.configure_states = []
+                self.insert_calls = []
+                self.delete_calls = []
+                self.see_calls = []
+
+            def configure(self, **kw):
+                if 'state' in kw:
+                    self.state = kw['state']
+                    self.configure_states.append(self.state)
+
+            def insert(self, index, text, tag=None):
+                assert self.state == 'normal', 'insert called while disabled'
+                assert index == 'end'
+                self.text += text
+                self.insert_calls.append((text, tag))
+
+            def index(self, spec_str):
+                assert spec_str == 'end-1c'
+                parts = self.text.split('\n')
+                return f'{len(parts)}.{len(parts[-1])}'
+
+            def delete(self, start, end):
+                assert self.state == 'normal', 'delete called while disabled'
+                self.delete_calls.append((start, end))
+                if start == '1.0' and end == 'end':
+                    self.text = ''
+                elif start == '1.0' and end.endswith('.0'):
+                    drop = int(end.split('.')[0]) - 1
+                    self.text = '\n'.join(self.text.split('\n')[drop:])
+                else:
+                    raise AssertionError(f'unexpected delete({start!r}, {end!r})')
+
+            def see(self, index):
+                assert self.state == 'normal', 'see called while disabled'
+                self.see_calls.append(index)
+
+            def reset_counts(self):
+                self.configure_states.clear()
+                self.insert_calls.clear()
+                self.delete_calls.clear()
+                self.see_calls.clear()
+
+            def line_count(self):
+                parts = self.text.split('\n')
+                return len(parts) - (1 if parts[-1] == '' else 0)
+
+        class FakeBtn:
+            def set(self, *a, **kw): pass
+
+        def make_app():
+            app = gui.App.__new__(gui.App)
+            app.log = FakeText()
+            app.q = queue.Queue()
+            app.proc = object()
+            app.cap_info = None
+            app.warn = []
+            app.stages = []
+            app.n = 1
+            app.btn = FakeBtn()
+            app._log_buf = []
+            app._log_batching = False
+            app._after_calls = []
+            app.after = lambda ms, fn: app._after_calls.append((ms, fn))
+            return app
+
+        # 1. 1,000-line burst: bounded by PUMP_MAX_ITEMS, 1 see('end') and 1 normal/disabled pair per tick
+        app = make_app()
+        for i in range(1000):
+            app.q.put(('line', f'line {i}'))
+        app._pump()
+        self.assertEqual(app.q.qsize(), 500)
+        self.assertEqual(app.log.line_count(), 500)
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+        self.assertEqual(len(app.log.insert_calls), 1)
+        self.assertEqual(app._after_calls[-1][0], 16)
+
+        app.log.reset_counts()
+        app._pump()
+        self.assertEqual(app.q.qsize(), 0)
+        self.assertEqual(app.log.line_count(), 1000)
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+        self.assertEqual(len(app.log.insert_calls), 1)
+        self.assertEqual(app._after_calls[-1][0], 16)
+
+        # Empty tick does not touch self.log and reschedules at 80 ms
+        app.log.reset_counts()
+        app._pump()
+        self.assertEqual(app.log.see_calls, [])
+        self.assertEqual(app.log.configure_states, [])
+        self.assertEqual(app.log.insert_calls, [])
+        self.assertEqual(app._after_calls[-1][0], 80)
+
+        # 2. Tag boundaries preserved (adjacent equal tags coalesced, distinct tags kept separate)
+        app = make_app()
+        app.q.put(('line', 'plain 1'))
+        app.q.put(('line', 'plain 2'))
+        app.q.put(('line', '[RED] err 1'))
+        app.q.put(('line', 'Error: err 2'))
+        app.q.put(('ev', {'ev': 'stage_end', 'name': 'rewrite', 'elapsed': 3, 'summary': 'ok', 'ok': True, 'k': 1}))
+        app._pump()
+        self.assertEqual(app.log.insert_calls, [
+            ('plain 1\nplain 2\n', None),
+            ('[RED] err 1\nError: err 2\n', 'red'),
+            ('✓  rewrite', 'ok'),
+            ('   3 s · ok\n', 'dim'),
+        ])
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+
+        # 3. Line cap trims oldest lines to MAX_LOG_LINES while preserving self.warn and self.cap_info
+        app = make_app()
+        cap_line = (
+            '[RED] this game compiles shaders only at run time; capture them on your iPhone: '
+            '1) Sideload C:\\Games\\Demo\\Demo-capture.ipa and run until the title screen, wait a minute. '
+            '2) Copy "On My iPhone > Demo (capture) > gl_capture" to C:\\Games\\Demo. 3) Run the build again.'
+        )
+        app.q.put(('line', cap_line))
+        app.q.put(('line', 'Error: early warning'))
+        for i in range(2300):
+            app.q.put(('line', f'build line {i}'))
+        while not app.q.empty():
+            app._pump()
+        self.assertEqual(app.log.line_count(), gui.MAX_LOG_LINES)
+        kept = app.log.text.splitlines()
+        self.assertEqual(kept[0], 'build line 300')
+        self.assertEqual(kept[-1], 'build line 2299')
+        self.assertEqual(app.cap_info, (
+            r'C:\Games\Demo\Demo-capture.ipa',
+            'On My iPhone > Demo (capture) > gl_capture',
+            r'C:\Games\Demo',
+        ))
+        self.assertIn(cap_line, app.warn)
+        self.assertIn('Error: early warning', app.warn)
+
+        # 4. _clear_log clears buffered writes and _write outside _pump flushes immediately
+        app = make_app()
+        app._write('immediate\n', 'dim')
+        self.assertEqual(app.log.text, 'immediate\n')
+        self.assertEqual(app.log.state, 'disabled')
+        self.assertEqual(app.log.see_calls, ['end'])
+
+        app.log.reset_counts()
+        app._log_batching = True
+        app._write('buffered before clear\n', None)
+        self.assertEqual(app.log.insert_calls, [])
+        app._clear_log()
+        app._log_batching = False
+        app._flush_log()
+        self.assertEqual(app.log.text, '')
+        self.assertEqual(app.log.insert_calls, [])
+        self.assertEqual(app.log.state, 'disabled')
+
+        # 5. Exception during _pump still flushes buffered output and disables self.log
+        app = make_app()
+        app.q.put(('line', 'before boom'))
+        app.q.put(('ev', None))   # triggers AttributeError in _event
+        with self.assertRaises(AttributeError):
+            app._pump()
+        self.assertFalse(app._log_batching)
+        self.assertEqual(app.log.state, 'disabled')
+        self.assertEqual(app.log.text, 'before boom\n')
+
     def test_gui_palette_wcag_aa_contrast(self):
         import importlib.util
         from importlib.machinery import SourceFileLoader

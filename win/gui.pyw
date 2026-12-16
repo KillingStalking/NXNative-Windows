@@ -17,6 +17,8 @@ SETTINGS = STATE / 'settings.json'
 GAME_EXT = library.EXTENSIONS
 LANGUAGES = ('Auto', 'en-US', 'en-GB', 'ja', 'fr', 'de', 'es', 'it', 'nl', 'pt', 'ru', 'ko', 'zh-Hans', 'zh-Hant')
 PSO_TARGETS = ('Auto', '26.0', '27.0')
+MAX_LOG_LINES = 2000
+PUMP_MAX_ITEMS = 500
 
 # ---- theme: black and pink ----
 BG, CARD, FIELD, FIELD_HI, BORDER = '#09090c', '#131318', '#1b1b22', '#25252f', '#6c6c80'
@@ -369,6 +371,7 @@ class App(tk.Tk):
         self._doctor_win = None
         self._doctor_box = None
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
+        self._log_buf, self._log_batching = [], False
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
         self.after(500, self._tick)
@@ -1432,9 +1435,13 @@ class App(tk.Tk):
             self._write('Cancelled.\n', 'red')
 
     def _pump(self):
+        processed = 0
+        more = False
+        self._log_batching = True
         try:
-            while True:
+            while processed < PUMP_MAX_ITEMS:
                 kind, v = self.q.get_nowait()
+                processed += 1
                 if kind == 'ev': self._event(v)
                 elif kind == 'line':
                     if v.strip():
@@ -1457,8 +1464,13 @@ class App(tk.Tk):
                     toolchain._TOOL_CACHE.clear()
                     toolchain._VULKAN_CACHE = None
                     self._recheck_doctor()
+            else:
+                more = True
         except queue.Empty: pass
-        self.after(80, self._pump)
+        finally:
+            self._log_batching = False
+            self._flush_log()
+        self.after(16 if more else 80, self._pump)
 
     def _stage_text(self, k, name, step=''):
         nice = STAGE_NAMES.get(name, name[:1].upper() + name[1:])
@@ -1582,11 +1594,49 @@ class App(tk.Tk):
         if self.cap_info:
             self._reveal_in_folder(self.cap_info[0])
 
+    def _flush_log(self):
+        buf = getattr(self, '_log_buf', None)
+        if not buf: return
+        pending = buf[:]
+        buf.clear()
+        runs, parts, cur_tag = [], [], pending[0][1]
+        for text, tag in pending:
+            if tag == cur_tag:
+                parts.append(text)
+            else:
+                runs.append((''.join(parts), cur_tag))
+                parts, cur_tag = [text], tag
+        runs.append((''.join(parts), cur_tag))
+        self.log.configure(state='normal')
+        try:
+            for chunk, tag in runs:
+                self.log.insert('end', chunk, tag)
+            line_s, col_s = self.log.index('end-1c').split('.')
+            total_lines = int(line_s) - (1 if col_s == '0' else 0)
+            if total_lines > MAX_LOG_LINES:
+                self.log.delete('1.0', f'{total_lines - MAX_LOG_LINES + 1}.0')
+            self.log.see('end')
+        finally:
+            self.log.configure(state='disabled')
+
     def _write(self, text, tag=None):
-        self.log.configure(state='normal'); self.log.insert('end', text, tag); self.log.see('end'); self.log.configure(state='disabled')
+        if not text: return
+        buf = getattr(self, '_log_buf', None)
+        if buf is None:
+            self._log_buf = buf = []
+        buf.append((text, tag))
+        if not getattr(self, '_log_batching', False):
+            self._flush_log()
 
     def _clear_log(self):
-        self.log.configure(state='normal'); self.log.delete('1.0', 'end'); self.log.configure(state='disabled')
+        buf = getattr(self, '_log_buf', None)
+        if buf is not None:
+            buf.clear()
+        self.log.configure(state='normal')
+        try:
+            self.log.delete('1.0', 'end')
+        finally:
+            self.log.configure(state='disabled')
 
     def _close(self):
         if self.maintenance:
