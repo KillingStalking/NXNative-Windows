@@ -430,3 +430,103 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    def test_romfs_event_parsing_and_result_summary_formatting(self):
+        spec = importlib.util.spec_from_loader('gui_helpers_test', SourceFileLoader('gui_helpers_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+
+        self.assertIsNone(gui.parse_romfs_event({'ev': 'game', 'path': 'x'}))
+        self.assertIsNone(gui.parse_romfs_event({'ev': 'romfs', 'path': ''}))
+        parsed = gui.parse_romfs_event({'ev': 'romfs', 'path': r'C:\Games\0100F2C0115B6000_build\extract\v720896\RomFS.img', 'size': 17 * 2**30, 'bundle_id': 'org.nxnativewindows.0100F2C0115B6000'})
+        self.assertEqual(parsed, (r'C:\Games\0100F2C0115B6000_build\extract\v720896\RomFS.img', 17 * 2**30, 'org.nxnativewindows.0100F2C0115B6000'))
+
+        path_iml, hint_iml = gui.format_result_summary(
+            r'C:\Games\TotK.ipa', split=True, iml=True,
+            romfs_path=r'C:\Games\0100F2C0115B6000_build\extract\v720896\RomFS.img', romfs_size=17 * 2**30,
+        )
+        self.assertIn(r'C:\Games\TotK.ipa', path_iml)
+        self.assertIn('RomFS.img', path_iml)
+        self.assertIn('17.00 GB', path_iml)
+        self.assertIn('Impactor', hint_iml)
+        self.assertIn('AltStore Classic 2.2+', hint_iml)
+        self.assertIn('Sideloadly strips increased-memory-limit', hint_iml)
+        self.assertIn('Documents', hint_iml)
+        self.assertIn('romfs.img', hint_iml)
+
+        path_no_iml, hint_no_iml = gui.format_result_summary(
+            r'C:\Games\TotK.ipa', split=True, iml=False,
+            romfs_path=r'C:\Games\0100F2C0115B6000_build\extract\v720896\RomFS.mods.img', romfs_size=2 * 2**30,
+        )
+        self.assertIn('RomFS.mods.img', path_no_iml)
+        self.assertIn('rename it to romfs.img', hint_no_iml)
+        self.assertNotIn('Sideloadly strips', hint_no_iml)
+
+        single_path, single_hint = gui.format_result_summary(r'C:\Games\Game.ipa', split=False, iml=True)
+        self.assertEqual(single_path, r'C:\Games\Game.ipa')
+        self.assertIn('Impactor', single_hint)
+        self.assertIn('AltStore Classic 2.2+', single_hint)
+        self.assertIn('Sideloadly strips it', single_hint)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_split_romfs_event_and_open_button(self):
+        gui, app = self._make_gui_app()
+        ipa = self.root / 'TotK.ipa'
+        ipa.write_bytes(b'ipa')
+        romfs = self.root / '0100F2C0115B6000_build/extract/v720896/RomFS.img'
+        romfs.parent.mkdir(parents=True)
+        romfs.write_bytes(b'x' * (2 * 2**20))
+
+        # Split build with Increased Memory Limit On
+        app.current = library.selection([self.base], {'split': True, 'iml': True})
+        app.started = time.time()
+        app.stages, app.warn, app.cancelled = [], [], False
+        app.out_ipa, app.out_romfs, app.out_romfs_size = None, None, None
+        app.build_split, app.build_iml = True, True
+        app._event({'ev': 'romfs', 'path': str(romfs), 'size': romfs.stat().st_size, 'bundle_id': 'org.nxnativewindows.0100F2C0115B6000'})
+        app._event({'ev': 'say', 'msg': f'done: {ipa}'})
+        app._done(0)
+        app.update()
+
+        self.assertIn(str(ipa), app.res_path.cget('text'))
+        self.assertIn(str(romfs), app.res_path.cget('text'))
+        self.assertIn('Impactor', app.res_hint.cget('text'))
+        self.assertIn('AltStore Classic 2.2+', app.res_hint.cget('text'))
+        self.assertIn('Sideloadly strips increased-memory-limit', app.res_hint.cget('text'))
+        self.assertEqual(app.res_romfs_btn.winfo_manager(), 'pack')
+        with mock.patch.object(app, '_reveal_in_folder') as reveal:
+            app._open_romfs()
+            reveal.assert_called_once_with(str(romfs))
+
+        # Split build with Increased Memory Limit Off
+        app.current = library.selection([self.base], {'split': True, 'iml': False})
+        app.started = time.time()
+        app.stages, app.warn, app.cancelled = [], [], False
+        app.out_ipa, app.out_romfs, app.out_romfs_size = None, None, None
+        app.build_split, app.build_iml = True, False
+        app._event({'ev': 'romfs', 'path': str(romfs), 'size': romfs.stat().st_size, 'bundle_id': 'org.nxnativewindows.0100F2C0115B6000'})
+        app._event({'ev': 'say', 'msg': f'done: {ipa}'})
+        app._done(0)
+        app.update()
+        self.assertNotIn('Sideloadly strips', app.res_hint.cget('text'))
+        self.assertIn('romfs.img', app.res_hint.cget('text'))
+
+        # Subsequent single IPA build hides Open RomFS folder button
+        app.current = library.selection([self.base], {'split': False, 'iml': True})
+        app.started = time.time()
+        app.stages, app.warn, app.cancelled = [], [], False
+        app.out_ipa, app.out_romfs, app.out_romfs_size = None, None, None
+        app.build_split, app.build_iml = False, True
+        app._event({'ev': 'say', 'msg': f'done: {ipa}'})
+        app._done(0)
+        app.update()
+        self.assertEqual(app.res_romfs_btn.winfo_manager(), '')
+
+    def test_tutorial_uses_romfs_img_and_entitlement_safe_sideloaders(self):
+        tutorial = (WIN / 'TUTORIAL.md').read_text(encoding='utf-8')
+        self.assertNotIn('<GameName>-data', tutorial)
+        self.assertNotIn('Import ZIP', tutorial)
+        self.assertNotIn('Enable **Increased Memory Limit** in Sideloadly', tutorial)
+        self.assertIn('Impactor', tutorial)
+        self.assertIn('AltStore Classic', tutorial)
+        self.assertIn('Documents/romfs.img', tutorial)
+

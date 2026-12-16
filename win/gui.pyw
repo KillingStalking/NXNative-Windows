@@ -150,6 +150,44 @@ def parse_capture_ipa(msg):
     return ipa, (m2.group(1) if m2 else ''), (m2.group(2).strip() if m2 else '')
 
 
+def parse_romfs_event(ev):
+    """Extract (path, size, bundle_id) from a structured 'romfs' build event, or None."""
+    if not isinstance(ev, dict) or ev.get('ev') != 'romfs': return None
+    path = ev.get('path')
+    if not isinstance(path, str) or not path.strip(): return None
+    size = ev.get('size')
+    size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
+    bundle_id = ev.get('bundle_id') if isinstance(ev.get('bundle_id'), str) else ''
+    return path.strip(), size, bundle_id
+
+
+def format_result_summary(out_ipa, *, split=False, iml=True, romfs_path=None, romfs_size=None):
+    """Format (path_text, hint_text) for the GUI result card with split RomFS and entitlement guidance."""
+    is_split = bool(split or romfs_path)
+    if is_split:
+        if romfs_path:
+            size_note = f' ({human(romfs_size)})' if isinstance(romfs_size, int) and romfs_size > 0 else ''
+            path_text = f'IPA: {out_ipa}\nRomFS: {romfs_path}{size_note}'
+            name = romfs_path.replace('\\', '/').rsplit('/', 1)[-1]
+            if name.lower() != 'romfs.img':
+                copy_step = f"Then copy {name} into the app's Documents folder and rename it to romfs.img (Apple Devices > Files, or the iOS Files app)."
+            else:
+                copy_step = "Then copy RomFS.img into the app's Documents folder as romfs.img (Apple Devices > Files, or the iOS Files app)."
+        else:
+            path_text = f'IPA: {out_ipa}'
+            copy_step = "Then copy RomFS.img into the app's Documents folder as romfs.img (Apple Devices > Files, or the iOS Files app)."
+        if iml:
+            signer = 'Install the IPA with Impactor or AltStore Classic 2.2+ (Sideloadly strips increased-memory-limit and can cause ~3.3 GB crashes).'
+        else:
+            signer = 'Sign and install the IPA with Impactor, AltStore Classic 2.2+, or another sideloader.'
+        return path_text, f'{signer}\n{copy_step}'
+    if iml:
+        hint = 'Sign and install with Impactor or AltStore Classic 2.2+ to preserve increased-memory-limit (Sideloadly strips it).'
+    else:
+        hint = 'Sign and install the IPA on your iPhone or iPad (Impactor, AltStore Classic 2.2+, or another sideloader).'
+    return str(out_ipa), hint
+
+
 def mix(a, b, t): return '#%02x%02x%02x' % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 def human(n): return f'{n / 2**30:.2f} GB' if n >= 2**30 else f'{n / 2**20:.0f} MB'
 
@@ -256,7 +294,8 @@ class Choice(Surface):
         self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
         t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
         t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w'); t1.pack(fill='x')
-        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=290); t2.pack(fill='x')
+        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=240); t2.pack(fill='x')
+        t.bind('<Configure>', lambda e, s=t2: s.configure(wraplength=max(120, e.width)))
         for w in (self, b, self.mark, t, t1, t2):
             w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
@@ -369,6 +408,7 @@ class App(tk.Tk):
         self._doctor_win = None
         self._doctor_box = None
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
+        self.out_romfs, self.out_romfs_size, self.build_split, self.build_iml = None, None, None, None
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
         self.after(500, self._tick)
@@ -474,7 +514,7 @@ class App(tk.Tk):
         Ghost(top, 'Browse', self._pick_keys).pack(side='right')
         self.key_row = tk.Frame(self.c2.body, bg=CARD); self.key_row.pack(fill='x', pady=(14, 0))
 
-        # 3. package: one IPA, or a small app IPA plus a data folder
+        # 3. package: one IPA, or a small app IPA plus a separate RomFS.img
         self.c3 = Surface(wrap); self.c3.pack(fill='x', pady=(0, 16))
         top = tk.Frame(self.c3.body, bg=CARD); top.pack(fill='x')
         self._step(top, '3', 'Package', 'How the game reaches your iPhone or iPad')
@@ -482,15 +522,15 @@ class App(tk.Tk):
         tiles.columnconfigure(0, weight=1, uniform='t'); tiles.columnconfigure(1, weight=1, uniform='t')
         self.split = bool(self.s.get('split', False))
         self.tiles = [Choice(tiles, 'Single IPA', 'Everything in one file. Simplest to install.', lambda: self._set_split(False)),
-                      Choice(tiles, 'App + data folder', 'Small IPA that signs in seconds. Copy the data into the app once.', lambda: self._set_split(True))]
+                      Choice(tiles, 'App + RomFS.img', 'Small IPA that signs in seconds. Copy RomFS.img to Documents/romfs.img once.', lambda: self._set_split(True))]
         self.tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
-        # Increased Memory Limit: the app asks for it in its own signature; SideStore / SideInstaller keeps it when the App ID allows it
+        # Increased Memory Limit: embedded in the ad-hoc signature; requires a signer that preserves the entitlement
         tk.Label(self.c3.body, text='Increased Memory Limit', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(16, 0))
         tiles2 = tk.Frame(self.c3.body, bg=CARD); tiles2.pack(fill='x', pady=(8, 0))
         tiles2.columnconfigure(0, weight=1, uniform='t'); tiles2.columnconfigure(1, weight=1, uniform='t')
         self.iml = bool(self.s.get('iml', True))
-        self.iml_tiles = [Choice(tiles2, 'On', 'More memory for big games (TotK). Needs the capability on in SideStore / SideInstaller.', lambda: self._set_iml(True)),
-                          Choice(tiles2, 'Off', 'Plain app, no entitlement. For signers that refuse it.', lambda: self._set_iml(False))]
+        self.iml_tiles = [Choice(tiles2, 'On', 'More memory for big games (TotK). Requires a signer that preserves it (Impactor or AltStore Classic 2.2+; Sideloadly strips it).', lambda: self._set_iml(True)),
+                          Choice(tiles2, 'Off', 'Plain app, no entitlement. For signers that refuse or strip it.', lambda: self._set_iml(False))]
         self.iml_tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.iml_tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
         out = tk.Frame(self.c3.body, bg=CARD); out.pack(fill='x', pady=(12, 0))
         self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w'); self.out_lbl.pack(side='left')
@@ -512,12 +552,15 @@ class App(tk.Tk):
         # result
         self.result = Surface(wrap, fill=RES_BG, outline=RES_OUTLINE)
         rb = self.result.body; rb.configure(bg=RES_BG)
-        tk.Label(rb, text='✓', bg=RES_BG, fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        tk.Label(rb, text='✓', bg=RES_BG, fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', anchor='n', padx=(0, 12))
+        rbtns = tk.Frame(rb, bg=RES_BG); rbtns.pack(side='right', anchor='n', padx=(10, 0))
+        self.res_open_btn = Ghost(rbtns, 'Show in folder', self._open_out, bg=RES_BG); self.res_open_btn.pack(anchor='e')
+        self.res_romfs_btn = Ghost(rbtns, 'Open RomFS folder', self._open_romfs, bg=RES_BG)
         rt = tk.Frame(rb, bg=RES_BG); rt.pack(side='left', fill='x', expand=True)
         tk.Label(rt, text='Your IPA is ready', bg=RES_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
-        self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x')
-        Ghost(rb, 'Show in folder', self._open_out, bg=RES_BG).pack(side='right')
+        self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=420); self.res_path.pack(fill='x')
+        self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=420); self.res_hint.pack(fill='x', pady=(4, 0))
+        rt.bind('<Configure>', lambda e: (self.res_path.configure(wraplength=max(160, e.width)), self.res_hint.configure(wraplength=max(160, e.width))))
 
         # capture IPA result (runtime-compiled shaders)
         self.cap_card = Surface(wrap, fill=CAP_BG, outline=PINK)
@@ -540,7 +583,7 @@ class App(tk.Tk):
     def _intro(self):   # what a build uses when nothing is changed: the pipeline's own defaults
         self._write('NXNative for Windows\n', 'pink')
         for k, v in (('App name', "the game's own name"), ('Bundle ID', 'org.nxnativewindows.<title ID>'), ('Language', "the game's default (en-US when it has it)"),
-                     ('IPA', 'saved next to your game files'), ('Package', 'one IPA, or app + data folder (step 03)'), ('Memory', 'Increased Memory Limit asked for (step 03)'), ('Signing', 'ad-hoc; SideStore re-signs it when you install')):
+                     ('IPA', 'saved next to your game files'), ('Package', 'one IPA, or App + RomFS.img (step 03)'), ('Memory', 'Increased Memory Limit asked for (step 03)'), ('Signing', 'ad-hoc; Impactor or AltStore Classic 2.2+ preserves entitlements')):
             self._write(f'  {k:<10}', 'dim'); self._write(f'{v}\n')
         self._write('\nPick the game files and prod.keys above, then press Build IPA.\n', 'dim')
 
@@ -743,9 +786,9 @@ class App(tk.Tk):
             tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
         for i, tl in enumerate(self.tiles): tl.select(i == int(self.split))
         for i, tl in enumerate(self.iml_tiles): tl.select(i == int(not self.iml))
-        what = 'The IPA and its data folder are' if self.split else 'The IPA is'
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
-        else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
+        elif self.split: self.out_lbl.configure(text='IPA beside your game files; RomFS.img in <TitleID>_build'); self.out_reset.pack_forget()
+        else: self.out_lbl.configure(text='The IPA is saved next to your game files'); self.out_reset.pack_forget()
         if not self.proc and not self.staging:
             is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
             if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
@@ -961,7 +1004,7 @@ class App(tk.Tk):
             line(g['name'], TEXT, 12)
             line(g['title_id'] or 'Title ID available after build', MUTED, 9)
             opt = g['options']
-            line(('App + data' if opt['split'] else 'Single IPA') + '  ·  ' + opt['lang'], PINK_HI)
+            line(('App + RomFS.img' if opt['split'] else 'Single IPA') + '  ·  ' + opt['lang'], PINK_HI)
             count = len(g['files'])
             line(f'{count} {"file" if count == 1 else "files"} in {Path(g["files"][0]).parent}', MUTED, 9)
             if tab == 'History':
@@ -1365,6 +1408,8 @@ class App(tk.Tk):
         self._write(f'Game input  {folder}\n', 'dim')
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
         self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
+        self.out_romfs, self.out_romfs_size = None, None
+        self.build_split, self.build_iml = bool(snap['split']), bool(snap['iml'])
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         env['NXW_MODS_ENABLED'] = '1' if snap['mods_enabled'] else '0'
         env['NXW_ACHIEVEMENTS'] = '1' if snap['achievements'] else '0'
@@ -1470,6 +1515,10 @@ class App(tk.Tk):
             for field in ('name', 'title_id', 'version', 'build'):
                 if ev.get(field): self.current[field] = ev[field]
             if ev.get('icon'): self.current['cover'] = ev['icon']
+        elif e == 'romfs':
+            info = parse_romfs_event(ev)
+            if info:
+                self.out_romfs, self.out_romfs_size, _ = info
         elif e == 'stage':
             k, self.n = ev.get('k', 0), max(ev.get('n', 1), 1); self.k = k
             self.btn.set('running', self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
@@ -1525,14 +1574,22 @@ class App(tk.Tk):
             self.btn.set('done', 'Build again'); self.btn.frac = 0
             self.status.configure(text=f'Finished in {int(took) // 60}:{int(took) % 60:02d}' + (f'   ·   {len(self.warn)} warning(s), see details' if self.warn else ''),
                                   fg=MUTED)
-            data = Path(self.out_ipa).with_name(Path(self.out_ipa).stem + '-data')
-            if self.split and data.is_dir():
-                self.res_path.configure(text=f'{self.out_ipa}\n{data}')
-                self.res_hint.configure(text="Install the IPA with Sideloadly, then copy the data folder into the app's Documents\n(Apple Devices app > Files, or the Files app). README.txt inside it explains.")
+            split = self.split if self.build_split is None else self.build_split
+            iml = self.iml if self.build_iml is None else self.build_iml
+            path_text, hint_text = format_result_summary(
+                self.out_ipa, split=split, iml=iml,
+                romfs_path=self.out_romfs, romfs_size=self.out_romfs_size,
+            )
+            self.res_path.configure(text=path_text)
+            self.res_hint.configure(text=hint_text)
+            if self.out_romfs:
+                self.res_romfs_btn.pack(anchor='e', pady=(6, 0))
             else:
-                self.res_path.configure(text=self.out_ipa); self.res_hint.configure(text='Sign and install it with Sideloadly.')
+                self.res_romfs_btn.pack_forget()
             self.result.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nIPA ready  →  {self.out_ipa}\n', 'ok')
+            if self.out_romfs:
+                self._write(f'RomFS image  →  {self.out_romfs}\n', 'ok')
             self.after_idle(self._fit_all)
         elif status == 'Capture':
             cap_ipa, dev_dir, dst_dir = self.cap_info
@@ -1577,6 +1634,9 @@ class App(tk.Tk):
 
     def _open_out(self):
         self._reveal_in_folder(self.out_ipa)
+
+    def _open_romfs(self):
+        self._reveal_in_folder(self.out_romfs)
 
     def _open_capture(self):
         if self.cap_info:
