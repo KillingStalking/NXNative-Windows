@@ -74,7 +74,7 @@ def _discover_mods_dir(argv_rest):
                   '--app-name', '--bundle-id', '--romfs', '--platform', '--icon', '--fallback-icon',
                   '--mac-sign', '--team-id', '--xcode-workspace', '-l', '--language', '--work-dir',
                   '--env-file', '--gpu', '--glslc-play', '--nvn-runtime-python', '--program',
-                  '--profile-out', '--progress', '--acnh-speedfix', '--exefs-patches'}
+                  '--profile-out', '--progress', '--acnh-speedfix', '--exefs-patches', '--mods-list'}
     pos = []
     for a in argv_rest:
         if skip_next: skip_next = False; continue
@@ -162,11 +162,28 @@ def _prepare_auto_sdk_cuts(repo, exe_dir, out_json, log=print):
         return None
 
 
-def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_json, log=print):
+def _parse_mods_selection(raw=None, log=print):
+    """Parse NXW_MODS_LIST JSON array into an ordered list of enabled mod IDs, or None when unset."""
+    if raw is None:
+        raw = os.environ.get('NXW_MODS_LIST')
+    if raw is None or raw == '':
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        log(f'[RED] ignoring invalid NXW_MODS_LIST: {e}')
+        return None
+    if not isinstance(data, list):
+        log('[RED] ignoring invalid NXW_MODS_LIST: expected a JSON array')
+        return None
+    return [str(x) for x in data]
+
+
+def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_json, log=print, selected_mods=None):
     """Convert .ips / .pchtxt mods into NXW_MOD_CUTS JSON ({extend, new}) without overriding registered profile cuts."""
     if not mods_dir: return None
     import mods as mods_mod
-    patch_fs, _ = mods_mod.find(mods_dir)
+    patch_fs, _ = mods_mod.find(mods_dir, selected=selected_mods)
     if not patch_fs: return None
     registered = _registered_cuts_from_files(existing_patch_files)
     by_bid = mods_mod.cuts_for(patch_fs, exe_dir, mod_names, registered=registered, log=log)
@@ -181,7 +198,7 @@ def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_js
     return out_json
 
 
-def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=None, mods_dir=None):
+def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=None, mods_dir=None, selected_mods=None):
     """Install all Windows/Linux monkey-patches on the loaded scripts/build_ipa_from_nsp.py module."""
     import doctor
     BuildError = up.BuildError
@@ -227,7 +244,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         prev_mod = os.environ.get('NXW_MOD_CUTS')
         prev_sdk = os.environ.get('NXW_AUTO_SDK_CUTS')
         try:
-            mod_json = _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_pf, tmp_dir / 'mod_cuts.json', log=up.say)
+            mod_json = _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_pf, tmp_dir / 'mod_cuts.json', log=up.say, selected_mods=selected_mods)
             if mod_json:
                 env2['NXW_MOD_CUTS'] = str(mod_json)
                 os.environ['NXW_MOD_CUTS'] = str(mod_json)
@@ -255,7 +272,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         if not mods_dir:
             return source
         import mods as mods_mod
-        _, romfs_dirs = mods_mod.find(mods_dir)
+        _, romfs_dirs = mods_mod.find(mods_dir, selected=selected_mods)
         if not romfs_dirs:
             return source
         if up.rfs.is_image(source):
@@ -378,6 +395,7 @@ def main():
               '  --entitlements       embed Increased Memory Limit entitlement via ad-hoc Mach-O signature (default)\n'
               '  --no-entitlements    leave executable unsigned without entitlements\n'
               '  --mods DIR           Switch-style mods folder (exefs/*.ips|*.pchtxt and romfs/...; auto-detected if mods/ sits beside game files)\n'
+              '  --mods-list JSON     ordered JSON list of enabled mod IDs inside the mods folder (later mods win RomFS conflicts)\n'
               '  --pso-ios-min VER    override iOS deployment target for offline Metal 4 pipeline archives (e.g. 26.0)\n'
               '  --clean-obj          clear the shared compiled object cache (win/build/obj) before building\n'
               '  (Use --romfs separate for a small IPA + separate Documents/romfs.img)\n')
@@ -392,6 +410,10 @@ def main():
             try: os.environ['NXW_MODS_DIR'] = next(it)
             except StopIteration: sys.exit('--mods requires a directory path')
         elif a.startswith('--mods='): os.environ['NXW_MODS_DIR'] = a.split('=', 1)[1]
+        elif a == '--mods-list':
+            try: os.environ['NXW_MODS_LIST'] = next(it)
+            except StopIteration: sys.exit('--mods-list requires a JSON array of mod IDs')
+        elif a.startswith('--mods-list='): os.environ['NXW_MODS_LIST'] = a.split('=', 1)[1]
         elif a == '--pso-ios-min':
             try: os.environ['DM_PSO_IOS_MIN'] = next(it)
             except StopIteration: sys.exit('--pso-ios-min requires a version (e.g. 26.0)')
@@ -457,12 +479,13 @@ def main():
             print(f'{exe.name} verified')
         return 0
     mods_dir = _discover_mods_dir(rest)
+    selected_mods = _parse_mods_selection(log=up.say)
     if mods_dir:
         import mods as mods_mod
-        pfs, rds, mnames = mods_mod.summarize(mods_dir)
+        pfs, rds, mnames = mods_mod.summarize(mods_dir, selected=selected_mods)
         if pfs or rds:
             up.say(f'mods: found {", ".join(mnames)} ({len(pfs)} code patch file(s), {len(rds)} RomFS folder(s)) in {mods_dir}')
-    install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir)
+    install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir, selected_mods=selected_mods)
 
     sys.argv[0] = str(REPO / 'scripts/build_ipa_from_nsp.py')
     return up.cli(sys.argv[1:])

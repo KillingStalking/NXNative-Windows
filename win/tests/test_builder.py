@@ -430,3 +430,98 @@ class Builder(unittest.TestCase):
             time.sleep(.05)
             app.update()
 
+    def test_mods_selection_persistence_and_queue_isolation(self):
+        game_a = self.lib.remember(library.selection([self.base], {
+            'mods_selected': ['mod_b', 'mod_a'],
+            'mods_order': ['mod_b', 'mod_c', 'mod_a'],
+        }))
+        self.lib.enqueue(game_a)
+        # Mutate game_a's options after enqueuing; queued snapshot must stay isolated
+        game_a['options']['mods_selected'].append('mod_c')
+        game_a['options']['mods_order'].reverse()
+        self.lib.save()
+
+        reloaded = library.Library(self.path)
+        self.assertEqual(reloaded.queue[0]['options']['mods_selected'], ['mod_b', 'mod_a'])
+        self.assertEqual(reloaded.queue[0]['options']['mods_order'], ['mod_b', 'mod_c', 'mod_a'])
+        self.assertEqual(reloaded.games[game_a['id']]['options']['mods_selected'], ['mod_b', 'mod_a', 'mod_c'])
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_mod_manager_dialog_and_queue_forwarding(self):
+        gui, app = self._make_gui_app()
+        game1_dir = self.root / 'game1'; game1_dir.mkdir()
+        game2_dir = self.root / 'game2'; game2_dir.mkdir()
+        nup1 = game1_dir / 'GameOne [0100000000001000].nup'; nup1.write_bytes(b'g1')
+        nup2 = game2_dir / 'GameTwo [0100000000002000].nup'; nup2.write_bytes(b'g2')
+
+        # Build dir with synthetic 0x50-byte NSO header for game1
+        match_bid = '11223344556677881122334455667788'
+        bad_bid = 'ffeeddccbbaa9988ffeeddccbbaa9988'
+        build1 = game1_dir / '0100000000001000_build'
+        exefs1 = build1 / 'extract/v0/ExeFS'; exefs1.mkdir(parents=True)
+        hdr = bytearray(0x50); hdr[0:4] = b'NSO0'; hdr[0x40:0x50] = bytes.fromhex(match_bid)
+        (exefs1 / 'main').write_bytes(bytes(hdr))
+
+        mods1 = game1_dir / 'mods'
+        (mods1 / '01_fps/exefs').mkdir(parents=True)
+        (mods1 / '01_fps/exefs/fps.pchtxt').write_text(f'@nsobid-{match_bid}\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+        (mods1 / '02_old/exefs').mkdir(parents=True)
+        (mods1 / '02_old/exefs' / f'{bad_bid}.ips').write_bytes(b'PATCHEOF')
+        (mods1 / '03_tex/romfs/data').mkdir(parents=True)
+        (mods1 / '03_tex/romfs/data/a.bin').write_bytes(b'tex')
+
+        mods2 = game2_dir / 'mods'
+        (mods2 / 'mod_x/romfs').mkdir(parents=True)
+        (mods2 / 'mod_x/romfs/x.bin').write_bytes(b'x')
+        (mods2 / 'mod_y/romfs').mkdir(parents=True)
+        (mods2 / 'mod_y/romfs/y.bin').write_bytes(b'y')
+
+        app.files = [str(nup1)]
+        app._remember()
+        app._refresh()
+        self.assertIn('3 of 3 mods enabled', app.mods_lbl.cget('text'))
+
+        win = app._manage_mods()
+        self.assertEqual([r['id'] for r in win._rows], ['01_fps', '02_old', '03_tex'])
+        self.assertEqual([r['status'] for r in win._rows], ['Matched', 'Mismatched', '—'])
+        # Disable mismatched mod and move 03_tex before 01_fps
+        win._rows[1]['var'].set(False)
+        win._move(2, -1)
+        win._move(1, -1)
+        win._save()
+        app.update()
+
+        self.assertEqual(app.mods_order, ['03_tex', '01_fps', '02_old'])
+        self.assertEqual(app.mods_selected, ['03_tex', '01_fps'])
+        self.assertIn('2 of 3 mods enabled', app.mods_lbl.cget('text'))
+        self.assertEqual(app.library.games[library.key([str(nup1)])]['options']['mods_selected'], ['03_tex', '01_fps'])
+        app._remember(enqueue=True)
+
+        # Queue game2 with a different mod selection
+        app._new_game()
+        app.files = [str(nup2)]
+        app.mods_selected = ['mod_y']
+        app.mods_order = ['mod_y', 'mod_x']
+        app._remember(enqueue=True)
+
+        launched = []
+        def fake_popen(cmd, **kwargs):
+            launched.append((cmd, kwargs['env']))
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: game.ipa'))]
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen):
+            app.running_queue = True
+            app._next()
+            deadline = time.monotonic() + 5
+            while len(launched) < 2 and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(json.loads(launched[0][1]['NXW_MODS_LIST']), ['03_tex', '01_fps'])
+        self.assertEqual(json.loads(launched[1][1]['NXW_MODS_LIST']), ['mod_y'])
+        self.assertIn('--mods-list', launched[0][0])
+        self.assertIn('--mods-list', launched[1][0])
+
