@@ -300,14 +300,23 @@ def cut_entries(lib_dir, bases, computes=()):
     return found
 
 
-def script(lib_dir, bases, computes=(), constants_map=None):
+def sparse_off_constants(cmap):
+    """Copy of cmap with dm_sparse_off specialized to False (or cmap unchanged if already False/absent)."""
+    if cmap.get('dm_sparse_off') == (abi.SPARSE_OFF_FC, True):
+        return dict(cmap, dm_sparse_off=(abi.SPARSE_OFF_FC, False))
+    return cmap
+
+
+def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=None):
     """A Metal 4 pipelines script (metal4-pipelines-script(5), the .mtl4-json format metal-tt reads) with one render pipeline descriptor per base, and one compute pipeline descriptor per
     compute pipeline (library, entry) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers).
     A function that declares constants is named through its specialization by constants_map (default HOST_CONSTANTS; a pair with other constants is not among the bases: plan), from a
-    library of its own when it is not its library's first function (needs_cut)"""
+    library of its own when it is not its library's first function (needs_cut). Items in sparse_off_false (('b', base) or ('c', compute)) specialize dm_sparse_off = False instead."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
+    cmap_sp = sparse_off_constants(cmap)
+    has_sp_toggle = cmap_sp is not cmap
     libs, fns, specs, declared, pipes = {}, {}, {}, {}, []
-    def fd(lib, entry):
+    def fd(lib, entry, use_sparse_false=False):
         if lib not in declared:
             try: declared[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
@@ -317,16 +326,25 @@ def script(lib_dir, bases, computes=(), constants_map=None):
         label = f'{lib}.{entry}'
         if label not in fns: fns[label] = {'label': label, 'library': f'lib:{source}', 'name': entry}
         if not cs: return f'fnd:{label}'
-        if label not in specs:
-            specs[label] = {'label': f'{label}.host', 'function_descriptor': f'fnd:{label}',
-                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool' if isinstance(v, bool) else 'ConstantUInt', 'value': {'data': v}}
-                                                for i, v in sorted(cmap[c] for c in cs if c in cmap)]}
-        return f'fnd:{label}.host'
-    for vl, ve, fl, fe in bases:
-        pipes.append({'vertex_function_descriptor': fd(vl, ve), 'fragment_function_descriptor': fd(fl, fe),
+        sp = use_sparse_false and has_sp_toggle and 'dm_sparse_off' in cs
+        skey = (label, sp)
+        slabel = f'{label}.host.sp' if sp else f'{label}.host'
+        use_cmap = cmap_sp if sp else cmap
+        if skey not in specs:
+            specs[skey] = {'label': slabel, 'function_descriptor': f'fnd:{label}',
+                           'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool' if isinstance(v, bool) else 'ConstantUInt', 'value': {'data': v}}
+                                               for i, v in sorted(use_cmap[c] for c in cs if c in use_cmap)]}
+        return f'fnd:{slabel}'
+    for b in bases:
+        vl, ve, fl, fe = b
+        sp = bool(sparse_off_false and ('b', b) in sparse_off_false)
+        pipes.append({'vertex_function_descriptor': fd(vl, ve, sp), 'fragment_function_descriptor': fd(fl, fe, sp),
                       'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
     descriptors = {'render_pipeline_descriptors': pipes}
-    if computes: descriptors['compute_pipeline_descriptors'] = [{'compute_function_descriptor': fd(lib, entry)} for lib, entry in computes]   # none: the script of bases alone, as before
+    if computes:
+        descriptors['compute_pipeline_descriptors'] = [
+            {'compute_function_descriptor': fd(lib, entry, bool(sparse_off_false and ('c', (lib, entry)) in sparse_off_false))}
+            for lib, entry in computes]   # none: the script of bases alone, as before
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
     return {'libraries': list(libs.values()), 'function_descriptors': functions_, 'pipeline_descriptors': descriptors}
@@ -339,6 +357,91 @@ def write_script(path, configuration):
         with part.open('w', encoding='utf-8', newline='\n') as out: json.dump(configuration, out, indent=1)
         if not path.is_file() or not filecmp.cmp(path, part, shallow=False): os.replace(part, path)
     finally: part.unlink(missing_ok=True)
+
+
+_ARCH_VD_EMPTY = struct.pack('<Q', 1) + struct.pack('<6Q', 0, 0, 0, 0, 1, 1) * 31
+_ARCH_R_FIXED = struct.pack('<10Q', 1, 0, 0, 1, 1, 0, 0, 0, 0, 0) + struct.pack('<9Q', 263, 16, 2, 19, 19, 5, 19, 19, 5) * 8 + struct.pack('<2Q', 0, 0)
+_ARCH_C_FIXED = struct.pack('<9Q', 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+
+def _akb_u(h, v): h.update(struct.pack('<Q', v & 0xFFFFFFFFFFFFFFFF))
+
+
+def _akb_s(h, s):
+    b = (s or '').encode('utf-8')
+    h.update(struct.pack('<Q', len(b)))
+    if b: h.update(b)
+
+
+def _akb_fn3(h, lib_tag, entry, consts):
+    if consts:
+        _akb_u(h, 3); _akb_u(h, len(consts))
+        for idx, val in consts:
+            _akb_u(h, idx)
+            if isinstance(val, bool): _akb_u(h, 1); _akb_u(h, 1 if val else 0)
+            else: _akb_u(h, 3); _akb_u(h, val & 0xFFFFFFFF)
+        _akb_s(h, '')
+    _akb_u(h, 1); _akb_s(h, lib_tag); _akb_s(h, entry)
+
+
+def _lib_tag_cache(lib_dir, names):
+    """Map library stem -> host lib_tag_bytes digest (first 16 bytes of SHA-256 in lowercase hex) of the original <lib>.metallib bytes."""
+    def one(name):
+        h = hashlib.sha256()
+        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
+            while chunk := f.read(1 << 20): h.update(chunk)
+        return h.hexdigest()[:32]
+    uniq = sorted(set(names))
+    if not uniq: return {}
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return dict(zip(uniq, pool.map(one, uniq)))
+
+
+def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, declared=None, sparse_off_false=None):
+    """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy).
+    Items in sparse_off_false (('b', base) or ('c', compute)) are hashed with dm_sparse_off = False to match the archived fallback descriptor."""
+    cmap = HOST_CONSTANTS if constants_map is None else constants_map
+    cmap_sp = sparse_off_constants(cmap)
+    if tags is None:
+        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes])
+    if declared is None: declared = {}
+    def fn_consts(lib, entry, use_sparse_false=False):
+        if lib not in declared:
+            try: declared[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
+            except (OSError, ValueError): declared[lib] = {}
+        use_cmap = cmap_sp if use_sparse_false else cmap
+        return sorted(use_cmap[c] for c in declared[lib].get(entry, ()) if c in use_cmap)
+    out = []
+    for b in bases:
+        vl, ve, fl, fe = b
+        sp = bool(sparse_off_false and ('b', b) in sparse_off_false)
+        h = hashlib.sha256()
+        _akb_u(h, ord('R'))
+        _akb_fn3(h, tags[vl], ve, fn_consts(vl, ve, sp))
+        _akb_fn3(h, tags[fl], fe, fn_consts(fl, fe, sp))
+        h.update(_ARCH_VD_EMPTY); h.update(_ARCH_R_FIXED)
+        v = struct.unpack('<Q', h.digest()[:8])[0]
+        out.append(v or 1)
+    for c in computes:
+        cl, ce = c
+        sp = bool(sparse_off_false and ('c', c) in sparse_off_false)
+        h = hashlib.sha256()
+        _akb_u(h, ord('C'))
+        _akb_fn3(h, tags[cl], ce, fn_consts(cl, ce, sp))
+        h.update(_ARCH_C_FIXED)
+        v = struct.unpack('<Q', h.digest()[:8])[0]
+        out.append(v or 1)
+    return out
+
+
+def write_keys3(path, keys):
+    """Write a complete DMPSOIX3 .keys index beside a bundled archive file, keeping its mtime when unchanged."""
+    data = b'DMPSOIX3' + struct.pack(f'<II{len(keys)}Q', 1, len(keys), *keys)
+    try:
+        if path.read_bytes() == data: return
+    except OSError: pass
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_bytes(data); os.replace(tmp, path)
 
 
 def write_changed(path, text):
@@ -384,6 +487,7 @@ def run_reused(work, key, out, archs, most=0):
         if not key or not isinstance(last, dict) or last.get('key') != key or last.get('outputs') != outputs(out, work, archs): return None
         files = {arch: published_parts(out, work, arch, most) for arch in archs}
         if any(k is None for k in last['outputs']['keys'].values()) or not all(files.values()): return None
+        if not all(f.with_suffix('.keys').is_file() for flist in files.values() for f in flist): return None
         return [f'pso_offline: {arch}: reused ({files_note(files[arch])}), the library and the lists as at the last run' for arch in archs]
     except (OSError, KeyError, TypeError, AttributeError): return None
 
@@ -477,21 +581,58 @@ def pair_of(base):   # a base's pair as the pair lists name it: its libraries ar
     return base[0].rsplit('_', 1)[0], base[2].rsplit('_', 1)[0]
 
 
+SPARSE_FALLBACK_TAG = '# sparse-fallback-v1'
+
+
 def failed_file(work, arch): return Path(work) / f'failed.{arch}.tsv'
+
+
+def sparse_fallback_file(work, arch): return Path(work) / f'sparse_fallback.{arch}.tsv'
 
 
 def read_failed(work, arch):
     """The pipelines a compile left out (compile_isolating), kept beside its key so that a reused archive still names them: ([base], [compute pipeline])"""
     f = failed_file(work, arch); bases, computes = [], []
-    for row in (ln.split('\t') for ln in f.read_text().splitlines()) if f.is_file() else ():
+    if not f.is_file(): return bases, computes
+    for ln in f.read_text().splitlines():
+        if not ln or ln.startswith('#'): continue
+        row = ln.split('\t')
         (bases if row[0] == 'base' else computes).append(tuple(row[1:]))
     return bases, computes
 
 
+def failed_needs_sparse_retry(work, arch):
+    """True when a cached batch/archive failed before dm_sparse_off fallback existed and should be retried once without invalidating clean cached batches."""
+    f = failed_file(work, arch)
+    if not f.is_file(): return False
+    lines = f.read_text().splitlines()
+    return bool(lines) and lines[0] != SPARSE_FALLBACK_TAG
+
+
 def write_failed(work, arch, bases, computes):
     f = failed_file(work, arch)
-    if bases or computes: f.write_text(''.join('\t'.join(('base', *b)) + '\n' for b in bases) + ''.join('\t'.join(('compute', *c)) + '\n' for c in computes))
+    if bases or computes:
+        f.write_text(SPARSE_FALLBACK_TAG + '\n' + ''.join('\t'.join(('base', *b)) + '\n' for b in bases) + ''.join('\t'.join(('compute', *c)) + '\n' for c in computes))
     else: f.unlink(missing_ok=True)
+
+
+def read_sparse_fallback(work, arch):
+    """The pipelines compiled with dm_sparse_off = False after a dm_sparse_off = True compiler crash: set of ('b', base) / ('c', compute)."""
+    f = sparse_fallback_file(work, arch); items = set()
+    if not f.is_file(): return items
+    for ln in f.read_text().splitlines():
+        if not ln or ln.startswith('#'): continue
+        row = ln.split('\t')
+        if row[0] == 'base' and len(row) == 5: items.add(('b', tuple(row[1:])))
+        elif row[0] == 'compute' and len(row) == 3: items.add(('c', tuple(row[1:])))
+    return items
+
+
+def write_sparse_fallback(work, arch, items):
+    f = sparse_fallback_file(work, arch)
+    if not items: f.unlink(missing_ok=True); return
+    rows = sorted(('base', *x) if k == 'b' else ('compute', *x) for k, x in items)
+    f.write_text(''.join('\t'.join(r) + '\n' for r in rows))
 
 
 def _base_fns(b): return ((b[0], b[1]), (b[2], b[3]))
@@ -523,37 +664,74 @@ def pack_pieces(pieces, dst, work, arch, platform):
         raise IsolateFailed(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
 
 
-def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, osmin, known_bad=None, ever_clean=None):
+def _item_fns(item):
+    kind, x = item
+    return _base_fns(x) if kind == 'b' else (x,)
+
+
+def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, osmin, known_bad=None, ever_clean=None, sparse_fallbacks=None, sparse_bad_fns=None):
     """compile_archive on the bases and compute pipelines; when metal-tt fails with room on the volume, the pipelines it cannot compile are found and left out, and the rest
     compiled. → (bases left out, compute pipelines left out), with their reason printed as each is isolated. One pipeline the GPU compiler stops on ends the whole run (PRAGMATA's pixel
     shader c4ac3ca598cea32e, or its Apple9 g15/g16 RAGreedy SplitEditor crashes), which cost the app its archive. Found by halving: batch libraries are staged
     once, each clean half's archive is kept and merged with metal-pack instead of recompiling clean pipelines, and bases referencing a function that failed alone earlier (within the same
-    batch or in an earlier batch, known_bad) are verified alone before compiling further subtrees so repeated shaders skip redundant crashes and bisections. A single pipeline is tried
-    alone before it is named, and a run in which nothing compiles, a failure does not repeat alone, or too many pipelines fail (_fail_limits) is the tool's failure and stops as before"""
+    batch or in an earlier batch, known_bad) are verified alone before compiling further subtrees so repeated shaders skip redundant crashes and bisections. When a single isolated
+    pipeline fails under dm_sparse_off = true, retry it once with dm_sparse_off = false (semantically identical on non-sparse draws; works around Apple LLVM RegisterCoalescer crashes,
+    GitHub issue #4112) and merge the recovered piece into the archive, recording recovered items in sparse_fallbacks and their sparse-declaring functions in sparse_bad_fns. A single
+    pipeline is tried alone before it is named, and a run in which nothing compiles, a failure does not repeat alone, or too many pipelines fail (_fail_limits) is the tool's failure
+    and stops as before"""
     cmap = host_constants(platform, osmin)
+    can_sparse_fb = cmap.get('dm_sparse_off') == (abi.SPARSE_OFF_FC, True)
     iso_dir = Path(work) / f'isolate.{arch}'
     shutil.rmtree(iso_dir, ignore_errors=True)
     real_dir = real_libraries(lib_dir, bases, work, computes)
+    declared_cache = {}
+    def fn_has_sparse(lib, entry):
+        if lib not in declared_cache:
+            try: declared_cache[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
+            except (OSError, ValueError): declared_cache[lib] = {}
+        return 'dm_sparse_off' in declared_cache[lib].get(entry, ())
+    def item_has_sparse(item):
+        return can_sparse_fb and any(fn_has_sparse(lib, entry) for lib, entry in _item_fns(item))
+    items = [('b', b) for b in bases] + [('c', c) for c in computes]
+    fallback_items = set()
+    if sparse_bad_fns and can_sparse_fb:
+        for it in items:
+            if any(fn in sparse_bad_fns for fn in _item_fns(it)) and item_has_sparse(it):
+                fallback_items.add(it)
     piece_n = [0]
-    def run(items):
-        write_script(js, script(real_dir, [x for k, x in items if k == 'b'], [x for k, x in items if k == 'c'], cmap))
-        try: compile_archive(js, part, work, arch, platform, osmin, len(items)); return None
+    def item_desc(item):
+        kind, x = item
+        return f'the base of {" + ".join(pair_of(x))} ({x[0]}.{x[1]}, {x[2]}.{x[3]})' if kind == 'b' else f'the compute pipeline of {x[0]}.{x[1]}'
+    def run(sub, extra_sparse=None):
+        sp = fallback_items if not extra_sparse else (fallback_items | extra_sparse)
+        sb, sc = [x for k, x in sub if k == 'b'], [x for k, x in sub if k == 'c']
+        cfg = script(real_dir, sb, sc, cmap, sparse_off_false=sp) if sp else script(real_dir, sb, sc, cmap)
+        write_script(js, cfg)
+        try: compile_archive(js, part, work, arch, platform, osmin, len(sub)); return None
         except CompileFailed as e: return str(e)
+    def recover(item, why):
+        if item in fallback_items or not item_has_sparse(item): return why
+        why2 = run([item], extra_sparse={item})
+        if why2 is not None: return why2
+        fallback_items.add(item)
+        if sparse_bad_fns is not None:
+            ec = ever_clean if ever_clean is not None else set()
+            sparse_bad_fns.update(fn for fn in _item_fns(item) if fn_has_sparse(*fn) and fn not in ec)
+        print(f'pso_offline: {arch}: compiled {item_desc(item)} with dm_sparse_off=false after compiler failure ({compiler_line(why)})', flush=True)
+        return None
     def save_piece():
         iso_dir.mkdir(parents=True, exist_ok=True)
         dst = iso_dir / f'{piece_n[0]:05d}.mtl4a'; piece_n[0] += 1
         os.replace(part, dst)
         return dst
     def report_bad(item, why):
-        kind, x = item
-        what = f'the base of {" + ".join(pair_of(x))} ({x[0]}.{x[1]}, {x[2]}.{x[3]})' if kind == 'b' else f'the compute pipeline of {x[0]}.{x[1]}'
-        print(f'[RED] pso_offline: {arch}: metal-tt cannot compile {what} ({compiler_line(why)}): left out of the archive, the device builds it', flush=True)
-    items = [('b', b) for b in bases] + [('c', c) for c in computes]
+        print(f'[RED] pso_offline: {arch}: metal-tt cannot compile {item_desc(item)} ({compiler_line(why)}): left out of the archive, the device builds it', flush=True)
     try:
         bad = isolate(
             items, run,
             on_start=lambda n: print(f'pso_offline: {arch}: metal-tt failed on {n} pipelines, isolating ...', flush=True),
             on_bad=report_bad,
+            recover=recover,
             save_piece=save_piece,
             merge_pieces=lambda ps: pack_pieces(ps, part, work, arch, platform),
             item_fns=lambda it: _base_fns(it[1]) if it[0] == 'b' else (),
@@ -564,10 +742,14 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
     finally:
         shutil.rmtree(iso_dir, ignore_errors=True)
         clear_real_libraries(work)
+    bad_items = {it for it, _ in bad}
     bad_bases = [x for (k, x), _ in bad if k == 'b']
     bad_computes = [x for (k, x), _ in bad if k == 'c']
+    if sparse_fallbacks is not None:
+        sparse_fallbacks.update(it for it in fallback_items if it not in bad_items)
     if known_bad is not None and ever_clean is not None:
-        _record_batch_outcome(bases, bad_bases, known_bad, ever_clean)
+        clean_bases = [b for b in bases if ('b', b) not in bad_items and ('b', b) not in fallback_items]
+        _record_batch_outcome(clean_bases + bad_bases, bad_bases, known_bad, ever_clean)
     return bad_bases, bad_computes
 
 
@@ -587,22 +769,33 @@ def _fail_limits(count, max_failed=None, max_total=None):
     return mf, mt
 
 
-def isolate(items, run, *, on_start=None, on_bad=None, save_piece=None, merge_pieces=None, max_failed=None, max_total=None, item_fns=None, known_bad=None, ever_clean=None):
+def isolate(items, run, *, on_start=None, on_bad=None, recover=None, save_piece=None, merge_pieces=None, max_failed=None, max_total=None, item_fns=None, known_bad=None, ever_clean=None):
     """The items run(items) cannot compile, [(item, why)], found by halving; run returns None when its items compiled, else why not. A half that compiles is clean, so the other holds
-    a failure; a single item is tried alone before it is named. When save_piece and merge_pieces are given, each clean half's archive is kept and merged at the end instead of recompiling
-    all clean items; otherwise the last run is of every item but those. When item_fns is given, functions seen only in failed items are tracked in known_bad (excluding ever_clean) both
-    across and within a group so later items referencing them are pre-tested alone instead of repeating crashes and bisections. Raises IsolateFailed, its text saying why, when the
-    failure does not repeat on one item alone, when more than max_failed bisected or max_total total items fail, or when nothing compiles (metal-tt itself, not a pipeline)"""
+    a failure; a single item is tried alone before it is named. When recover(item, why) is given, a single failing item is offered to recover before being recorded bad; returning None
+    means recover compiled that item (leaving its output ready for save_piece when merge_pieces is used). When save_piece and merge_pieces are given, each clean half's archive is kept
+    and merged at the end instead of recompiling all clean items; otherwise the last run is of every item but those. When item_fns is given, functions seen only in failed items are
+    tracked in known_bad (excluding ever_clean) both across and within a group so later items referencing them are pre-tested alone instead of repeating crashes and bisections. Raises
+    IsolateFailed, its text saying why, when the failure does not repeat on one item alone, when more than max_failed bisected or max_total total items fail, or when nothing compiles
+    (metal-tt itself, not a pipeline)"""
     mf, mt = _fail_limits(len(items), max_failed, max_total)
     kb = known_bad if known_bad is not None else set()
     ec = ever_clean if ever_clean is not None else set()
     bad, bisect_bad = [], [0]
+    pieces, compiled, recovered = [], [False], [0]
 
     def mark_clean(indices):
         if not item_fns: return
         fns = {fn for i in indices for fn in item_fns(items[i])}
         ec.update(fns)
         kb.difference_update(fns)
+
+    def try_recover(i, why):
+        if not recover or recover(items[i], why) is not None:
+            return False
+        compiled[0] = True
+        recovered[0] += 1
+        if save_piece: pieces.append(save_piece())
+        return True
 
     def record_bad(i, why, *, from_known=False, lead=None):
         bad.append((i, why))
@@ -627,7 +820,7 @@ def isolate(items, run, *, on_start=None, on_bad=None, save_piece=None, merge_pi
                     kept.append(i)
                     ec.update(fns)
                     kb.difference_update(fns)
-                else:
+                elif not try_recover(i, why):
                     record_bad(i, why, from_known=True, lead=lead)
             else:
                 kept.append(i)
@@ -635,14 +828,31 @@ def isolate(items, run, *, on_start=None, on_bad=None, save_piece=None, merge_pi
 
     remaining = pretest(list(range(len(items))))
     if not remaining:
+        if compiled[0]:
+            if merge_pieces: merge_pieces(pieces)
+            elif recovered[0]:
+                out = {i for i, _ in bad}
+                again = run([x for i, x in enumerate(items) if i not in out])
+                if again is not None: raise IsolateFailed(again)
+            return [(items[i], why) for i, why in bad]
         raise IsolateFailed(bad[0][1] if bad else '[RED] pso_offline: metal-tt failed: no pipeline to compile')
     first = run([items[i] for i in remaining])
     if first is None:
         mark_clean(remaining)
+        if pieces:
+            if save_piece: pieces.append(save_piece())
+            if merge_pieces: merge_pieces(pieces)
+        elif not merge_pieces and recovered[0]:
+            out = {i for i, _ in bad}
+            again = run([x for i, x in enumerate(items) if i not in out])
+            if again is not None: raise IsolateFailed(again)
         return [(items[i], why) for i, why in bad]
-    if len(remaining) == 1: raise IsolateFailed(first)
+    if len(remaining) == 1:
+        if try_recover(remaining[0], first):
+            if merge_pieces: merge_pieces(pieces)
+            return [(items[i], why) for i, why in bad]
+        raise IsolateFailed(first)
     if on_start: on_start(len(remaining))
-    pieces, compiled = [], [False]
 
     def keep(indices):
         compiled[0] = True
@@ -654,7 +864,8 @@ def isolate(items, run, *, on_start=None, on_bad=None, save_piece=None, merge_pi
             if not tested:
                 why = run([items[sub[0]]])
                 if why is None: raise IsolateFailed(first + '\n[RED] pso_offline: the failure does not repeat on one pipeline alone')
-            record_bad(sub[0], why, from_known=False, lead=first)
+            if not try_recover(sub[0], why):
+                record_bad(sub[0], why, from_known=False, lead=first)
             return
         mid = len(sub) // 2
         left_sub, right_sub = sub[:mid], sub[mid:]
@@ -669,7 +880,7 @@ def isolate(items, run, *, on_start=None, on_bad=None, save_piece=None, merge_pi
             known = bool(item_fns and kb and any(fn in kb for fn in item_fns(items[i])))
             right = run([items[i]])
             if right is None: keep(right_sub)
-            else: record_bad(i, right, from_known=known, lead=first)
+            elif not try_recover(i, right): record_bad(i, right, from_known=known, lead=first)
             return
         right_cand = pretest(right_sub, lead=first)
         if not right_cand: return
@@ -776,22 +987,27 @@ def real_libraries(lib_dir, bases, work, computes=()):
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, digests=None):
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, digests=None, sparse_bad_fns=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
-    js = work / 'bases.mtl4-json'; write_script(js, configuration)
+    js = work / 'bases.mtl4-json'
     key = archive_key(configuration, library_digest(lib_dir, bases, computes, digests=digests), arch, platform, osmin, toolchain)
     del configuration
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
-    if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key: return dst, True
+    if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch):
+        return dst, True
     kf.unlink(missing_ok=True)
     run_work = scratch.sub(f'batch-{arch}-{work.name}', space_needed(len(bases) + len(computes))) if scratch else None
     try:
         cdir = run_work or work
         cjs = cdir / 'bases.mtl4-json' if run_work else js
         part = cdir / f'{arch}.mtl4a.partial'
-        write_failed(work, arch, *compile_isolating(lib_dir, bases, computes, cjs, part, cdir, arch, platform, osmin, known_bad=known_bad, ever_clean=ever_clean))
+        sparse_fb = set()
+        fb, fc = compile_isolating(lib_dir, bases, computes, cjs, part, cdir, arch, platform, osmin,
+                                   known_bad=known_bad, ever_clean=ever_clean, sparse_fallbacks=sparse_fb, sparse_bad_fns=sparse_bad_fns)
+        write_failed(work, arch, fb, fc)
+        write_sparse_fallback(work, arch, sparse_fb)
         publish(part, dst); kf.write_text(key + '\n')
     finally:
         if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
@@ -916,9 +1132,9 @@ def files_note(files):   # '820 MB', or '16012 MB in 4 files'
     return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, digests=None):
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, digests=None, sparse_fallbacks=None):
     """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
-    (failed_bases, failed_computes, partials) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
+    (failed_bases, failed_computes, partials, chunk_items) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
     This bounds input count, not memory: a single pipeline can still exceed Apple's compiler resources.
     On M2, merged archives passed archive-only lookups of two synthetic pipelines and all 32,864 Odyssey bases.
@@ -930,16 +1146,31 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         digests = {}
         library_digest(lib_dir, bases, computes, digests=digests)
     failed = ([], [])   # what the groups left out (compile_isolating), returned
-    known_bad, ever_clean = set(), set()   # functions that failed alone in earlier base batches (not seen clean): pre-tested alone in later base batches
+    known_bad, ever_clean, sparse_bad_fns = set(), set(), set()   # cross-batch failure and dm_sparse_off fallback tracking for base batches
+    sparse_fb_all, fb_lock = set(), threading.Lock()
     for old in [*(work / f'batches.{arch}').glob('[0-9]*'), *(work / f'batches.{arch}').glob('c[0-9]*')]:   # the groups of a longer list than this one
         if old.name not in names: shutil.rmtree(old)
     def one(index, name, group, cgroup):
         print(f'pso_offline: {arch}: batch {index}/{total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache', flush=True)
-        kb, ec = (known_bad, ever_clean) if group else (None, None)
-        piece, reused = compile_batch(lib_dir, group, work / f'batches.{arch}' / name, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, digests=digests)
+        kb, ec, sbf = (known_bad, ever_clean, sparse_bad_fns) if group else (None, None, None)
+        bdir = work / f'batches.{arch}' / name
+        piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, digests=digests, sparse_bad_fns=sbf)
         print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
-        fb, fc = read_failed(work / f'batches.{arch}' / name, arch); failed[0].extend(fb); failed[1].extend(fc)
-        if reused and group: _record_batch_outcome(group, fb, known_bad, ever_clean)
+        fb, fc = read_failed(bdir, arch)
+        sfb = read_sparse_fallback(bdir, arch)
+        with fb_lock:
+            failed[0].extend(fb); failed[1].extend(fc)
+            sparse_fb_all.update(sfb)
+        if reused and group:
+            sfb_bases = {x for k, x in sfb if k == 'b'}
+            _record_batch_outcome([b for b in group if b not in sfb_bases], fb, known_bad, ever_clean)
+            if sfb_bases:
+                for b in sfb_bases:
+                    for lib, entry in _base_fns(b):
+                        if (lib, entry) in ever_clean: continue
+                        try: cs = constants(romfs.Path(lib_dir) / f'{lib}.metallib').get(entry, ())
+                        except (OSError, ValueError): cs = ()
+                        if 'dm_sparse_off' in cs: sparse_bad_fns.add((lib, entry))
         return piece
     base_groups, compute_groups = [(i, g) for i, g in enumerate(groups, 1) if g[1]], [(i, g) for i, g in enumerate(groups, 1) if not g[1]]
     pieces = [one(i, *g) for i, g in base_groups]
@@ -948,7 +1179,17 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool:   # a failed group stops the build once the others under way have finished (their pieces stay cached)
         futures = [pool.submit(one, i, *g) for i, g in compute_groups]
         pieces += [f.result() for f in futures]
-    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in base_groups + compute_groups], part_pipelines)
+    if sparse_fallbacks is not None: sparse_fallbacks.update(sparse_fb_all)
+    all_groups = base_groups + compute_groups
+    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in all_groups], part_pipelines)
+    failed_b, failed_c = set(failed[0]), set(failed[1])
+    chunk_items, pos = [], 0
+    for chunk in chunks:
+        c_bases, c_computes = [], []
+        for _, (_, gb, gc) in all_groups[pos:pos + len(chunk)]:
+            c_bases.extend(b for b in gb if b not in failed_b)
+            c_computes.extend(c for c in gc if c not in failed_c)
+        chunk_items.append((c_bases, c_computes)); pos += len(chunk)
     outs = [part] if len(chunks) == 1 else [part.with_name(part_name(arch, n, len(chunks)) + '.partial') for n in range(1, len(chunks) + 1)]
     for p in outs: p.unlink(missing_ok=True)
     need, free = max(2 << 30, sum(p.stat().st_size for p in pieces)), vol_space.free_bytes(work)
@@ -986,14 +1227,14 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     except BaseException:
         for p in outs: p.unlink(missing_ok=True)
         raise
-    return (*failed, outs)
+    return (*failed, outs, chunk_items)
 
 
 # The prewarm lists' pipelines (--prewarm-host): the R rows' bases, which have a vertex layout, and the M rows' native task / mesh pipelines (metal-tt takes a mesh pipeline descriptor
 # as it takes a render one; pso_offline.py's own plan leaves the mesh pairs out, as they have no base). The pair archive above holds neither, so a device built every listed one
 # itself at its first start's prepare step, and kept it in its own archive, which it refuses after an OS update (iPhone 17, iOS 27.2.1: 121 files "not usable"). A base with a vertex
 # layout depends on the descriptor pso_desc makes from a row's pipeline key and the shader's reflection, which only the host knows, so the host exports them without compiling any
-# pipeline (nvn_mtl.m mtl_pso_prebuild_tool with DM_PSO_PREBUILD=export): it writes prewarm_export.json (the descriptors in manifest order with each pipeline's arch_key and library
+# pipeline (nvn_mtl.m mtl_pso_prebuild_tool with DM_PSO_PREBUILD=export): it writes prewarm_export.json (the descriptors grouped by shader pair with each pipeline's arch_key and library
 # SHA-256 digests) and prewarm.tsv in seconds. pso_offline.py then splits those descriptors into sequential batches of --batch-size, caches each batch by content hash (descriptor JSON,
 # referenced library SHA-256s, arch, platform, os_min, toolchain), compiles only missing or changed batches with metal-tt (for both macOS and iOS), and writes an exact DMPSOIX2 .keys
 # index of only the pipelines that compiled beside each <arch>-prewarm-<NN>.mtl4a. A host rebuild that does not change descriptors re-exports in seconds and compiles 0 batches;
@@ -1135,6 +1376,41 @@ def script_libraries(scripts, lib_dir, real):
     return real
 
 
+def _prewarm_sparse_fallback(config, desc):
+    """If desc references any specialized function descriptor setting dm_sparse_off (abi.SPARSE_OFF_FC) = True, return (fb_desc, extra_sfns) with it flipped to False; else None."""
+    sfns = config.get('function_descriptors', {}).get('specialized_function_descriptors') or []
+    by_label = {s['label']: s for s in sfns}
+    fb_desc, extra_sfns, changed = dict(desc), [], False
+    for fld in PIPELINE_FN_FIELDS:
+        ref = desc.get(fld)
+        if not ref or not ref.startswith('fnd:'): continue
+        label = ref[4:]
+        sd = by_label.get(label)
+        if not sd: continue
+        cvs, hit = [], False
+        for cv in sd.get('constant_values', ()):
+            if (cv.get('id_type') == 'FunctionConstantIndex' and (cv.get('id') or {}).get('data') == abi.SPARSE_OFF_FC and
+                    cv.get('value_type') == 'ConstantBool' and (cv.get('value') or {}).get('data') is True):
+                cvs.append({**cv, 'value': {'data': False}})
+                hit = True
+            else:
+                cvs.append(cv)
+        if not hit: continue
+        sp_label = f'{label}.sp'
+        extra_sfns.append({**sd, 'label': sp_label, 'constant_values': cvs})
+        fb_desc[fld] = f'fnd:{sp_label}'
+        changed = True
+    return (fb_desc, extra_sfns) if changed else None
+
+
+def _script_with_extra_sfns(config, extra_sfns, pd):
+    fds = dict(config.get('function_descriptors', {}))
+    existing = list(fds.get('specialized_function_descriptors') or ())
+    seen = {s['label'] for s in existing}
+    fds['specialized_function_descriptors'] = existing + [s for s in extra_sfns if s['label'] not in seen]
+    return dict(config, function_descriptors=fds, pipeline_descriptors=pd)
+
+
 def compile_script(config, dst, work, arch, platform, osmin, batch_size):
     """A pipelines script (its libraries' paths real) into the archive dst, in groups of at most batch_size pipelines (0: one) merged with metal-pack, as compile_batches bounds the bases;
     a pipeline metal-tt cannot compile is left out (isolate). → [(kind, its descriptor, why)] left out. Raises PrewarmFailed (nothing published)"""
@@ -1150,6 +1426,16 @@ def compile_script(config, dst, work, arch, platform, osmin, batch_size):
             write_script(js, dict(config, pipeline_descriptors=pd))
             try: compile_archive(js, part, gdir, arch, platform, osmin, len(sub)); return None
             except CompileFailed as e: return str(e)
+        def recover(item, why, js=js, part=part, gdir=gdir):
+            k, d = item
+            fb = _prewarm_sparse_fallback(config, d)
+            if not fb: return why
+            fb_desc, extra_sfns = fb
+            write_script(js, _script_with_extra_sfns(config, extra_sfns, {k: [fb_desc]}))
+            try: compile_archive(js, part, gdir, arch, platform, osmin, 1)
+            except CompileFailed as e: return str(e)
+            print(f'pso_offline: {arch}: compiled a pipeline ({k}) with dm_sparse_off=false after compiler failure ({compiler_line(why)})', flush=True)
+            return None
         iso_dir, piece_n = gdir / 'iso', [0]
         def save_piece(iso_dir=iso_dir, piece_n=piece_n, part=part):
             iso_dir.mkdir(parents=True, exist_ok=True)
@@ -1160,6 +1446,7 @@ def compile_script(config, dst, work, arch, platform, osmin, batch_size):
             bad += [(k, d, why) for (k, d), why in isolate(
                 items[start:start + size], run,
                 on_start=lambda n: print(f'pso_offline: {arch}: metal-tt failed on {n} pipelines, isolating ...', flush=True),
+                recover=recover,
                 save_piece=save_piece,
                 merge_pieces=lambda ps, part=part, gdir=gdir: pack_pieces(ps, part, gdir, arch, platform),
             )]
@@ -1179,10 +1466,49 @@ def compile_script(config, dst, work, arch, platform, osmin, batch_size):
     return bad
 
 
-def write_keys_file(path, keys, complete):
-    """Write a host archive index (<file>.keys: DMPSOIX2, complete and count as uint32, then uint64 keys) atomically"""
-    path = Path(path); part = path.with_name(path.name + '.partial')
-    data = b'DMPSOIX2' + struct.pack('<II', 1 if complete else 0, len(keys)) + b''.join(struct.pack('<Q', k) for k in keys)
+def prewarm_positions(entries):
+    """The Metal script groups descriptors by kind. A cached omission keeps its position within that kind even when the host interleaves kinds differently."""
+    counts = {}
+    for e in entries:
+        kind = e['kind']; i = counts.get(kind, 0); counts[kind] = i + 1
+        yield i, e
+
+
+def prewarm_omissions(path):
+    """An older nonempty .failed file only names kinds or predates dm_sparse_off fallback. Recompile that batch once to learn exact omissions or recover fallback pipelines."""
+    if not path.is_file(): return None
+    lines = path.read_text().splitlines()
+    if lines and lines[0] != SPARSE_FALLBACK_TAG:
+        return None
+    rows = []
+    for line in lines:
+        if not line or line.startswith('#'): continue
+        fields = line.split('\t', 2)
+        if len(fields) != 3 or not fields[0].isdigit(): return None
+        rows.append((int(fields[0]), fields[1], fields[2]))
+    return rows
+
+
+def prewarm_sparse_fallbacks(path):
+    """Cached prewarm pipelines in a batch that compiled with dm_sparse_off = False: set of (pos_within_kind, kind)."""
+    if not path.is_file(): return set()
+    rows = set()
+    for line in path.read_text().splitlines():
+        if not line or line.startswith('#'): continue
+        fields = line.split('\t', 1)
+        if len(fields) == 2 and fields[0].isdigit(): rows.add((int(fields[0]), fields[1]))
+    return rows
+
+
+def update_prewarm_keys(path, entries):
+    """Host lookup keys can change independently of the Metal script. Keep an unchanged index in place for the app packers."""
+    keys = [key for e in entries if (key := int(e.get('key') or '0', 16))]
+    if not keys:
+        path.unlink(missing_ok=True)
+        return
+    data = b'DMPSOIX2' + struct.pack(f'<II{len(keys)}Q', len(keys) == len(entries), len(keys), *keys)
+    if path.is_file() and path.read_bytes() == data: return
+    part = path.with_name(path.name + '.partial')
     part.write_bytes(data); os.replace(part, path)
 
 
@@ -1216,18 +1542,45 @@ def prewarm_batch_key(config, arch, platform, osmin, toolchain):
     canon = dict(config, libraries=[{'label': lib['label'].upper(), 'path': lib['label'].upper() + '.metallib'} for lib in config['libraries']])
     inputs = {'format': 1, 'config': canon, 'arch': arch, 'platform': platform, 'os_min': osmin, 'toolchain': toolchain}
     h = hashlib.sha256(b'prewarm-batch-1')
-    for chunk in json.JSONEncoder(sort_keys=True, separators=(',', ':')).iterencode(inputs): h.update(chunk.encode())
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'))
+    if sum(map(len, config['pipeline_descriptors'].values())) <= BATCH:
+        h.update(encoder.encode(inputs).encode())
+    else:   # --batch-size 0 can put a whole game in one script
+        for chunk in encoder.iterencode(inputs): h.update(chunk.encode())
     return h.hexdigest()
 
 
-def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch, platform, osmin, lib_dir):
-    """Compile one bounded prewarm batch with metal-tt (isolating any pipeline metal-tt refuses) and write its archive, exact .keys index of only the compiled pipelines, and .failed list"""
+def prewarm_batches(entries, size, out, archs, pw):
+    """Keep intact full batches. The host groups rows by shader pair, so even an append can insert a pipeline near the start.
+    The work folder keeps the indexes even after a failed export or a build without prewarm clears the published files. Only prewarm_batch_key authorizes reuse."""
+    pending = {int(e['key'], 16): e for e in entries if e.get('key')}
+    if len(pending) != len(entries) or size > len(entries):
+        return [entries[i:i + size] for i in range(0, len(entries), size)]
+    batches = []
+    header = b'DMPSOIX2' + struct.pack('<II', 1, size)
+    # Also take the published indexes of builds from before the work folder kept them in batch order.
+    for arch in archs:
+        for folder, pattern in ((pw / arch, 'batch-*.keys'), (out, f'{arch}-prewarm-*.keys')):
+            if len(pending) < size: break
+            for path in sorted(folder.glob(pattern), key=lambda p: (len(p.name), p.name)):
+                try: data = path.read_bytes()
+                except OSError: continue
+                if len(data) != 16 + 8 * size or not data.startswith(header): continue
+                keys = struct.unpack_from(f'<{size}Q', data, 16)
+                if len(set(keys)) == size and all(k in pending for k in keys):
+                    batches.append([pending.pop(k) for k in keys])
+    tail = list(pending.values())
+    return batches + [tail[i:i + size] for i in range(0, len(tail), size)]
+
+
+def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib_dir, sparse_out=None):
+    """Compile one bounded prewarm batch with metal-tt (isolating any pipeline metal-tt refuses, retrying dm_sparse_off = true failures with false) and return its omissions"""
     work = Path(work); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
     try:
         js_in = work / 'batch.mtl4-json'; write_script(js_in, config)
         script_libraries([js_in], lib_dir, work / 'libraries')
         resolved = json.loads(js_in.read_text())
-        items = [(i, e['kind'], e['desc']) for i, e in enumerate(entries)]
+        items = [(i, e['kind'], e['desc']) for i, e in prewarm_positions(entries)]
         js_run, part = work / 'run.mtl4-json', work / f'{arch}.mtl4a'
         def run(sub):
             pd = {}
@@ -1235,6 +1588,17 @@ def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch
             write_script(js_run, dict(resolved, pipeline_descriptors=pd))
             try: compile_archive(js_run, part, work, arch, platform, osmin, len(sub)); return None
             except CompileFailed as e: return str(e)
+        def recover(item, why):
+            pos, kind, desc = item
+            fb = _prewarm_sparse_fallback(resolved, desc)
+            if not fb: return why
+            fb_desc, extra_sfns = fb
+            write_script(js_run, _script_with_extra_sfns(resolved, extra_sfns, {kind: [fb_desc]}))
+            try: compile_archive(js_run, part, work, arch, platform, osmin, 1)
+            except CompileFailed as e: return str(e)
+            if sparse_out is not None: sparse_out.add((pos, kind))
+            print(f'pso_offline: prewarm: {arch}: compiled a pipeline ({kind}) with dm_sparse_off=false after compiler failure ({compiler_line(why)})', flush=True)
+            return None
         iso_dir, piece_n = work / 'iso', [0]
         def save_piece():
             iso_dir.mkdir(parents=True, exist_ok=True)
@@ -1245,19 +1609,13 @@ def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch
             bad = isolate(
                 items, run,
                 on_start=lambda n: print(f'pso_offline: prewarm: {arch}: metal-tt failed on {n} pipelines, isolating ...', flush=True),
+                recover=recover,
                 save_piece=save_piece,
                 merge_pieces=lambda ps: pack_pieces(ps, part, work, arch, platform),
             )
         except IsolateFailed as e: raise PrewarmFailed(str(e)[-2000:]) from e
-        bad_idx = {i for (i, _, _), _ in bad}
-        kept_keys = [int(e['key'], 16) if e.get('key') else 0 for i, e in enumerate(entries) if i not in bad_idx]
-        complete = bool(kept_keys) and all(k != 0 for k in kept_keys)
-        non_zero = [k for k in kept_keys if k != 0]
         publish(part, dst)
-        if non_zero: write_keys_file(keys_dst, non_zero, complete)
-        else: Path(keys_dst).unlink(missing_ok=True)
-        Path(failed_dst).write_text(''.join(f'{k}\t{compiler_line(why)}\n' for (_, k, _), why in bad))
-        return [(k, d, why) for (_, k, d), why in bad]
+        return [(i, kind, compiler_line(why)) for (i, kind, _), why in bad]
     except (LookupError, OSError, ValueError) as e:
         raise PrewarmFailed(str(e)) from e
     finally:
@@ -1276,7 +1634,7 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
     lfns_by_label = {fn['label']: fn for fn in fds.get('library_function_descriptors', [])}
     sfns_by_label = {fn['label']: fn for fn in fds.get('specialized_function_descriptors', [])}
     size = batch_size or len(entries)
-    batches = [entries[i:i + size] for i in range(0, len(entries), size)]
+    batches = prewarm_batches(entries, size, out, archs, pw)
     batch_cfgs = [prewarm_batch_script(libs_by_label, lfns_by_label, sfns_by_label, b) for b in batches]
     total = len(batches)
     files, failed, publish = {}, [], {}
@@ -1286,29 +1644,50 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
         for bi, (batch, cfg) in enumerate(zip(batches, batch_cfgs), 1):
             bkey = prewarm_batch_key(cfg, arch, platform, osmin, toolchain)
             stem = bkey[:24]; used_stems.add(stem)
-            cache, ckeys, cfailed, ckf = arch_dir / f'{stem}.mtl4a', arch_dir / f'{stem}.keys', arch_dir / f'{stem}.failed', arch_dir / f'{stem}.key'
+            cache, cfailed, csparse, ckf = arch_dir / f'{stem}.mtl4a', arch_dir / f'{stem}.failed', arch_dir / f'{stem}.sparse', arch_dir / f'{stem}.key'
+            omitted, sparse_fb = None, set()
             if cache.is_file() and cache.stat().st_size and ckf.is_file() and ckf.read_text().strip() == bkey:
+                omitted = prewarm_omissions(cfailed)
+                if omitted is not None: sparse_fb = prewarm_sparse_fallbacks(csparse)
+            if omitted is not None:
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: ready (reused)', flush=True)
             else:
-                ckf.unlink(missing_ok=True); cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
+                ckf.unlink(missing_ok=True); cache.unlink(missing_ok=True); cfailed.unlink(missing_ok=True); csparse.unlink(missing_ok=True)
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: {len(batch)} pipelines, compiling ...', flush=True); t0 = time.time()
                 try:
                     bwork = (scratch.sub(f'prewarm-{arch}-{stem}', space_needed(len(batch))) if scratch else None) or (arch_dir / f'{stem}.work')
-                    bad = compile_prewarm_batch(cfg, batch, cache, ckeys, cfailed, bwork, arch, platform, osmin, lib_dir)
+                    omitted = compile_prewarm_batch(cfg, batch, cache, bwork, arch, platform, osmin, lib_dir, sparse_out=sparse_fb)
                 except PrewarmFailed as e:
-                    cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
+                    cache.unlink(missing_ok=True); cfailed.unlink(missing_ok=True); csparse.unlink(missing_ok=True)
                     if platform != 'macos' or len(archs) == 1: raise
                     print(f'[RED] pso_offline: prewarm: {arch}: batch {bi}/{total} failed ({e}); that GPU builds those pipelines on its first start', flush=True)
                     arch_ok = False; break
+                cfailed.write_text((SPARSE_FALLBACK_TAG + '\n' if omitted else '') + ''.join(f'{i}\t{kind}\t{why}\n' for i, kind, why in omitted))
+                if sparse_fb: csparse.write_text(''.join(f'{i}\t{kind}\n' for i, kind in sorted(sparse_fb)))
+                else: csparse.unlink(missing_ok=True)
                 ckf.write_text(bkey + '\n')
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: ready (compiled, {cache.stat().st_size / 2**20:.0f} MB in {time.time() - t0:.0f} s'
-                      + (f', {len(bad)} left out' if bad else '') + ')', flush=True)
-            omitted = cfailed.read_text().splitlines() if cfailed.is_file() else []
+                      + (f', {len(omitted)} left out' if omitted else '')
+                      + (f', {len(sparse_fb)} dm_sparse_off=false' if sparse_fb else '') + ')', flush=True)
+            # Two groups may share a Metal binary but have different host keys.
+            ckeys = arch_dir / f'batch-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)
+            update_prewarm_keys(ckeys, batch)
+            if omitted or sparse_fb:   # retain the full group for the next build, publish only the actual compiled descriptors' keys
+                skipped = {(i, kind) for i, kind, _ in omitted}
+                ckeys = arch_dir / f'kept-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)
+                kept = []
+                for i, e in prewarm_positions(batch):
+                    if (i, e['kind']) in skipped: continue
+                    if (i, e['kind']) in sparse_fb:
+                        kept.append(dict(e, key=e.get('sparse_fallback_key') or ''))
+                    else:
+                        kept.append(e)
+                update_prewarm_keys(ckeys, kept)
             name = f'{arch}-prewarm-{bi - 1:02d}'
             arch_publish[f'{name}.mtl4a'] = cache
             if ckeys.is_file(): arch_publish[f'{name}.keys'] = ckeys
             arch_files.append(out / f'{name}.mtl4a')
-            arch_failed += [(arch, f'prewarm-{bi - 1:02d}', *row.split('\t', 1)) for row in omitted]
+            arch_failed += [(arch, f'prewarm-{bi - 1:02d}', kind, why) for _, kind, why in omitted]
         if arch_ok:
             publish.update(arch_publish); files[arch] = arch_files; failed += arch_failed
             for p in arch_dir.iterdir():
@@ -1440,7 +1819,8 @@ def build(a, lib_dir, out, work, scratch):
     computes, cleft = plan_compute(lib_dir, chain, shaders)
     work.mkdir(parents=True, exist_ok=True); out.mkdir(parents=True, exist_ok=True)
     js = work / 'bases.mtl4-json'   # metal-tt takes the format from the extension: .mtl4-json is Metal 4's (.mtlp-json is the Metal 3 format)
-    configuration = script(lib_dir, bases, computes, host_constants(a.platform, osmin))
+    cmap = host_constants(a.platform, osmin)
+    configuration = script(lib_dir, bases, computes, cmap)
     write_script(js, configuration)
     st = stamp(chain, zero, text)
     print(f'pso_offline: {len(pairs)} pairs: {len(bases)} bases, {len(rest)} left to the device (function constants), left out as the host leaves them: '
@@ -1459,36 +1839,50 @@ def build(a, lib_dir, out, work, scratch):
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
+    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes]) if archs else {}
+    declared_cache = {}
     published = {}   # each architecture's archive files
     for arch, key in keys.items():
         dst, kf = out / part_name(arch, 1), work / f'key.{arch}'
         files = published_parts(out, work, arch, a.part_pipelines, legacy_pipelines=len(bases) + len(computes))
-        if files and kf.is_file() and kf.read_text().strip() == key:
-            if not parts_record(work, arch).is_file():
-                parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
-            published[arch] = files
-            print(f'pso_offline: {arch}: reused ({files_note(files)})')
-            fb, fc = read_failed(work, arch); failed_bases += fb; failed_computes += fc; continue
+        if files and kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch):
+            fb, fc = read_failed(work, arch)
+            sparse_fb = read_sparse_fallback(work, arch)
+            if len(files) == 1 and not files[0].with_suffix('.keys').is_file():
+                fb_set, fc_set = set(fb), set(fc)
+                write_keys3(files[0].with_suffix('.keys'), bundle_keys3(lib_dir, [b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set], cmap, lib_tags, declared_cache, sparse_off_false=sparse_fb or None))
+            if all(f.with_suffix('.keys').is_file() for f in files):
+                if not parts_record(work, arch).is_file():
+                    parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
+                published[arch] = files
+                print(f'pso_offline: {arch}: reused ({files_note(files)})')
+                failed_bases += fb; failed_computes += fc; continue
         kf.unlink(missing_ok=True); parts_record(work, arch).unlink(missing_ok=True)
-        for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]: f.unlink(missing_ok=True)
+        for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]:
+            f.unlink(missing_ok=True); f.with_suffix('.keys').unlink(missing_ok=True)
         part = work / f'{arch}.mtl4a.partial'
         for f in [part, *work.glob(f'{arch}-part-*.mtl4a.partial')]: f.unlink(missing_ok=True)
         t1 = time.time(); print(f'pso_offline: {arch}: metal-tt, {len(bases)} bases, {len(computes)} compute pipelines (minutes) ...', flush=True)
         run_work = None
+        sparse_fb = set()
         try:
             if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-                fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, digests=lib_digests)
+                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, digests=lib_digests, sparse_fallbacks=sparse_fb)
             else:
                 run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
                 cdir = run_work or work
                 cjs = cdir / 'bases.mtl4-json' if run_work else js
                 cpart = cdir / f'{arch}.mtl4a.partial'
-                fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin)
+                fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin, sparse_fallbacks=sparse_fb)
                 partials = [cpart]
-            write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
+                fb_set, fc_set = set(fb), set(fc)
+                chunk_items = [([b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set])]
+            write_failed(work, arch, fb, fc); write_sparse_fallback(work, arch, sparse_fb); failed_bases += fb; failed_computes += fc
             total = len(partials)
             published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
-            for src, target in zip(partials, published[arch]): publish(src, target)
+            for src, target, (cb, cc) in zip(partials, published[arch], chunk_items):
+                publish(src, target)
+                write_keys3(target.with_suffix('.keys'), bundle_keys3(lib_dir, cb, cc, cmap, lib_tags, declared_cache, sparse_off_false=sparse_fb or None))
             parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
         finally:
             if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
@@ -1496,7 +1890,11 @@ def build(a, lib_dir, out, work, scratch):
     keep = {f.name for files in published.values() for f in files}
     for f in out.glob('*.mtl4a'):   # a prewarm-only build has no pair archives, but still has the requested target GPUs; keep their files for publication to reuse
         if f.name.startswith('._'): continue
-        if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep): f.unlink()
+        if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep):
+            f.unlink(); f.with_suffix('.keys').unlink(missing_ok=True)
+    for f in out.glob('*.keys'):
+        if f.name.startswith('._') or '-prewarm-' in f.name: continue
+        if f.with_suffix('.mtl4a').name not in keep: f.unlink()
     write_changed(out / 'prebuilt.tsv', st)
     prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero, scratch=scratch)
     rest = list(dict.fromkeys([*rest, *map(pair_of, failed_bases)]))   # the pairs the device still builds: those with function constants, then those metal-tt failed on
