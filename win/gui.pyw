@@ -4,7 +4,7 @@
 # (app name, bundle ID org.nxnativewindows.<title ID>, language, frame-rate counter) and shows its JSON progress events.
 # The pipeline packs every game file in one folder; when the picked files share their folder with other games' files, they are hard-linked (copied on another drive)
 # into a folder of their own first. Start: double-click Build-IPA-GUI.bat in the repository root, or this file (pythonw).
-import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk
+import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, traceback
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
@@ -1241,7 +1241,7 @@ class App(tk.Tk):
                       padx=12, pady=10, bd=0, **focus_style(BORDER))
         sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
-        for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
+        for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT), ('manual', PINK_HI)):
             txt.tag_configure(tag, foreground=col)
         self._doctor_box = txt
         self._render_doctor_dialog()
@@ -1256,9 +1256,14 @@ class App(tk.Tk):
             for r in self.doctor_results:
                 ok = r.get('ok')
                 req = r.get('required', True)
-                mark, tag = ('[ok ]', 'ok') if ok else (('[MISS]', 'bad') if req else ('[opt ]', 'opt'))
+                manual = r.get('manual', False)
+                if ok: mark, tag = '[ok ]', 'ok'
+                elif req and manual: mark, tag = '[APPLE]', 'manual'
+                elif req: mark, tag = '[MISS]', 'bad'
+                else: mark, tag = '[opt ]', 'opt'
                 t.insert('end', f'{mark} ', tag)
                 t.insert('end', r.get('name', ''), 'head')
+                if not ok and req and manual: t.insert('end', ' (manual Apple download)', 'manual')
                 if r.get('detail'): t.insert('end', f': {r["detail"]}', 'dim')
                 t.insert('end', '\n')
                 if not ok and r.get('how'):
@@ -1451,7 +1456,12 @@ class App(tk.Tk):
                 elif kind == 'updates': self._update_result(*v)
                 elif kind == 'maintenance':
                     self.maintenance = False
-                    self._write('Setup complete.\n' if not v else f'Setup needs attention (exit {v}). See details above.\n', 'ok' if not v else 'red')
+                    if v == 0:
+                        self._write('Setup complete.\n', 'ok')
+                    elif v == 2:
+                        self._write('Automated setup complete. Manual Apple downloads are still required before building IPAs (click the status pill for instructions).\n', 'pink')
+                    else:
+                        self._write(f'Setup needs attention (exit {v}). See details above.\n', 'red')
                     import importlib, toolchain
                     importlib.invalidate_caches()
                     toolchain._TOOL_CACHE.clear()
@@ -1561,9 +1571,17 @@ class App(tk.Tk):
         self._render_doctor_dialog()
         bad = [r for r in results if r.get('required', True) and not r.get('ok')]
         if not bad: self._pill('All tools ready', OK); return
-        self._pill(f'{len(bad)} tool{"s" if len(bad) != 1 else ""} missing', BAD)
-        self._write('Missing tools (click the status pill or run python win\\doctor.py):\n', 'red')
-        for r in bad: self._write(f'  • {r["name"]}' + (f' — {r["how"]}' if r.get('how') else '') + '\n', 'red')
+        auto_bad = [r for r in bad if not r.get('manual', False)]
+        manual_bad = [r for r in bad if r.get('manual', False)]
+        if auto_bad:
+            self._pill(f'{len(bad)} tool{"s" if len(bad) != 1 else ""} missing', BAD)
+            self._write('Missing tools (click the status pill or run python win\\doctor.py):\n', 'red')
+            for r in auto_bad: self._write(f'  • {r["name"]}' + (f' — {r["how"]}' if r.get('how') else '') + '\n', 'red')
+        else:
+            self._pill(f'{len(manual_bad)} Apple download{"s" if len(manual_bad) != 1 else ""}', PINK_HI)
+        if manual_bad:
+            self._write('Manual Apple downloads required (click the status pill for instructions):\n', 'pink')
+            for r in manual_bad: self._write(f'  • {r["name"]}' + (f' — {r["how"]}' if r.get('how') else '') + '\n', 'pink')
         if not self.details: self._toggle_details()
 
     def _reveal_in_folder(self, path):
@@ -1598,8 +1616,43 @@ class App(tk.Tk):
         self.destroy()
 
 
-if __name__ == '__main__':
+def report_startup_error(exc):
+    tb = traceback.format_exc()
+    log_path = STATE / 'gui_crash.log'
     try:
-        import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)   # sharp text on scaled displays
-    except Exception: pass
-    App().mainloop()
+        STATE.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(tb, encoding='utf-8')
+    except OSError:
+        log_path = None
+    if sys.stderr:
+        try: sys.stderr.write(tb)
+        except OSError: pass
+    try:
+        import ctypes
+        windll = getattr(ctypes, 'windll', None)
+        if windll is not None:
+            msg = f'NXNative Windows Builder failed to start:\n\n{exc}'
+            if log_path is not None:
+                msg += f'\n\nTraceback saved to:\n{log_path}'
+            windll.user32.MessageBoxW(0, msg, 'NXNative Windows Builder', 0x10)
+    except Exception:
+        pass
+
+
+def main():
+    try:
+        try:
+            import ctypes
+            windll = getattr(ctypes, 'windll', None)
+            if windll is not None:
+                windll.shcore.SetProcessDpiAwareness(1)   # sharp text on scaled displays
+        except Exception: pass
+        App().mainloop()
+    except Exception as exc:
+        report_startup_error(exc)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,5 +1,6 @@
 """Install missing Windows builder dependencies and verify the resulting toolchain."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -49,7 +50,7 @@ def main():
     for cmd in commands:
         print(subprocess.list2cmdline(cmd), flush=True)
     for row in rows:
-        if not row['ok'] and row['name'].startswith(('Metal compiler', 'iPhoneOS SDK')):
+        if not row['ok'] and (row.get('manual') or row['name'].startswith(('Metal compiler', 'iPhoneOS SDK'))):
             print('Apple download required -', row['how'])
     if not args.apply:
         print('Preview only. Use --apply to install missing packages and build the native tools.')
@@ -61,14 +62,45 @@ def main():
         except OSError as exc:
             failed.append(str(exc))
     # Newly installed tools may not be on this process's inherited PATH yet.
-    for folder in (Path(os.environ['ProgramFiles']) / 'dotnet', Path(os.environ['LOCALAPPDATA']) / 'Microsoft/WinGet/Links'):
-        if folder.is_dir(): os.environ['PATH'] = str(folder) + os.pathsep + os.environ['PATH']
+    for env_var, rel in (('ProgramFiles', 'dotnet'), ('LOCALAPPDATA', 'Microsoft/WinGet/Links')):
+        base = os.environ.get(env_var)
+        if base:
+            folder = Path(base) / rel
+            if folder.is_dir(): os.environ['PATH'] = str(folder) + os.pathsep + os.environ['PATH']
     if shutil.which('dotnet'):
         if subprocess.run([sys.executable, WIN / 'build_ipa_windows.py', '--prepare-tools'], cwd=ROOT).returncode:
             failed.append('native .NET tools')
-    result = subprocess.run([sys.executable, WIN / 'doctor.py'], cwd=ROOT)
-    if failed: print('Setup could not complete these steps -', ', '.join(failed))
-    return 1 if failed or result.returncode else 0
+    try:
+        result = subprocess.run([sys.executable, WIN / 'doctor.py', '--json'], cwd=ROOT, capture_output=True, text=True)
+    except OSError as exc:
+        print('Doctor check failed -', exc)
+        if failed: print('Setup could not complete these steps -', ', '.join(failed))
+        return 1
+    try:
+        post_rows = json.loads(result.stdout or '')
+        if not isinstance(post_rows, list) or not all(isinstance(r, dict) for r in post_rows):
+            raise ValueError('expected JSON list of check results')
+    except ValueError:
+        if result.stdout: print(result.stdout.rstrip())
+        if result.stderr: print(result.stderr.rstrip())
+        print('Doctor check returned invalid JSON.')
+        if failed: print('Setup could not complete these steps -', ', '.join(failed))
+        return 1
+    auto_missing = [r for r in post_rows if r.get('required', True) and not r.get('manual', False) and not r.get('ok')]
+    manual_missing = [r for r in post_rows if r.get('required', True) and r.get('manual', False) and not r.get('ok')]
+    for row in auto_missing:
+        print('Missing required tool -', row.get('name', ''), '-', row.get('how', ''))
+    for row in manual_missing:
+        print('Apple download required -', row.get('name', ''), '-', row.get('how', ''))
+    if failed:
+        print('Setup could not complete these steps -', ', '.join(failed))
+        return 1
+    if auto_missing:
+        return 1
+    if manual_missing:
+        print('Automated Windows setup complete. Complete the manual Apple downloads above before building IPAs.')
+        return 2
+    return 1 if result.returncode else 0
 
 
 if __name__ == '__main__':
