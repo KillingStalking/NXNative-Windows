@@ -1474,10 +1474,8 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     self.tableView.backgroundColor = UIColor.clearColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     self.tableView.rowHeight = UITableViewAutomaticDimension; self.tableView.estimatedRowHeight = 56;
-    if (@available(iOS 17.0, *)) {
-        [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
-                           withAction:@selector(handleContentSizeCategoryChange)];
-    }
+    [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
+                       withAction:@selector(handleContentSizeCategoryChange)];
     __weak DmSettingsVC *w = self;
     self.timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {
         NSString *memText = [NSByteCountFormatter stringFromByteCount:(long long)os_proc_available_memory() countStyle:NSByteCountFormatterCountStyleMemory];
@@ -1487,13 +1485,6 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 }
 - (void)handleContentSizeCategoryChange {
     [self.tableView reloadData];
-}
-- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
-    [super traitCollectionDidChange:previousTraitCollection];
-    if (@available(iOS 17.0, *)) return;
-    if (![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
-        [self handleContentSizeCategoryChange];
-    }
 }
 - (BOOL)isAccessibilityTextSize {
     return UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
@@ -2081,14 +2072,6 @@ static UIImage *app_icon(void) {
     [self updateLayoutForTraits:self.traitCollection];
     [self.playButton setNeedsUpdateConfiguration];
 }
-- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
-    [super traitCollectionDidChange:previousTraitCollection];
-    if (@available(iOS 17.0, *)) return;
-    if (previousTraitCollection.horizontalSizeClass != self.traitCollection.horizontalSizeClass ||
-        ![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
-        [self handleTraitChange];
-    }
-}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
@@ -2192,10 +2175,8 @@ static UIImage *app_icon(void) {
         [list.view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor]];
 
     [self updateLayoutForTraits:self.traitCollection];
-    if (@available(iOS 17.0, *)) {
-        [self registerForTraitChanges:@[UITraitHorizontalSizeClass.class, UITraitPreferredContentSizeCategory.class]
-                           withAction:@selector(handleTraitChange)];
-    }
+    [self registerForTraitChanges:@[UITraitHorizontalSizeClass.class, UITraitPreferredContentSizeCategory.class]
+                       withAction:@selector(handleTraitChange)];
 }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
 - (BOOL)prefersStatusBarHidden { return YES; }
