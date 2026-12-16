@@ -238,7 +238,13 @@ class Builder(unittest.TestCase):
         gui.App._doctor = lambda app: None
         gui.enable_file_drop = lambda *a: None
         app = gui.App()
-        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        def _cleanup_app():
+            try:
+                if app.winfo_exists():
+                    app.destroy()
+            except Exception:
+                pass
+        self.addCleanup(_cleanup_app)
         app.withdraw()
         return gui, app
 
@@ -429,4 +435,252 @@ class Builder(unittest.TestCase):
             scan_release.set()
             time.sleep(.05)
             app.update()
+
+    def test_discover_depth_limit_grouping_and_nup(self):
+        games_root = self.root / 'SwitchGames'
+        # Depth 0: flat multi-game files (Game A base + update + real Switch DLC base+0x1000+1)
+        games_root.mkdir()
+        a_base = games_root / 'Alpha [0100100000002000] [v0].nsp'
+        a_upd = games_root / 'Alpha [0100100000002800] [v65536].nsp'
+        a_dlc = games_root / 'Alpha DLC [0100100000003001].nsp'
+        # Depth 1: Game B base + same-prefix DLC
+        d1 = games_root / 'Beta'
+        d1.mkdir()
+        b_base = d1 / 'Beta [0100200000004000].xci'
+        b_dlc = d1 / 'Beta Pack [0100200000004001].nsp'
+        # Depth 2: independent .nup files
+        d2 = d1 / 'Sub2'
+        d2.mkdir()
+        nup1 = d2 / 'IndieOne.nup'
+        nup2 = d2 / 'IndieTwo.nup'
+        # Depth 3: Game C (included at max_depth=3)
+        d3 = d2 / 'Sub3'
+        d3.mkdir()
+        c_base = d3 / 'Gamma [0100300000006000].nsz'
+        # Depth 4: Game D (excluded because depth > 3)
+        d4 = d3 / 'Sub4'
+        d4.mkdir()
+        d_base = d4 / 'TooDeep [0100400000008000].xcz'
+        # Untagged & duplicate filename conflict
+        untagged = games_root / 'UntaggedGame.nsp'
+        dup_copy = d1 / a_base.name
+
+        for f in (a_base, a_upd, a_dlc, b_base, b_dlc, nup1, nup2, c_base, d_base, untagged, dup_copy):
+            f.write_bytes(b'x')
+
+        res = library.discover([games_root, games_root])
+        self.assertFalse(res['cancelled'])
+        by_tid = {g['title_id']: g for g in res['games'] if g['title_id']}
+        self.assertEqual(set(by_tid.keys()), {'0100100000002000', '0100200000004000', '0100300000006000'})
+        self.assertEqual(len(by_tid['0100100000002000']['files']), 3)
+        self.assertEqual(by_tid['0100100000002000']['version'], 'v65536')
+        self.assertEqual(len(by_tid['0100200000004000']['files']), 2)
+        self.assertEqual(by_tid['0100300000006000']['files'], [str(c_base)])
+        nup_games = [g for g in res['games'] if g['files'][0].endswith('.nup')]
+        self.assertEqual(len(nup_games), 2)
+        self.assertTrue(all(len(g['files']) == 1 for g in nup_games))
+        # Every discovered game satisfies selection() invariants
+        for g in res['games']:
+            library.selection(g['files'], {})
+        reasons = {Path(s['path']).name: s['reason'] for s in res['skipped']}
+        self.assertEqual(reasons.get('UntaggedGame.nsp'), 'untagged')
+        self.assertEqual(reasons.get(a_base.name), 'conflict')
+
+    def test_discover_skips_staging_build_hidden_mods_and_symlink_loops(self):
+        scan_root = self.root / 'LibraryRoot'
+        scan_root.mkdir()
+        real_game = scan_root / 'Real [010050000000A000].nsp'
+        real_game.write_bytes(b'real')
+
+        for skip_dir in ('010050000000A000_abcdef123456_nxw', '010050000000A000_build', '.hidden', 'mods'):
+            d = scan_root / skip_dir
+            d.mkdir()
+            (d / 'Skipped [010060000000C000].nsp').write_bytes(b'skip')
+
+        sub = scan_root / 'sub'
+        sub.mkdir()
+        loop = sub / 'loop'
+        try:
+            loop.symlink_to(scan_root, target_is_directory=True)
+        except OSError:
+            pass  # Windows without symlink privilege
+
+        res = library.discover([scan_root])
+        self.assertFalse(res['cancelled'])
+        tids = [g['title_id'] for g in res['games']]
+        self.assertEqual(tids, ['010050000000A000'])
+
+    def test_discover_cancellation(self):
+        scan_root = self.root / 'CancelRoot'
+        (scan_root / 'a').mkdir(parents=True)
+        (scan_root / 'a' / 'One [010070000000E000].nsp').write_bytes(b'1')
+        (scan_root / 'b').mkdir(parents=True)
+        (scan_root / 'b' / 'Two [010080000000E000].nsp').write_bytes(b'2')
+
+        checks = 0
+        def cancel_soon():
+            nonlocal checks
+            checks += 1
+            return checks >= 3
+
+        res = library.discover([scan_root], is_cancelled=cancel_soon)
+        self.assertTrue(res['cancelled'])
+        self.assertEqual(res['games'], [])
+
+    def test_reconcile_preserves_metadata_and_missing_entries(self):
+        folder = self.root / 'Watched'
+        folder.mkdir()
+        base = folder / 'Hero [0100900000002000].nsp'
+        base.write_bytes(b'base')
+
+        first = library.discover([folder])
+        summary1 = self.lib.reconcile(first['games'], roots=[folder])
+        self.assertEqual(summary1, dict(total=1, added=1, updated=0, unchanged=0))
+
+        # Customize options, cover, and build history on the discovered entry
+        gid1 = next(iter(self.lib.games))
+        entry = self.lib.games[gid1]
+        entry['options']['lang'] = 'ja'
+        entry['options']['split'] = True
+        entry['cover'] = str(folder / 'cover.png')
+        entry['build'] = str(folder / '0100900000002000_build')
+        self.lib.finish(entry, 'Ready', 42, [], str(folder / 'hero.ipa'))
+        self.lib.enqueue(entry)
+
+        # Add an update NSP to the watched folder -> reconcile updates in-place & preserves metadata
+        upd = folder / 'Hero [0100900000002800] [v65536].nsp'
+        upd.write_bytes(b'upd')
+        second = library.discover([folder])
+        summary2 = self.lib.reconcile(second['games'], roots=[folder])
+        self.assertEqual(summary2, dict(total=1, added=0, updated=1, unchanged=0))
+        self.assertEqual(len(self.lib.games), 1)
+        updated_entry = next(iter(self.lib.games.values()))
+        self.assertEqual(updated_entry['version'], 'v65536')
+        self.assertEqual(updated_entry['options']['lang'], 'ja')
+        self.assertTrue(updated_entry['options']['split'])
+        self.assertEqual(updated_entry['cover'], str(folder / 'cover.png'))
+        self.assertEqual(updated_entry['status'], 'Ready')
+        self.assertEqual(len(self.lib.history), 1)
+        self.assertEqual(len(self.lib.queue), 1)
+
+        # Removing files from disk never deletes the library entry, history, or queue
+        base.unlink()
+        upd.unlink()
+        third = library.discover([folder])
+        summary3 = self.lib.reconcile(third['games'], roots=[folder])
+        self.assertEqual(summary3, dict(total=0, added=0, updated=0, unchanged=0))
+        self.assertEqual(len(self.lib.games), 1)
+        self.assertEqual(len(self.lib.history), 1)
+        self.assertEqual(len(self.lib.queue), 1)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_watched_folders_startup_rescan_and_cancellation(self):
+        watched = self.root / 'WatchedGames'
+        watched.mkdir()
+        g1 = watched / 'First [0100A00000002000].nsp'
+        g1.write_bytes(b'1')
+
+        # 1. Empty Library view shows Scan folders & Rescan controls and updated empty state
+        gui, app = self._make_gui_app()
+        app._browse('Library')
+        win = app.browser
+        self.assertTrue(hasattr(win, 'scan_folders_btn'))
+        self.assertTrue(hasattr(win, 'rescan_btn'))
+        self.assertIn('No scan folders configured', win.scan_status_lbl.cget('text'))
+        win.destroy()
+
+        # 2. Adding a watched folder persists to settings.json and scans on a background thread
+        main_tid = threading.get_ident()
+        scan_threads = []
+        orig_discover = library.discover
+        def tracking_discover(*a, **kw):
+            scan_threads.append(threading.get_ident())
+            return orig_discover(*a, **kw)
+
+        with mock.patch.object(gui.library, 'discover', side_effect=tracking_discover):
+            app._add_scan_folder(str(watched), rescan=True)
+            deadline = time.monotonic() + 5
+            while (app._scanning or len(app.library.games) < 1) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+        self.assertTrue(scan_threads and scan_threads[0] != main_tid)
+        self.assertEqual(len(app.library.games), 1)
+        saved_settings = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertEqual(saved_settings['scan_folders'], [str(watched)])
+
+        # Customize saved option and add an update file before simulating restart
+        gid = next(iter(app.library.games))
+        app.library.games[gid]['options']['lang'] = 'fr'
+        app.library.save()
+        (watched / 'First [0100A00000002800] [v131072].nsp').write_bytes(b'upd')
+        app.destroy()
+
+        # 3. Restarting the app automatically scans watched folders and preserves saved options
+        app2 = gui.App()
+        self.addCleanup(lambda: app2.winfo_exists() and app2.destroy())
+        app2.withdraw()
+        deadline = time.monotonic() + 5
+        while (not app2._scan_status or app2._scanning) and time.monotonic() < deadline:
+            app2.update()
+            time.sleep(.01)
+        self.assertEqual(len(app2.library.games), 1)
+        reloaded = next(iter(app2.library.games.values()))
+        self.assertEqual(reloaded['version'], 'v131072')
+        self.assertEqual(reloaded['options']['lang'], 'fr')
+
+        # 4. Overlapping Rescan cancels stale scan generation and applies only the latest
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        def gated_discover(dirs, prefs=None, is_cancelled=None, **kw):
+            idx = len(calls)
+            calls.append(idx)
+            if idx == 0:
+                started.set()
+                release.wait(5)
+                if is_cancelled and is_cancelled():
+                    return dict(games=[], skipped=[], cancelled=True)
+                return dict(games=[library.selection([self.root / 'Stale.nup'], {})], skipped=[], cancelled=False)
+            return orig_discover(dirs, prefs=prefs, is_cancelled=is_cancelled)
+
+        (self.root / 'Stale.nup').write_bytes(b's')
+        with mock.patch.object(gui.library, 'discover', side_effect=gated_discover):
+            app2._start_library_scan()
+            self.assertTrue(started.wait(2))
+            app2._start_library_scan()
+            release.set()
+            deadline = time.monotonic() + 5
+            while (app2._scanning or len(calls) < 2) and time.monotonic() < deadline:
+                app2.update()
+                time.sleep(.01)
+            app2.update()
+        self.assertEqual(len(app2.library.games), 1)
+        self.assertFalse(any(g['files'][0].endswith('Stale.nup') for g in app2.library.games.values()))
+
+        # 5. Removing a watched folder persists to settings.json without deleting library entries
+        app2._remove_scan_folder(str(watched))
+        self.assertEqual(app2.scan_folders, [])
+        self.assertEqual(len(app2.library.games), 1)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_multi_game_folder_pick_and_drop_prompts_watched_import(self):
+        multi = self.root / 'MultiGames'
+        (multi / 'GameOne').mkdir(parents=True)
+        (multi / 'GameOne' / 'One [0100B00000002000].nsp').write_bytes(b'1')
+        (multi / 'GameTwo').mkdir(parents=True)
+        (multi / 'GameTwo' / 'Two [0100C00000004000].nsp').write_bytes(b'2')
+
+        gui, app = self._make_gui_app()
+        with mock.patch.object(gui.messagebox, 'askyesno', return_value=True) as askyesno:
+            app._on_drop([str(multi)])
+            deadline = time.monotonic() + 5
+            while (not app.browser or len(app.library.games) < 2) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+        askyesno.assert_called_once()
+        self.assertIn(str(multi), app.scan_folders)
+        self.assertEqual(len(app.library.games), 2)
+        self.assertTrue(app.browser and app.browser.winfo_exists())
+
 
