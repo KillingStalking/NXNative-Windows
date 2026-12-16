@@ -9,13 +9,21 @@ struct AccessibleIconButton: View {
     var help: String? = nil
     var role: ButtonRole? = nil
     var font: Font? = nil
+    var enforceMinimumTarget: Bool = true
     let action: () -> Void
 
     var body: some View {
         let button = Button(role: role, action: action) {
-            Image(systemName: systemImage)
-                .font(font)
-                .accessibilityHidden(true)
+            if enforceMinimumTarget {
+                Image(systemName: systemImage)
+                    .font(font)
+                    .accessibilityHidden(true)
+                    .accessibleIconTarget()
+            } else {
+                Image(systemName: systemImage)
+                    .font(font)
+                    .accessibilityHidden(true)
+            }
         }
         .accessibilityLabel(accessibilityLabel)
 

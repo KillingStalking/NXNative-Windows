@@ -1015,50 +1015,72 @@ private struct SimpleGameCard: View {
     let onClean: () -> Void
     let onRebuild: () -> Void
     @State private var isHovering = false
+    @FocusState private var isCardFocused: Bool
+
+    private var cardAccessibilityLabel: String {
+        var parts = ["\(game.name), version \(game.version)", game.isSwitch2 ? "Switch 2" : "Switch"]
+        if isRunning { parts.append("Running") }
+        if let freshness, FreshnessBadge(freshness) != nil {
+            parts.append(freshness.summary)
+        }
+        return parts.joined(separator: ", ")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .topTrailing) {
-                GameArtworkView(iconURL: game.iconURL, size: 96)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 12)
+            Button(action: onConfigure) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack(alignment: .topTrailing) {
+                        GameArtworkView(iconURL: game.iconURL, size: 96)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 12)
 
-                if let freshness, let badge = FreshnessBadge(freshness) {
-                    badge
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if let freshness, let badge = FreshnessBadge(freshness) {
+                            badge
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                        }
+
+                        HStack(spacing: 4) {
+                            if isRunning {
+                                StatusBadge("Running", tone: .success)
+                            }
+                            StatusBadge(game.isSwitch2 ? "SW2" : "SW1", tone: game.isSwitch2 ? .danger : .neutral)
+                        }
                         .padding(8)
-                }
-
-                HStack(spacing: 4) {
-                    if isRunning {
-                        Text("Running")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.green, in: Capsule())
                     }
-                    Text(game.isSwitch2 ? "SW2" : "SW1")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(game.isSwitch2 ? .white : .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(game.isSwitch2 ? Color.red.opacity(0.85) : Color.secondary.opacity(0.16), in: Capsule())
-                }
-                .padding(8)
-            }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(game.name)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("v\(game.version) · \(game.titleID)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(game.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("v\(game.version) · \(game.titleID)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
+            .buttonStyle(.plain)
+            .focused($isCardFocused)
+            .focusEffectDisabled()
+            .onKeyPress(.return, phases: .down) {
+                onConfigure()
+                return .handled
+            }
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    if !isRebuilding { onPlay() }
+                }
+            )
+            .accessibilityLabel(cardAccessibilityLabel)
+            .accessibilityHint("Opens game settings, cheats, saves, and logs")
+            .accessibilityAction(named: "Play") {
+                if !isRebuilding { onPlay() }
+            }
 
             HStack(spacing: 6) {
                 if isRunning {
@@ -1080,6 +1102,7 @@ private struct SimpleGameCard: View {
                     systemImage: "slider.horizontal.3",
                     accessibilityLabel: "Configure \(game.name)",
                     help: "Settings, cheats, saves, and logs",
+                    enforceMinimumTarget: false,
                     action: onConfigure
                 )
                 .buttonStyle(.bordered)
@@ -1090,14 +1113,13 @@ private struct SimpleGameCard: View {
         .background(.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isHovering ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.1), lineWidth: 1)
+                .strokeBorder(
+                    isCardFocused ? Color.accentColor : (isHovering ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.1)),
+                    lineWidth: isCardFocused ? 2 : 1
+                )
         )
         .shadow(color: .black.opacity(isHovering ? 0.12 : 0.05), radius: isHovering ? 6 : 3, y: 2)
         .onHover { isHovering = $0 }
-        .onTapGesture(count: 2) {
-            if !isRebuilding { onPlay() }
-        }
-        .onTapGesture(count: 1) { onConfigure() }
         .contextMenu {
             Button("Play", action: onPlay).disabled(isRunning || isRebuilding)
             if isRunning { Button("Stop", role: .destructive, action: onStop) }

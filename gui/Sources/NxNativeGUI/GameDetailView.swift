@@ -145,7 +145,7 @@ struct GameDetailView: View {
                             Text("build \(buildID)").textSelection(.enabled)
                             AccessibleIconButton(
                                 systemImage: copiedBuildID == buildID ? "checkmark" : "doc.on.doc",
-                                accessibilityLabel: "Copy build ID \(buildID)",
+                                accessibilityLabel: copiedBuildID == buildID ? "Copied build ID \(buildID)" : "Copy build ID \(buildID)",
                                 help: copiedBuildID == buildID ? "Copied" : "Copy build ID (\(buildID))"
                             ) {
                                 copyBuildID(buildID)
@@ -461,17 +461,11 @@ struct GameDetailView: View {
                     Text(setting.label)
                         .font(.body.weight(.medium))
                     if isFixed {
-                        Text("Set in env.txt")
-                            .font(.caption2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(.orange.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.orange)
+                        StatusBadge("Set in env.txt", tone: .warning)
                     } else if !setting.isDefault(currentValue) {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .frame(width: 6, height: 6)
+                        StatusBadge("Modified", tone: .info)
                             .help("Modified from tested default")
+                            .accessibilityLabel("Modified from tested default")
                     }
                 }
                 if !setting.note.isEmpty {
@@ -613,7 +607,7 @@ struct GameDetailView: View {
                                             .textSelection(.enabled)
                                         AccessibleIconButton(
                                             systemImage: copiedBuildID == bid ? "checkmark" : "doc.on.doc",
-                                            accessibilityLabel: "Copy build ID \(bid)",
+                                            accessibilityLabel: copiedBuildID == bid ? "Copied build ID \(bid)" : "Copy build ID \(bid)",
                                             help: copiedBuildID == bid ? "Copied" : "Copy build ID (\(bid))",
                                             font: .caption
                                         ) {
@@ -667,15 +661,10 @@ struct GameDetailView: View {
                                         Text("Build \(buildFile.buildID)")
                                             .font(.headline.monospaced())
                                         if knownBuild {
-                                            Text(isThisGame ? "This game" : "Another version")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(
-                                                    (isThisGame ? Color.green : Color.orange).opacity(0.16),
-                                                    in: Capsule()
-                                                )
-                                                .foregroundStyle(isThisGame ? .green : .orange)
+                                            StatusBadge(
+                                                isThisGame ? "This game" : "Another version",
+                                                tone: isThisGame ? .success : .warning
+                                            )
                                         }
                                         Spacer()
                                         let enabledCount = buildFile.entries.filter { $0.kind == .cheat && $0.enabled }.count
