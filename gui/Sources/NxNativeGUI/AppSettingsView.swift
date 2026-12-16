@@ -136,8 +136,11 @@ struct AppSettingsView: View {
                                         state.removeLibraryFolder(folder)
                                     } label: {
                                         Image(systemName: "trash")
+                                            .accessibleIconTarget()
                                     }
                                     .buttonStyle(.borderless)
+                                    .help("Remove folder from library scan list")
+                                    .accessibilityLabel("Remove \(folder)")
                                 }
                             }
 
