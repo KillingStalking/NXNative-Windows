@@ -5,8 +5,6 @@
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <Photos/Photos.h>
-#import <ImageIO/ImageIO.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
@@ -16,6 +14,7 @@
 #include "front.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
+#import "shot_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
@@ -741,22 +740,17 @@ static NSString *shot_save_fallback(NSString *tmp) {
         unlink(tmp.fileSystemRepresentation);
         return nil;
     }
-    NSDateFormatter *df = [NSDateFormatter new];
-    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
-    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    NSString *stamp = [df stringFromDate:NSDate.date];
+    NSString *stamp = dm_shot_timestamp();
     const char *src = tmp.fileSystemRepresentation;
-    for (int n = 1; n <= 999; n++) {
-        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
-        NSString *dst = [dir stringByAppendingPathComponent:name];
-        if (link(src, dst.fileSystemRepresentation) == 0) { unlink(src); return dst; }
-        if (errno == EEXIST) continue;
-        if (errno == EXDEV) {
-            if ([fm copyItemAtPath:tmp toPath:dst error:nil]) { unlink(src); return dst; }
-            if ([fm fileExistsAtPath:dst]) continue;
-        }
-        break;
-    }
+    char saved[PATH_MAX];
+    dm_shot_publish_opts opts = {
+        .suffix_style = DM_SHOT_SUFFIX_DASH,
+        .seq_start = 1,
+        .seq_end = 999,
+        .flags = DM_SHOT_PUBLISH_EXDEV_COPY,
+    };
+    if (dm_shot_publish_unique(src, dir.fileSystemRepresentation, stamp.UTF8String, &opts, saved, sizeof saved, NULL) == 0)
+        return [fm stringWithFileSystemRepresentation:saved length:strlen(saved)];
     unlink(src);
     return nil;
 }
@@ -769,12 +763,7 @@ static void shot_finish_fallback(NSString *tmp, const char *why, int is_error) {
 static void shot_import_photos(CGImageRef img) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%@.png", NSUUID.UUID.UUIDString];
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
-    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
-    if (dst) CGImageDestinationAddImage(dst, img, NULL);
-    BOOL wrote = dst && CGImageDestinationFinalize(dst);
-    if (dst) CFRelease(dst); if (url) CFRelease(url);
-    if (!wrote) {
+    if (dm_shot_write_png(tmp.fileSystemRepresentation, img) != DM_SHOT_PNG_OK) {
         unlink(tmp.fileSystemRepresentation);
         LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
         shot_toast_main(@"Screenshot not saved", 0);
@@ -807,30 +796,17 @@ static void shot_import_photos(CGImageRef img) {
     if (st == PHAuthorizationStatusNotDetermined) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:commit];
     else commit(st);
 }
+static void shot_fail_toast(void) { shot_toast(@"Screenshot not saved", 0); }
 static void shot_capture_cb(void *cgimage, void *ctx) {
-    uint64_t seq = (uint64_t)(uintptr_t)ctx;
-    if (!cgimage) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
-        });
-        return;
-    }
-    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        shot_import_photos(img);
-        CGImageRelease(img);
-    });
+    dm_shot_capture_handle(cgimage, (uint64_t)(uintptr_t)ctx, &g_shot_seq, shot_import_photos, shot_fail_toast);
 }
 void front_screenshot_take(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
     if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     uint64_t seq = ++g_shot_seq;
     shot_toast(@"Saving screenshot…", 1);
-    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
     // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
-    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        dm_gfx_capture_cancel(cap);
-    });
+    (void)dm_shot_capture_begin(dm_gfx_capture_next, dm_gfx_capture_cancel, shot_capture_cb, (void *)(uintptr_t)seq);
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
