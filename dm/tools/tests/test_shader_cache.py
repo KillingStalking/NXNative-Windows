@@ -11,6 +11,7 @@ import shader_cache
 D1, D2, D3 = 'a' * 64, 'b' * 64, 'c' * 64
 APPLE_PYTHON = '/usr/bin/python3'   # Xcode's, whose sqlite3 is Apple's /usr/lib/libsqlite3.dylib: a fork that opens a database there dies (GitHub issue #2354)
 SERVED = STORE = None   # what the forked workers inherit, and each worker's own store
+BATCH_IN = BATCH_RELEASE = None   # fork-inherited events for non-blocking batch I/O test
 
 
 def worker_start():
@@ -38,6 +39,38 @@ def forked_work(i):
 def dies_in_batch(i):
     s = STORE; assert s is not None
     with s.batch(): s.put('dead', b'd'); os._exit(9)
+
+
+def dies_in_promoted_batch(i):
+    s = STORE; assert s is not None
+    with s.batch():
+        s.put('dead_promoted', b'd')
+        assert s.has('dead_promoted')
+        os._exit(9)
+
+
+def worker_type(_):
+    assert STORE is not None
+    return type(STORE).__name__
+
+
+def batch_io_worker(role):
+    s = STORE; assert s is not None
+    assert BATCH_IN is not None and BATCH_RELEASE is not None
+    if role == 'writer':
+        with s.batch():
+            s.put('a/1', b'from-a')
+            BATCH_IN.set()
+            assert BATCH_RELEASE.wait(10), 'other worker blocked while writer held batch()'
+            s.put('a/2', b'from-a-2')
+        return 'writer-ok'
+    assert BATCH_IN.wait(10), 'writer never entered batch()'
+    assert s.get('existing') == b'init'
+    assert s.get('a/1') is None   # writer's buffered batch is not visible until it exits
+    s.put('b/1', b'from-b')
+    assert s.get('b/1') == b'from-b'
+    BATCH_RELEASE.set()
+    return 'other-ok'
 
 
 def remote_blob_ids(prefix):
@@ -554,6 +587,90 @@ class Writers(Base):
         self.assertEqual(set(ids), {'stage/a/1', 'stage/a/2', 'stage/a/3'})
         self.assertEqual(ids['stage/a/1'], ids['stage/a/2'])
         self.assertNotEqual(ids['stage/a/1'], ids['stage/a/3'])
+
+    def test_served_worker_returns_buffered_remote(self):
+        import multiprocessing
+        global SERVED
+        ctx = multiprocessing.get_context('fork')
+        SERVED = shader_cache.Served(self.store, 1)
+        with ctx.Pool(1, initializer=worker_start) as pool:
+            SERVED.start()
+            self.assertEqual(pool.map(worker_type, [0]), ['BufferedRemote'])
+        with mock.patch.object(shader_cache.os, 'name', 'nt'):
+            tcp_served = shader_cache.Served(self.store, 1)
+        self.addCleanup(tcp_served.close)
+        remote = tcp_served.worker()
+        self.addCleanup(remote.close)
+        self.assertIsInstance(remote, shader_cache.BufferedRemote)
+        with remote.batch():
+            remote.put('tcp/k', b'tcp-val')
+        self.assertEqual(remote.get('tcp/k'), b'tcp-val')
+
+    def test_worker_batch_io_does_not_block_other_workers(self):
+        import multiprocessing
+        global SERVED, BATCH_IN, BATCH_RELEASE
+        self.store.put('existing', b'init')
+        ctx = multiprocessing.get_context('fork')
+        BATCH_IN, BATCH_RELEASE = ctx.Event(), ctx.Event()
+        SERVED = shader_cache.Served(self.store, 2)
+        with ctx.Pool(2, initializer=worker_start) as pool:
+            SERVED.start()
+            writer = pool.apply_async(batch_io_worker, ('writer',))
+            other = pool.apply_async(batch_io_worker, ('other',))
+            self.assertEqual(other.get(15), 'other-ok')
+            self.assertEqual(writer.get(15), 'writer-ok')
+        self.assertEqual(self.store.get('a/1'), b'from-a')
+        self.assertEqual(self.store.get('a/2'), b'from-a-2')
+        self.assertEqual(self.store.get('b/1'), b'from-b')
+
+    def test_worker_dying_in_promoted_batch(self):
+        import concurrent.futures as cf, multiprocessing
+        global SERVED; SERVED = shader_cache.Served(self.store, 2)
+        with cf.ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('fork'), initializer=worker_start) as ex:
+            ex.submit(int).result(); SERVED.start()
+            with self.assertRaises(cf.process.BrokenProcessPool): ex.submit(dies_in_promoted_batch, 0).result()
+        t = threading.Thread(target=lambda: self.store.put('alive', b'a')); t.start(); t.join(20)
+        self.assertFalse(t.is_alive()); self.assertFalse(self.store.has('dead_promoted')); self.assertTrue(self.store.has('alive'))
+
+    def test_buffered_remote_missing_digest_retry_and_explicit_when(self):
+        here, there = shader_cache.multiprocessing.Pipe()
+        served = shader_cache.Served(self.store, 0)
+        worker_thread = threading.Thread(target=served._serve, args=(here,), daemon=True); worker_thread.start()
+        try:
+            remote = shader_cache.BufferedRemote(there, self.store.v2, self.store.resets)
+            shared = b'shared shader payload ' * 50
+            with remote.batch():
+                remote.put('k1', shared)
+            self.assertEqual(self.store.get('k1'), shared)
+            # Delete blob from SQLite while remote._known still remembers its digest.
+            self.store.delete_prefix('k1')
+            with remote.batch():
+                remote.put('k2', shared)
+            self.assertEqual(self.store.get('k2'), shared)
+            # Reset cache via _damage() while remote._known still remembers the digest.
+            with self.store.lock:
+                self.store._damage(sqlite3.DatabaseError('database disk image is malformed'))
+            with remote.batch():
+                remote.put('k3', shared)
+            self.assertEqual(self.store.get('k3'), shared)
+            self.assertEqual(remote.resets, self.store.resets)
+            # Explicit when timestamps are preserved for put and put_many, and rollback stays atomic.
+            remote.put('t1', b'v1', when=1234.5)
+            self.assertEqual(self.store.db.execute('SELECT mtime FROM entry WHERE name=?', ('t1',)).fetchone()[0], 1234.5)
+            with remote.batch():
+                remote.put('t2', b'v2')
+                remote.put_many([('t3', b'v3')], when=5678.5)
+            self.assertEqual(self.store.get('t2'), b'v2')
+            self.assertEqual(self.store.db.execute('SELECT mtime FROM entry WHERE name=?', ('t3',)).fetchone()[0], 5678.5)
+            with self.assertRaises(RuntimeError):
+                with remote.batch():
+                    remote.put('rb1', b'v')
+                    remote.put_many([('rb2', b'v')], when=9999.0)
+                    raise RuntimeError('abort batch')
+            self.assertFalse(self.store.has('rb1'))
+            self.assertFalse(self.store.has('rb2'))
+        finally:
+            there.close(); worker_thread.join(5); here.close()
 
 
 class Damage(unittest.TestCase):
