@@ -16,8 +16,12 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_REPO = Path(__file__).resolve().parents[1]
+WIN_DIR = Path(__file__).resolve().parent
+DEFAULT_REPO = WIN_DIR.parent
 DEFAULT_UPSTREAM_URL = 'https://github.com/seedds/nxnative.git'
+if str(WIN_DIR) not in sys.path:
+    sys.path.insert(0, str(WIN_DIR))
+import dotnet_tools
 
 MIRROR_PREFIXES = (
     'dm/ios/tools/build_ipa.sh',
@@ -25,7 +29,7 @@ MIRROR_PREFIXES = (
     'dm/host/Makefile',
     'dm/gfx/tools/dmsh_xlate/',
     'dm/tools/nx_extract/',
-    'dm/gfx/tools/dmsh_chain.h',
+    'dm/gfx/nvn/dmsh_chain.h',
     'dm/gfx/tools/dmsh_chain.py',
     'dm/gfx/tools/pso_offline.py',
     'scripts/build_ipa_from_nsp.py',
@@ -100,7 +104,7 @@ def _find_upstream_remote(repo: Path) -> str | None:
         name, url = parts[0], parts[1].rstrip('/').lower()
         if url.endswith('.git'):
             url = url[:-4]
-        if url.endswith('/seedds/nxnative') or url.endswith(':seedds/nxnative'):
+        if url.endswith(('/seedds/nxnative', ':seedds/nxnative')):
             return name
     return None
 
@@ -138,7 +142,7 @@ def cmd_check(repo: Path, out: Path, remote: str | None = None, branch: str = 'm
     overlap = sorted(p for p in changed_paths if p in local_set)
     fork_overlap = sorted(p for p in changed_paths if p in fork_set)
     mirror = [c for c in changed if _matches(c['path'], MIRROR_PREFIXES)]
-    needs_xlate = any(p.startswith('dm/gfx/tools/dmsh_xlate/') or p.startswith('dm/third_party/ryujinx/') for p in changed_paths)
+    needs_xlate = any(p.startswith(('dm/gfx/tools/dmsh_xlate/', 'dm/third_party/ryujinx/')) for p in changed_paths)
     needs_nx = any(p.startswith('dm/tools/nx_extract/') for p in changed_paths)
     needs_compile = any(_matches(p, COMPILE_CHECK_PREFIXES) for p in changed_paths)
     chain_changed = 'dm/gfx/nvn/dmsh_chain.h' in changed_paths
@@ -213,13 +217,6 @@ def cmd_sync_games(repo: Path, out: Path) -> int:
     return 0
 
 
-def _read_sha(exe: Path) -> str | None:
-    if not exe.is_file():
-        return None
-    r = _run([exe, '--source-sha'], cwd=exe.parent, timeout=60)
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
 def _expected_shas(repo: Path) -> tuple[str, str]:
     shim = str(repo / 'win/pyshim')
     if shim not in sys.path:
@@ -233,6 +230,8 @@ def _expected_shas(repo: Path) -> tuple[str, str]:
 
     want_xl = dmsh_chain.xlate_source_sha()
     spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_sha', repo / 'scripts/build_ipa_from_nsp.py')
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'Cannot load {repo / "scripts/build_ipa_from_nsp.py"}')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     want_nx = mod.nx_extract_source_sha(repo)
@@ -241,55 +240,15 @@ def _expected_shas(repo: Path) -> tuple[str, str]:
 
 def cmd_rebuild_tools(repo: Path, out: Path, force: bool) -> int:
     want_xl, want_nx = _expected_shas(repo)
-    exe_ext = '.exe' if os.name == 'nt' else ''
-    specs = [
-        (
-            'dmsh_xlate',
-            repo / 'dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj',
-            repo / 'win/build/tools/dmsh_xlate',
-            f'dmsh_xlate{exe_ext}',
-            want_xl,
-            [f'-p:XlateSourceSha={want_xl}'],
-        ),
-        (
-            'nx_extract',
-            repo / 'dm/tools/nx_extract/nx_extract.csproj',
-            repo / 'win/build/tools/nx_extract',
-            f'nx_extract{exe_ext}',
-            want_nx,
-            [],
-        ),
-    ]
+    want_shas = {'dmsh_xlate': want_xl, 'nx_extract': want_nx}
 
     results = {}
     ok = True
-    for name, proj, out_dir, exe_name, want_sha, extra in specs:
-        exe = out_dir / exe_name
-        before = _read_sha(exe)
-        rebuilt = False
-        build_err = ''
-        if force or before != want_sha:
-            r = _run(
-                ['dotnet', 'build', proj, '-c', 'Release', '-p:PublishAot=false', *extra, '-o', out_dir, '-nologo'],
-                cwd=repo,
-            )
-            rebuilt = True
-            if r.returncode != 0:
-                ok = False
-                build_err = ((r.stderr or '') + '\n' + (r.stdout or '')).strip()[-2000:]
-        after = _read_sha(exe)
-        matched = after == want_sha
-        if not matched:
+    for name in dotnet_tools.TOOL_SPECS:
+        res = dotnet_tools.ensure_tool(repo, name, want_shas[name], force=force)
+        if res['error'] or not res['match']:
             ok = False
-        results[name] = {
-            'exe': str(exe),
-            'want_sha': want_sha,
-            'before_sha': before,
-            'after_sha': after,
-            'rebuilt': rebuilt,
-            'match': matched,
-            'error': build_err,
-        }
+        results[name] = res
 
     report = {'ok': ok, 'tools': results}
     _write_json(out, report)

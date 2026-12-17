@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # Drop any older in-progress release run when a newer commit arrives on main.
 concurrency:
@@ -37,12 +37,17 @@ defaults:
     shell: bash
 
 jobs:
-  release-dmg:
+  build:
     # Keep Windows as the default download on the Windows fork. Mac builds remain available on demand.
     if: github.repository_id != '1471053099' || github.event_name == 'workflow_dispatch'
-    name: Build and release macOS GUI (.dmg)
+    name: Build and test macOS GUI (.dmg)
     runs-on: xcode-27
     timeout-minutes: 20
+    outputs:
+      build_number: ${{ steps.version.outputs.build_number }}
+      app_version: ${{ steps.version.outputs.app_version }}
+      tag: ${{ steps.version.outputs.tag }}
+      dmg_name: ${{ steps.build.outputs.dmg_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,51 +89,113 @@ jobs:
           echo "Next release: ${TAG} (build ${NEXT_BUILD})"
 
       - name: Build NxNative.app and DMG
+        id: build
         env:
           BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
           APP_VERSION: ${{ steps.version.outputs.app_version }}
           MAKE_DMG: "1"
-          GUI_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.GUI_RELEASE_ED25519_PRIVATE_KEY }}
         run: |
           chmod +x gui/build_app.sh
           ./gui/build_app.sh
-          DMG_PATH="gui/dist/NxNative-${APP_VERSION}.dmg"
+          DMG_NAME="NxNative-${APP_VERSION}.dmg"
+          DMG_PATH="gui/dist/${DMG_NAME}"
           test -f "$DMG_PATH"
-          SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-          echo "dmg_path=${DMG_PATH}" >> "$GITHUB_ENV"
-          echo "dmg_sha256=${SHA256}" >> "$GITHUB_ENV"
-          if [[ -n "${GUI_RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
-            ED25519_SIG="$(
-              DMG_SHA256="$SHA256" swift -e '
-                import CryptoKit
-                import Foundation
-                guard let keyB64 = ProcessInfo.processInfo.environment["GUI_RELEASE_ED25519_PRIVATE_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      let keyData = Data(base64Encoded: keyB64),
-                      let sha = ProcessInfo.processInfo.environment["DMG_SHA256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      sha.count == 64 else {
-                    fputs("Invalid Ed25519 signing environment\n", stderr)
-                    exit(1)
-                }
-                let key = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
-                let sig = try key.signature(for: Data("nxnative-dmg-sha256:\(sha)".utf8))
-                print(sig.base64EncodedString())
-              '
-            )"
-            echo "dmg_ed25519_sig=${ED25519_SIG}" >> "$GITHUB_ENV"
-          fi
+          echo "dmg_name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
           ls -lh "$DMG_PATH"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gui-dmg
+          path: gui/dist/${{ steps.build.outputs.dmg_name }}
+          if-no-files-found: error
+
+  publish:
+    if: github.repository_id != '1471053099' || github.event_name == 'workflow_dispatch'
+    name: Sign and publish macOS GUI (.dmg)
+    needs: build
+    runs-on: xcode-27
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download DMG artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gui-dmg
+          path: dist
+
+      - name: Compute and verify DMG SHA-256 checksum
+        id: checksum
+        env:
+          DMG_NAME: ${{ needs.build.outputs.dmg_name }}
+        working-directory: dist
+        run: |
+          test -f "$DMG_NAME"
+          shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
+          shasum -a 256 -c "${DMG_NAME}.sha256"
+          SHA256="$(awk '{print $1}' "${DMG_NAME}.sha256")"
+          echo "dmg_sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          ls -lh "$DMG_NAME" "${DMG_NAME}.sha256"
+
+      - name: Sign DMG SHA-256 digest (Ed25519)
+        id: sign
+        env:
+          DMG_SHA256: ${{ steps.checksum.outputs.dmg_sha256 }}
+          GUI_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.GUI_RELEASE_ED25519_PRIVATE_KEY }}
+          REQUIRE_GUI_RELEASE_SIGNING: ${{ vars.REQUIRE_GUI_RELEASE_SIGNING }}
+        run: |
+          if [[ -z "${GUI_RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            if [[ "${REQUIRE_GUI_RELEASE_SIGNING:-}" == "true" ]]; then
+              echo "::error::GUI_RELEASE_ED25519_PRIVATE_KEY is required because REQUIRE_GUI_RELEASE_SIGNING is 'true'."
+              exit 1
+            fi
+            echo "::warning::GUI_RELEASE_ED25519_PRIVATE_KEY is not set; publishing unsigned GUI DMG release."
+            echo "dmg_ed25519_sig=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ED25519_SIG="$(
+            swift -e '
+              import CryptoKit
+              import Foundation
+              guard let keyB64 = ProcessInfo.processInfo.environment["GUI_RELEASE_ED25519_PRIVATE_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    let keyData = Data(base64Encoded: keyB64),
+                    let sha = ProcessInfo.processInfo.environment["DMG_SHA256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    sha.count == 64 else {
+                  fputs("Invalid Ed25519 signing environment\n", stderr)
+                  exit(1)
+              }
+              let key = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
+              let sig = try key.signature(for: Data("nxnative-dmg-sha256:\(sha)".utf8))
+              print(sig.base64EncodedString())
+            '
+          )"
+          echo "dmg_ed25519_sig=${ED25519_SIG}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ needs.build.outputs.dmg_name }}
+            dist/${{ needs.build.outputs.dmg_name }}.sha256
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
-          APP_VERSION: ${{ steps.version.outputs.app_version }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          TAG: ${{ needs.build.outputs.tag }}
+          APP_VERSION: ${{ needs.build.outputs.app_version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          DMG_NAME: ${{ needs.build.outputs.dmg_name }}
+          DMG_SHA256: ${{ steps.checksum.outputs.dmg_sha256 }}
+          DMG_ED25519_SIG: ${{ steps.sign.outputs.dmg_ed25519_sig }}
+        working-directory: dist
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           SIG_LINE=""
-          if [[ -n "${dmg_ed25519_sig:-}" ]]; then
-            SIG_LINE=$'\n'"- **Ed25519-Signature:** \`${dmg_ed25519_sig}\`"
+          if [[ -n "${DMG_ED25519_SIG:-}" ]]; then
+            SIG_LINE=$'\n'"- **Ed25519-Signature:** \`${DMG_ED25519_SIG}\`"
           fi
           NOTES="$(cat <<EOF
           Automated macOS GUI release for commit \`${SHORT_SHA}\`.
@@ -136,15 +203,16 @@ jobs:
           > **Note:** This GUI is provided as a bare-minimum alternative to the CLI (\`scripts/build_ipa_from_nsp.py\`). For fuller launchers and libraries, see the community front ends in the README.
 
           - **Version:** \`${APP_VERSION}\` (build \`${BUILD_NUMBER}\`)
-          - **File:** \`$(basename "$dmg_path")\`
-          - **SHA-256:** \`${dmg_sha256}\`${SIG_LINE}
+          - **File:** \`${DMG_NAME}\`
+          - **SHA-256:** \`${DMG_SHA256}\`${SIG_LINE}
 
           Open the \`.dmg\` and drag **NxNative.app** into **Applications**.
           EOF
           )"
           latest=()
           if [[ "$GITHUB_REPOSITORY_ID" == "1471053099" ]]; then latest=(--latest=false); fi
-          gh release create "$TAG" "$dmg_path" "${latest[@]}" \
+          gh release create "$TAG" "$DMG_NAME" "${DMG_NAME}.sha256" "${latest[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "nxnative macOS GUI ${APP_VERSION}" \
             --notes "$NOTES"
@@ -179,5 +247,5 @@ jobs:
           while IFS= read -r old_tag; do
             [[ -z "$old_tag" ]] && continue
             echo "Pruning old release and tag: ${old_tag}"
-            gh release delete "$old_tag" --yes --cleanup-tag
+            gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           done <<< "$OLD_TAGS"

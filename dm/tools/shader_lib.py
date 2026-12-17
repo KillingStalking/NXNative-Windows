@@ -85,6 +85,31 @@ def write(files, dst, on_progress=None, share=None):
         raise
 
 
+class _ImageRange:
+    __slots__ = ('fd', 'offset', 'size')
+    def __init__(self, fd: int, offset: int, size: int):
+        self.fd, self.offset, self.size = fd, offset, size
+
+
+def _copy_range(source: _ImageRange, out, name: bytes) -> int:
+    if not source.size: return 0
+    pos, rem = source.offset, source.size
+    pread = getattr(os, 'pread', None)
+    while rem:
+        want = min(rem, 8 << 20)
+        if pread is not None:
+            data = pread(source.fd, want, pos)
+        else:
+            os.lseek(source.fd, pos, os.SEEK_SET)
+            data = os.read(source.fd, want)
+        if len(data) != want:
+            raise OSError(f'{name.decode()}: truncated read ({len(data)} of {want} bytes)')
+        out.write(data)
+        pos += want
+        rem -= want
+    return source.size
+
+
 def _write_part(files, part, on_progress=None, share=None):   # write()'s image, at part
     names = sorted((n.encode() for n in files))
     total = len(names)
@@ -110,7 +135,7 @@ def _write_part(files, part, on_progress=None, share=None):   # write()'s image,
             if not ahead: return
             name, source = ahead.popleft()
             yield name, source.result() if isinstance(source, concurrent.futures.Future) else source
-    with builtins.open(part, 'wb') as out, contextlib.ExitStack() as done:
+    with builtins.open(part, 'wb', buffering=1 << 20) as out, contextlib.ExitStack() as done:
         if readers: done.callback(readers.shutdown, cancel_futures=True)   # after an error, the functions not yet called are not
         out.write(b'\0' * off)
         for i, (name, source) in enumerate(sources(), 1):
@@ -118,11 +143,12 @@ def _write_part(files, part, on_progress=None, share=None):   # write()'s image,
                 at, n = placed[alias[name]]
                 ents.append((name, at, n))
             else:
-                off += -off % ALIGN
-                out.seek(off)
+                pad = -off % ALIGN
+                if pad: out.write(b'\0' * pad); off += pad
                 n = 0
                 if source is None: raise OSError(f'{name.decode()}: no bytes to write')
                 if isinstance(source, bytes): out.write(source); n = len(source)
+                elif isinstance(source, _ImageRange): n = _copy_range(source, out, name)
                 elif not isinstance(source, (str, os.PathLike)): raise TypeError(f'{name.decode()}: {type(source).__name__} is not a path, bytes or a function')
                 else:
                     with romfs.open(source, 'rb') as f:
@@ -131,7 +157,6 @@ def _write_part(files, part, on_progress=None, share=None):   # write()'s image,
                 if (key := share.get(name.decode())) is not None: placed[key] = (off, n)
                 off += n
             if on_progress: on_progress(i, total, off)
-        out.seek(off)
         pool, idx = bytearray(), bytearray(romfs.ENT.pack(1, len(names), 0, 0, 0, 0))   # entry 0, the root: its children are every other entry
         for name, a, b in ents:
             idx += romfs.ENT.pack(a, b, len(pool), len(name), 1, 0); pool += name
@@ -211,13 +236,23 @@ def has_app_library(lib, skip_suffix=()):
 
 
 def subset(lib, dst, skip_suffix=()):   # → the number of files in the image dst
+    src = view(lib)
+    if os.path.isfile(src):
+        img = romfs.Image(src)
+        ranges = {name: img.entry(k)[:2] for name, k in img.children(0) if is_app_file(name, skip_suffix)}
+        if not any(n.endswith('.metallib') for n in ranges): raise ValueError(f'no shader libraries at {lib}')
+        fd = os.open(src, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        try:
+            files = {n: _ImageRange(fd, off, size) for n, (off, size) in ranges.items()}
+            write(files, os.fspath(dst), share=ranges)
+        finally:
+            os.close(fd)
+        return len(ranges)
     files = app_files(lib, skip_suffix)
     if not any(n.endswith('.metallib') for n in files): raise ValueError(f'no shader libraries at {lib}')
-    src = view(lib)
-    share = {name: img.entry(k)[:2] for img in (romfs.Image(src),) for name, k in img.children(0) if name in files} if os.path.isfile(src) else {}
     def whole(path):   # a file's bytes, read by one of write's threads: one after the other, the 130,000 files an app takes of Ocarina of Time's library were 25 s of each pack that made it
         with romfs.open(path, 'rb') as f: return f.read()
-    write({n: (lambda p=p: whole(p)) for n, p in files.items()}, os.fspath(dst), share=share or None)
+    write({n: (lambda p=p: whole(p)) for n, p in files.items()}, os.fspath(dst))
     return len(files)
 
 
