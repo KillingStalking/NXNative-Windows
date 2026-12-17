@@ -1435,12 +1435,22 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 @property (weak) UITableViewCell *memoryCell;
 @property (copy) NSString *cloudFolder;
 @property BOOL cloudStale;
+@property (copy) NSString *cloudNote;
+@property (nonatomic) BOOL syncChecking;
 @property (copy) NSString *prewarmStatus;
 @property BOOL prewarmUpdating;
 @property (copy) NSString *lanPeersText;
 @end
 
 @implementation DmSettingsVC
+- (void)setSyncChecking:(BOOL)syncChecking {
+    if (_syncChecking == syncChecking) return;
+    _syncChecking = syncChecking;
+    if (!self.isViewLoaded) return;
+    NSMutableIndexSet *secs = [NSMutableIndexSet indexSetWithIndex:self.userSection];
+    [secs addIndex:self.cloudSection];
+    [self.tableView reloadSections:secs withRowAnimation:UITableViewRowAnimationNone];
+}
 - (void)refreshCloud {
     BOOL stale = NO;
     self.cloudFolder = dm_cloud_saves_path(&stale) ?: @"";
@@ -1531,6 +1541,7 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
         return @"Each user keeps separate local and iCloud saves.";
     }
     if (sec == self.cloudSection) {
+        if (self.cloudNote.length) return self.cloudNote;
         if (self.cloudStale) return @"The saved folder bookmark expired (e.g. after re-signing). Pick your iCloud Drive folder again to resume syncing.";
         return @"Pick a folder in iCloud Drive to sync saves across devices.";
     }
@@ -1625,7 +1636,7 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
         count++;
         NSString *title = [NSString stringWithFormat:@"%d. %@", slot + 1, account_nickname(slot)];
         UIAction *a = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *act) {
-            DmSettingsVC *me = w; if (!me) return;
+            DmSettingsVC *me = w; if (!me || me.syncChecking) return;
             account_select_slot(slot);
             [me.tableView reloadSections:[NSIndexSet indexSetWithIndex:me.userSection] withRowAnimation:UITableViewRowAnimationNone];
         }];
@@ -1636,11 +1647,13 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
         [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:picks]];
     NSMutableArray<UIAction *> *manage = [NSMutableArray array];
     [manage addObject:[UIAction actionWithTitle:@"Rename Current User…" image:[UIImage systemImageNamed:@"pencil"] identifier:nil handler:^(UIAction *act) {
-        [w promptRenameUser:cur];
+        DmSettingsVC *me = w; if (!me || me.syncChecking) return;
+        [me promptRenameUser:cur];
     }]];
     if (count < kAccountMaxUsers && mask != 0) {
         [manage addObject:[UIAction actionWithTitle:@"Add User…" image:[UIImage systemImageNamed:@"person.badge.plus"] identifier:nil handler:^(UIAction *act) {
-            [w promptAddUser];
+            DmSettingsVC *me = w; if (!me || me.syncChecking) return;
+            [me promptAddUser];
         }]];
     }
     [groups addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:manage]];
@@ -1653,7 +1666,7 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     UIView *v = c.contentView; UILayoutGuide *g = v.layoutMarginsGuide;
 
     if (ip.section == self.userSection) {
-        BOOL locked = account_fixed_env() != nil;
+        BOOL locked = account_fixed_env() != nil || self.syncChecking;
         int cur = account_effective_slot();
         UIButton *b = add_picker_row(v, @"Active user", nil, locked, account_nickname(cur), [self isAccessibilityTextSize]);
         b.menu = [self userPickerMenu];
@@ -1661,17 +1674,25 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     }
 
     if (ip.section == self.cloudSection) {
-        c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        BOOL disabled = self.syncChecking;
+        c.selectionStyle = disabled ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+        c.userInteractionEnabled = !disabled;
+        if (disabled) c.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
         if (ip.row == 0) {
             UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
             cfg.text = self.cloudFolder.length ? @"Folder" : @"Choose iCloud folder…";
             cfg.secondaryText = self.cloudFolder.length ? self.cloudFolder.lastPathComponent : (self.cloudStale ? @"Pick again" : @"Off");
-            if (!self.cloudFolder.length) cfg.textProperties.color = self.view.tintColor;
+            if (disabled) {
+                cfg.textProperties.color = UIColor.tertiaryLabelColor;
+                cfg.secondaryTextProperties.color = UIColor.tertiaryLabelColor;
+            } else if (!self.cloudFolder.length) {
+                cfg.textProperties.color = self.view.tintColor;
+            }
             c.contentConfiguration = cfg;
         } else {
             UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
             cfg.text = @"Turn off cloud saves";
-            cfg.textProperties.color = UIColor.systemRedColor;
+            cfg.textProperties.color = disabled ? UIColor.tertiaryLabelColor : UIColor.systemRedColor;
             c.contentConfiguration = cfg;
         }
         return c;
@@ -1850,23 +1871,32 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    if (ip.section != self.cloudSection) return;
+    if (ip.section != self.cloudSection || self.syncChecking) return;
     if (ip.row == 0) {
         UIDocumentPickerViewController *pk = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];
         pk.delegate = self; pk.allowsMultipleSelection = NO;
         [self presentViewController:pk animated:YES completion:nil];
     } else {
         dm_clear_cloud_saves();
+        self.cloudNote = @"";
         [self refreshCloud];
         [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:self.cloudSection] withRowAnimation:UITableViewRowAnimationNone];
+        post_a11y_announcement(@"Cloud saves turned off");
     }
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
-    if (url) dm_store_cloud_saves(url);
+    if (url) {
+        if (dm_store_cloud_saves(url)) {
+            self.cloudNote = @"Saved. The game uses this folder when you press Play.";
+        } else {
+            self.cloudNote = @"That folder could not be remembered. Try a different folder in iCloud Drive.";
+        }
+    }
     [self refreshCloud];
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:self.cloudSection] withRowAnimation:UITableViewRowAnimationNone];
+    if (url && self.cloudNote.length) post_a11y_announcement(self.cloudNote);
 }
 
 - (BOOL)hasDependentSettings:(NSString *)env {
@@ -1938,11 +1968,14 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 @property (strong) DmLauncherModel *m;
 @property (copy) void (^play)(void);
 @property (strong) UIButton *playButton;
+@property (strong) UIButton *playWithoutCloudButton;
+@property (strong) DmSettingsVC *settingsVC;
 @property (strong) NSArray<NSLayoutConstraint *> *regularConstraints;
 @property (strong) NSArray<NSLayoutConstraint *> *stackedConstraints;
 @property BOOL hasAppliedLayout;
 @property BOOL isStackedLayout;
 @property BOOL checkingSync;
+@property NSUInteger syncCheckToken;
 @end
 
 @implementation DmLauncherVC
@@ -1977,6 +2010,19 @@ static UIImage *app_icon(void) {
         self.playButton.configuration = cfg;
     }
     self.playButton.enabled = !checking;
+    self.playWithoutCloudButton.hidden = !checking;
+}
+- (void)setSyncCheckingState:(BOOL)checking {
+    self.checkingSync = checking;
+    [self setPlayButtonChecking:checking];
+    self.settingsVC.syncChecking = checking;
+}
+- (void)playWithoutCloud {
+    if (!self.checkingSync) return;
+    self.syncCheckToken++;
+    [self setSyncCheckingState:NO];
+    post_a11y_announcement(@"Skipping iCloud check. Starting game offline.");
+    [self startWithChoice:@"offline"];
 }
 - (void)checkCloudAndPlay {
     if (self.checkingSync) return;
@@ -1985,8 +2031,9 @@ static UIImage *app_icon(void) {
     NSString *saveStr = account_save_dir(slot);
     const char *syncDir = getenv("DM_SAVE_SYNC"), *title = dm_save_title();
     if (!saveStr.length || !syncDir || !*syncDir || !strcmp(syncDir, "0") || !title || !*title) { [self startWithChoice:nil]; return; }
-    self.checkingSync = YES;
-    [self setPlayButtonChecking:YES];
+    self.syncCheckToken++;
+    NSUInteger token = self.syncCheckToken;
+    [self setSyncCheckingState:YES];
     post_a11y_announcement(@"Checking iCloud saves");
     NSString *syncStr = @(syncDir), *titleStr = @(title);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1994,8 +2041,8 @@ static UIImage *app_icon(void) {
         int rc = save_sync_report_user(saveStr.UTF8String, titleStr.UTF8String, syncStr.UTF8String, slot, 60000, buf, sizeof buf);
         NSString *line = rc == 0 ? @(buf) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.checkingSync = NO;
-            [self setPlayButtonChecking:NO];
+            if (token != self.syncCheckToken || !self.checkingSync) return;
+            [self setSyncCheckingState:NO];
             if (!line) {
                 post_a11y_announcement(@"iCloud check finished. Starting game.");
                 [self startWithChoice:nil];
@@ -2071,6 +2118,7 @@ static UIImage *app_icon(void) {
 - (void)handleTraitChange {
     [self updateLayoutForTraits:self.traitCollection];
     [self.playButton setNeedsUpdateConfiguration];
+    [self.playWithoutCloudButton setNeedsUpdateConfiguration];
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2128,10 +2176,31 @@ static UIImage *app_icon(void) {
         [b.widthAnchor constraintGreaterThanOrEqualToConstant:44],
         [b.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
 
+    UIButtonConfiguration *skipCfg = [UIButtonConfiguration plainButtonConfiguration];
+    skipCfg.title = @"Play Without It";
+    skipCfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+    skipCfg.contentInsets = NSDirectionalEdgeInsetsMake(10, 12, 10, 12);
+    skipCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary *out = [incoming mutableCopy];
+        out[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleCallout];
+        return out;
+    };
+    UIButton *skip = [UIButton buttonWithConfiguration:skipCfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) { [w playWithoutCloud]; }]];
+    skip.titleLabel.adjustsFontForContentSizeCategory = YES;
+    skip.accessibilityHint = @"Skips the iCloud save check and starts with this device's save.";
+    skip.hidden = YES;
+    self.playWithoutCloudButton = skip;
+    [card addArrangedSubview:skip];
+    [NSLayoutConstraint activateConstraints:@[
+        [skip.widthAnchor constraintLessThanOrEqualToAnchor:card.widthAnchor],
+        [skip.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+        [skip.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
+
     [cardContent addSubview:card];
     [self.view addSubview:cardScroll];
 
     DmSettingsVC *list = [[DmSettingsVC alloc] initWithStyle:UITableViewStyleInsetGrouped]; list.m = self.m;
+    self.settingsVC = list;
     [self addChildViewController:list]; list.view.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:list.view]; [list didMoveToParentViewController:self];
     UIView *v = self.view; UILayoutGuide *safe = v.safeAreaLayoutGuide;
 
