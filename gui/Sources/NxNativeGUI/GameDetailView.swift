@@ -16,6 +16,11 @@ struct GameDetailView: View {
         var id: String { rawValue }
     }
 
+    private struct ActionFeedback: Equatable {
+        let message: String
+        let isError: Bool
+    }
+
     @State private var selectedTab: DetailTab = .settings
     @State private var settingsFile: LauncherSettingsFile?
     @State private var settingValues: [String: String] = [:]
@@ -28,22 +33,24 @@ struct GameDetailView: View {
     @State private var keyMap = ""
     @State private var padMap = ""
     @State private var playerEnvText = ""
-    @State private var envSaveFeedback: String?
+    @State private var envSaveFeedback: ActionFeedback?
 
     @State private var cheatsOverview: CheatsOverview?
     @State private var cheatImportError: String?
     @State private var saveSummary: SaveSummary?
-    @State private var backupMessage: String?
+    @State private var backupMessage: ActionFeedback?
 
     @State private var logSnapshot: LogSnapshot?
     @State private var showingPreviousLog = false
     @State private var logRedOnly = false
     @State private var logSearch = ""
+    @State private var copiedLogToken: UUID?
     @State private var missingSourcePath: String?
     @State private var showingTrashConfirmation = false
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
+    @State private var activeGameID = ""
     @State private var copiedBuildID: String?
     @State private var isHoveringArtwork = false
 
@@ -138,6 +145,7 @@ struct GameDetailView: View {
             }
         }
         .onChange(of: showingPreviousLog) { _, _ in
+            copiedLogToken = nil
             if selectedTab == .logs {
                 reloadLog()
             } else {
@@ -187,12 +195,7 @@ struct GameDetailView: View {
                     Text(game.name)
                         .font(.title3.weight(.bold))
                         .lineLimit(2)
-                    Text(game.isSwitch2 ? "Switch 2" : "Switch")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(game.isSwitch2 ? Color.red.opacity(0.18) : Color.secondary.opacity(0.15), in: Capsule())
-                        .foregroundStyle(game.isSwitch2 ? .red : .secondary)
+                    StatusBadge(game.isSwitch2 ? "Switch 2" : "Switch", tone: game.isSwitch2 ? .danger : .neutral)
                 }
 
                 HStack(spacing: 10) {
@@ -486,9 +489,9 @@ struct GameDetailView: View {
                             .accessibilityLabel("Player environment overrides")
                         HStack {
                             if let envSaveFeedback {
-                                Text(envSaveFeedback)
+                                Text(envSaveFeedback.message)
                                     .font(.caption)
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(envSaveFeedback.isError ? .red : .green)
                             }
                             Spacer()
                             Button("Save env.txt") {
@@ -847,9 +850,9 @@ struct GameDetailView: View {
                         }
 
                         if let backupMessage {
-                            Text(backupMessage)
+                            Text(backupMessage.message)
                                 .font(.caption)
-                                .foregroundStyle(.green)
+                                .foregroundStyle(backupMessage.isError ? .red : .green)
                         }
                     }
                     .padding(8)
@@ -904,12 +907,10 @@ struct GameDetailView: View {
                 }
 
                 Button {
-                    if let text = logSnapshot?.content, !text.isEmpty {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                    }
+                    copyLog()
                 } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
+                    Label(copiedLogToken != nil ? "Copied" : "Copy",
+                          systemImage: copiedLogToken != nil ? "checkmark" : "doc.on.doc")
                 }
                 .disabled(logSnapshot?.exists != true)
 
@@ -972,11 +973,20 @@ struct GameDetailView: View {
                                 updatingPrewarm = true
                                 prewarmStatus = "Checking GitHub…"
                                 let target = game
+                                activeGameID = target.id
                                 Task.detached(priority: .userInitiated) {
                                     let result = PrewarmListUpdate.run(target)
                                     await MainActor.run {
+                                        guard activeGameID == target.id else { return }
                                         prewarmStatus = result.summary
                                         updatingPrewarm = false
+                                        let priority: NSAccessibilityPriorityLevel
+                                        if case .failed = result {
+                                            priority = .high
+                                        } else {
+                                            priority = .medium
+                                        }
+                                        AccessibilityAnnouncer.announce(result.summary, priority: priority)
                                     }
                                 }
                             }
@@ -1006,7 +1016,15 @@ struct GameDetailView: View {
     }
 
     private func reloadAll() {
+        let gameChanged = activeGameID != game.id
+        activeGameID = game.id
+        if gameChanged {
+            updatingPrewarm = false
+            copiedBuildID = nil
+        }
         cheatImportError = nil
+        backupMessage = nil
+        copiedLogToken = nil
         reloadSettings()
         reloadCheats()
         saveSummary = SaveAndLogInspector.inspectSaves(for: game)
@@ -1087,6 +1105,22 @@ struct GameDetailView: View {
         }
     }
 
+    private func copyLog() {
+        guard let text = logSnapshot?.content, !text.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let token = UUID()
+        copiedLogToken = token
+        let announcement = showingPreviousLog ? "Copied previous log to clipboard" : "Copied latest log to clipboard"
+        AccessibilityAnnouncer.announce(announcement)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedLogToken == token {
+                copiedLogToken = nil
+            }
+        }
+    }
+
     private func importCheatFile() {
         let panel = NSOpenPanel()
         panel.title = "Import Atmosphère Cheat File (.txt)"
@@ -1130,12 +1164,12 @@ struct GameDetailView: View {
             reloadSettings()
             reloadCheats()
             saveSummary = SaveAndLogInspector.inspectSaves(for: game)
-            envSaveFeedback = "Saved"
+            envSaveFeedback = ActionFeedback(message: "Saved", isError: false)
             AccessibilityAnnouncer.announce("Saved env.txt")
         } catch {
             let errorMessage = "Error: \(error.localizedDescription)"
-            envSaveFeedback = errorMessage
-            AccessibilityAnnouncer.announce(errorMessage)
+            envSaveFeedback = ActionFeedback(message: errorMessage, isError: true)
+            AccessibilityAnnouncer.announce(errorMessage, priority: .high)
         }
     }
 
@@ -1148,10 +1182,14 @@ struct GameDetailView: View {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 let dest = try SaveAndLogInspector.backupSaves(for: game, to: url)
-                backupMessage = "Backup created at \(dest.lastPathComponent)"
+                let message = "Backup created at \(dest.lastPathComponent)"
+                backupMessage = ActionFeedback(message: message, isError: false)
+                AccessibilityAnnouncer.announce(message, priority: .medium)
                 NSWorkspace.shared.activateFileViewerSelecting([dest])
             } catch {
-                backupMessage = "Backup failed: \(error.localizedDescription)"
+                let message = "Backup failed: \(error.localizedDescription)"
+                backupMessage = ActionFeedback(message: message, isError: true)
+                AccessibilityAnnouncer.announce(message, priority: .high)
             }
         }
     }
