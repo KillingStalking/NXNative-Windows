@@ -73,7 +73,6 @@ PLAYER_ENV_BLOCK = frozenset({
     'DM_OODLE_SERVE',
     'DM_PATCH_FRONT',
     'DM_PREWARM_UPLOAD_URL',
-    'DM_PSO_DEFAULT_GPU',
     'DM_PSO_GPUS',
     'DM_PSO_HOST',
     'DM_PSO_IOS_MIN',
@@ -95,7 +94,7 @@ PLAYER_ENV_BLOCK = frozenset({
 
 
 def tracked():
-    out = subprocess.run(['git', 'ls-files', 'dm', 'scripts', 'docs', 'README.md'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')
+    out = subprocess.run(['git', 'ls-files', 'dm', 'gui', 'scripts', 'docs', 'README.md'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')
     return [p for p in out if p and 'third_party' not in p.split('/')]
 
 
@@ -103,6 +102,7 @@ def scan():
     """({switch: files that read it}, {name quoted in the docs: docs})"""
     reads, docs, macros, direct = {}, {}, set(), set()
     for p in tracked():
+        if p == 'dm/ios/Sources/player_env.h': continue   # generated from docs/env_switches.tsv; never feeds back into the catalog
         path = REPO / p
         if not path.is_file(): continue
         text = path.read_text(errors='replace')
@@ -114,12 +114,13 @@ def scan():
         # them from the environment (DM_GAME_ENV, which overrides the profile's macro of that name)
         macros |= set(re.findall(r'#\s*define\s+(' + NAME + r')', text))
         for body in re.findall(r'\benum\s*\w*\s*\{([^}]*)\}', text): macros |= set(re.findall(r'\b(' + NAME + r')\s*=', body))   # enum constants too (dm.h DM_QUIT_ARCH_MS)
-        if '/tests/' in p:   # a test's own switches only; the names in its fixtures are data
+        is_test = '/tests/' in p.lower()
+        if is_test:   # a test's own switches only; the names in its fixtures are data
             found = re.findall(READ, text)
         elif p.endswith('.sh'): found = re.findall(r'\$\{?(' + NAME + r')\b', text) + re.findall(r'["\'](' + NAME + r')["\']', text)
         else: found = re.findall(r'["\'](' + NAME + r')=?["\']', text)   # any quoted name: helpers such as envdir("DM_TEMP", …) read it for their caller
         direct |= set(re.findall(READ, text))
-        if '/tests/' not in p:
+        if not is_test:
             for fam in set(re.findall(r'["\'](' + NAME + r'_)%[duix]', text)): reads.setdefault(fam + '<n>', set()).add(p)
         for n in set(found): reads.setdefault(n, set()).add(p)
     for n in macros - direct: reads.pop(n, None); docs.pop(n, None)
@@ -128,7 +129,7 @@ def scan():
 
 def guess(name, files, player):   # a new row's class, for whoever writes its meaning to correct
     if name in player: return 'player'
-    if all('/tests/' in f for f in files): return 'test'
+    if all('/tests/' in f.lower() for f in files): return 'test'
     if re.search(r'_(DIR|PATH|FILE|ROOT)$', name): return 'path'
     return 'diagnostic'
 
