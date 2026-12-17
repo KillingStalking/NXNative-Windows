@@ -280,7 +280,8 @@ class Choice(Surface):
 
 class BuildButton(tk.Canvas):
     """The main action: a pink pill that turns into the build's progress bar while it runs"""
-    H = 58
+    PAD = 5
+    H = 62
     def __init__(self, master, command):
         super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
         self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
@@ -299,41 +300,48 @@ class BuildButton(tk.Canvas):
         self.configure(cursor='hand2' if state in ('ready', 'done') else 'arrow'); self.draw()
 
     def _pill(self, w, upto, grad):   # fast stadium fill: <= 32 horizontal bands clipped by rounded caps (instead of ~800 per-pixel lines)
-        h, r = self.H - 6, (self.H - 6) / 2
-        upto = max(0.0, min(float(w), float(upto)))
+        pad = self.PAD
+        inner_w = w - 2 * pad
+        if inner_w <= 0: return
+        h, r = self.H - 2 * pad, (self.H - 2 * pad) / 2
+        upto = max(0.0, min(float(inner_w), float(upto)))
         if upto <= 0: return
-        y0, y1 = 3, 3 + h
+        x0, y0, y1 = pad, pad, self.H - pad
         left_col = mix(grad[0], grad[1], 0.0)
-        right_col = mix(grad[0], grad[1], min(1.0, upto / max(1.0, w)))
+        right_col = mix(grad[0], grad[1], min(1.0, upto / max(1.0, inner_w)))
         if upto <= h:
-            rounded(self, 0, y0, max(2, upto), y1, h // 2, fill=left_col, outline='')
+            rounded(self, x0, y0, x0 + min(float(inner_w), max(2.0, upto)), y1, h // 2, fill=left_col, outline='')
             return
-        self.create_oval(0, y0, h, y1, fill=left_col, outline='')
-        self.create_oval(upto - h, y0, upto, y1, fill=right_col, outline='')
-        x_start, x_end = r, upto - r
+        self.create_oval(x0, y0, x0 + h, y1, fill=left_col, outline='')
+        self.create_oval(x0 + upto - h, y0, x0 + upto, y1, fill=right_col, outline='')
+        x_start, x_end = x0 + r, x0 + upto - r
         if x_end > x_start:
             bands = min(24, max(1, int((x_end - x_start) // 16)))
             step = (x_end - x_start) / bands
             for i in range(bands):
                 bx1 = x_start + i * step
                 bx2 = x_start + (i + 1) * step + 1
-                col = mix(grad[0], grad[1], (bx1 + bx2) / (2.0 * max(1.0, w)))
+                t = ((bx1 + bx2) / 2.0 - x0) / max(1.0, inner_w)
+                col = mix(grad[0], grad[1], max(0.0, min(1.0, t)))
                 self.create_rectangle(bx1, y0, min(bx2, x_end + 1), y1, fill=col, outline='')
 
     def draw(self):
         self.delete('all'); w = self.winfo_width()
-        if w < 10: return
-        h = self.H - 6
+        pad = self.PAD
+        if w < 2 * pad + 4: return
+        inner_w = w - 2 * pad
+        h = self.H - 2 * pad
+        x0, y0, x1, y1 = pad, pad, w - pad, self.H - pad
         if self.state == 'disabled':
-            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
+            rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
             self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
         elif self.state == 'running':
-            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
-            if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
-            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
-            self.create_text(w - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
+            rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
+            if self.frac > 0: self._pill(w, max(h, inner_w * self.frac), GRAD)
+            self.create_text(x0 + 24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
+            self.create_text(x1 - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
         else:
-            self._pill(w, w, GRAD_HI if self.hover else GRAD)
+            self._pill(w, inner_w, GRAD_HI if self.hover else GRAD)
             self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
         if self.focused:
             rounded(self, 2, 2, w - 2, self.H - 2, (self.H - 4) // 2, fill='', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
