@@ -864,7 +864,7 @@ void front_save_failed(int err) {
         while (vc.presentedViewController) vc = vc.presentedViewController;
         if (!vc) { LOG("[RED] front end: no window for the save-failure alert errno=%d", err); return; }
         NSString *m = err == ENOSPC ? @"Storage is full, so progress was not saved. Free up space and save again."
-                                    : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
+                                    : @"Progress could not be saved. Check available storage and try saving again.";
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [vc presentViewController:a animated:YES completion:nil];

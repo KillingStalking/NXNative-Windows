@@ -18,7 +18,7 @@ private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
 enum PrewarmUpload {
     static let setting = "prewarm.upload"
     static let label = "Contribute prewarm lists automatically"
-    static let detail = "Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox."
+    static let detail = "Downloads the latest community prewarm list and shares only newly discovered shader entries, along with the game ID and version, to help improve future updates."
     static let filteredHeader = "# prewarm-filtered-v2"
     private static let receipt = "prewarm.uploadedDigest"
     private static let maxBytes = 32 * 1024 * 1024
@@ -449,7 +449,7 @@ enum PrewarmManifestUpdate {
     static func installedSummary(file: URL? = destinationFile, defaults: UserDefaults = .standard) -> String? {
         guard let file, FileManager.default.fileExists(atPath: file.path) else { return nil }
         let count = defaults.integer(forKey: rowsKey)
-        if count > 0 { return "Downloaded list active (\(count.formatted()) pipelines)." }
+        if count > 0 { return "Downloaded list active (\(count.formatted()) shader entries)." }
         return "Downloaded prewarm list active."
     }
 
