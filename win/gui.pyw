@@ -30,6 +30,7 @@ GRAD = ((0xcf, 0x16, 0x66), (0xc7, 0x13, 0x61))       # the Build button: pink w
 GRAD_HI = ((0xd4, 0x18, 0x6a), (0xcc, 0x14, 0x64))
 OK, BAD = '#46e0a0', '#ff5c7a'
 RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
+ERR_BG, ERR_OUTLINE = '#1c1015', '#d94866'
 CAP_BG, DROP_BG, DROP_OUTLINE, LOG_BG = '#1b111c', '#16161c', '#6c6c80', '#0d0d11'
 SCROLL_THUMB, SCROLL_ARROW = '#626275', TEXT
 FONT = 'Segoe UI Variable Text'
@@ -150,6 +151,119 @@ def parse_capture_ipa(msg):
     ipa = m.group(1).strip()
     m2 = re.search(r'Copy\s+"([^"]+)"\s+to\s+(.+?)\.\s*3\)', msg)
     return ipa, (m2.group(1) if m2 else ''), (m2.group(2).strip() if m2 else '')
+
+
+def select_root_error(red_errors, generic_errors=(), fallback=''):
+    """Return the first [RED] root-cause error, else the first generic error, else fallback."""
+    for seq in (red_errors or (), generic_errors or ()):
+        for line in seq:
+            cleaned = re.sub(r'^\[RED\]\s*', '', str(line).strip())
+            if cleaned:
+                return cleaned
+    return fallback
+
+
+def resolve_logs_dir(build_dir='', game_dir='', title_id=''):
+    """Resolve the best existing logs directory: <build_dir>/logs, else <game_dir>/<title_id>_build/logs, else parent build/game folder, else None."""
+    candidates = []
+    if build_dir:
+        bd = Path(build_dir)
+        candidates.append(bd / 'logs')
+    if game_dir and title_id:
+        candidates.append(Path(game_dir) / f'{title_id}_build' / 'logs')
+    if build_dir:
+        candidates.append(Path(build_dir))
+    if game_dir and title_id:
+        candidates.append(Path(game_dir) / f'{title_id}_build')
+    if game_dir:
+        candidates.append(Path(game_dir))
+    for p in candidates:
+        try:
+            if p.is_dir():
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def redact_home_paths(text, home=None):
+    """Redact user home directory paths from diagnostic text before sharing."""
+    if not text:
+        return ''
+    out = str(text)
+    home_str = str(Path.home()) if home is None else str(home)
+    if home_str:
+        norm = home_str.rstrip('/\\')
+        if norm:
+            pat = re.sub(r'[/\\]+', r'[/\\\\]+', re.escape(norm))
+            out = re.sub(pat, '<HOME>', out, flags=re.IGNORECASE)
+    out = re.sub(r'([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s"\':]+', r'\1<USER>', out, flags=re.IGNORECASE)
+    out = re.sub(r'(/(?:home|Users)/)[^/\s"\':]+', r'\1<USER>', out)
+    return out
+
+
+def format_diagnostics(root_error='', exit_code=None, stage='', doctor_results=None,
+                       recent_lines=None, logs_dir='', home=None):
+    """Format copyable build diagnostics with user home paths redacted."""
+    parts = ['NXNative for Windows — Build Diagnostics']
+    parts.append(f'Error: {root_error.strip()}' if root_error and str(root_error).strip() else 'Error: (none)')
+    if exit_code is not None:
+        parts.append(f'Exit code: {exit_code}')
+    if stage:
+        parts.append(f'Failing stage: {stage}')
+    if logs_dir:
+        parts.append(f'Logs folder: {logs_dir}')
+    if doctor_results:
+        parts.append('')
+        parts.append('Toolchain:')
+        for r in doctor_results:
+            ok = bool(r.get('ok'))
+            req = r.get('required', True)
+            mark = 'ok' if ok else ('MISSING' if req else 'missing (optional)')
+            name = r.get('name', '')
+            detail = r.get('detail', '')
+            parts.append(f'  [{mark}] {name}' + (f': {detail}' if detail else ''))
+    lines = [str(ln).rstrip() for ln in (recent_lines or ()) if str(ln).strip()]
+    if lines:
+        parts.append('')
+        parts.append('Recent log lines:')
+        for ln in lines[-30:]:
+            parts.append('  ' + ln)
+    return redact_home_paths('\n'.join(parts), home=home)
+
+
+def match_error_hint(error_text):
+    """Map common build failures (missing nsz, invalid prod.keys, missing toolchain) to an inline recovery action."""
+    if not error_text:
+        return None
+    low = str(error_text).casefold()
+    if ('pip install nsz' in low or 'need the nsz tool' in low
+            or ('nsz' in low and any(k in low for k in ('not found', 'missing', 'no --keys', '5.0 or later', 'no module named', 'install')))):
+        return {
+            'action': 'install_nsz',
+            'label': 'Install nsz',
+            'hint': 'Compressed NSZ / XCZ files need the optional nsz Python package.',
+        }
+    if ('prod.keys' in low or 'master_key' in low or 'master key' in low
+            or 'titlekey' in low or 'title key' in low or 'keyset' in low
+            or 'missing key' in low or 'invalid key' in low or 'keys are older than the game' in low):
+        return {
+            'action': 'pick_keys',
+            'label': 'Choose prod.keys',
+            'hint': 'Select an up-to-date prod.keys file dumped from your own Switch.',
+        }
+    if ('missing on this pc' in low or 'win/doctor.py' in low or 'win\\doctor.py' in low
+            or 'metal compiler' in low or 'metaltoolchain' in low
+            or 'iphoneos sdk' in low or 'iphoneos.sdk' in low
+            or 'dmsh_xlate' in low or 'nx_extract' in low
+            or (any(t in low for t in ('toolchain', 'ld64.lld', 'spirv-cross', 'llvm', 'clang', 'dotnet'))
+                and any(k in low for k in ('missing', 'not found', 'does not run')))):
+        return {
+            'action': 'open_doctor',
+            'label': 'Open Toolchain Check',
+            'hint': 'One or more required build tools are missing. Open Toolchain Check to install or configure them.',
+        }
+    return None
 
 
 def mix(a, b, t): return '#%02x%02x%02x' % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
@@ -458,6 +572,9 @@ class App(tk.Tk):
         self._doctor_box = None
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._log_buf, self._log_batching = [], False
+        self.warn, self.red_errors, self.generic_errors = [], [], []
+        self.active_stage, self.build_folder = '', ''
+        self.err_logs_dir, self._last_failure = None, None
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
         self.after(500, self._tick)
@@ -604,9 +721,9 @@ class App(tk.Tk):
         # build
         self.btn = BuildButton(wrap, self._start); self.btn.pack(fill='x')
         under = tk.Frame(wrap, bg=BG); under.pack(fill='x', pady=(10, 0), padx=4)
-        self.status = tk.Label(under, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.status.pack(side='left', fill='x', expand=True)
-        self.cancel = Link(under, 'Cancel', self._cancel, bg=BG, color=BAD)
         self.det_link = Link(under, 'Show details', self._toggle_details, bg=BG, color=MUTED); self.det_link.pack(side='right')
+        self.cancel = Link(under, 'Cancel', self._cancel, bg=BG, color=BAD)
+        self.status = tk.Label(under, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.status.pack(side='left', fill='x', expand=True)
 
         # result
         self.result = Surface(wrap, fill=RES_BG, outline=RES_OUTLINE)
@@ -627,6 +744,23 @@ class App(tk.Tk):
         self.cap_path = tk.Label(ct, text='', bg=CAP_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
         self.cap_hint = tk.Label(ct, text='', bg=CAP_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480); self.cap_hint.pack(fill='x')
         Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG).pack(side='right', padx=(10, 0))
+
+        # failure diagnostics card
+        self.err_card = Surface(wrap, fill=ERR_BG, outline=ERR_OUTLINE)
+        eb = self.err_card.body; eb.configure(bg=ERR_BG)
+        etop = tk.Frame(eb, bg=ERR_BG); etop.pack(fill='x')
+        tk.Label(etop, text='!', bg=ERR_BG, fg=BAD, font=(FONT_D, 18, 'bold')).pack(side='left', anchor='n', padx=(0, 12))
+        et = tk.Frame(etop, bg=ERR_BG); et.pack(side='left', fill='x', expand=True)
+        tk.Label(et, text='Build failed', bg=ERR_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
+        self.err_msg = tk.Label(et, text='', bg=ERR_BG, fg=BAD, font=(FONT, 9), anchor='w', justify='left', wraplength=600); self.err_msg.pack(fill='x', pady=(2, 0))
+        self.err_logs = tk.Label(et, text='', bg=ERR_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=600); self.err_logs.pack(fill='x', pady=(2, 0))
+        self.err_hint = tk.Label(et, text='', bg=ERR_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=600)
+        et.bind('<Configure>', lambda e: (
+            self.err_msg.configure(wraplength=max(220, e.width)),
+            self.err_logs.configure(wraplength=max(220, e.width)),
+            self.err_hint.configure(wraplength=max(220, e.width)),
+        ))
+        self.err_actions = tk.Frame(eb, bg=ERR_BG); self.err_actions.pack(fill='x', pady=(10, 0))
 
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
@@ -921,7 +1055,7 @@ class App(tk.Tk):
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
                 if k.is_file(): self.keys = str(k); break
-        self.result.pack_forget(); self.cap_card.pack_forget(); self._refresh()
+        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget(); self._refresh()
 
     def _remove(self, i):
         if self.proc or self.staging: return
@@ -1026,7 +1160,7 @@ class App(tk.Tk):
         if self.files and not self.keys:
             candidate = Path(self.files[0]).parent / 'prod.keys'
             if candidate.is_file(): self.keys = str(candidate)
-        self.result.pack_forget(); self.cap_card.pack_forget()
+        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
         self.live.configure(text=game.get('name', ''))
         self._refresh()
 
@@ -1624,7 +1758,7 @@ class App(tk.Tk):
             return self._launch_build(snap, Path(snap['files'][0]), None)
         self.staging, self.cancelled = True, False
         self.current, self.stages, self.queued_job = game, [], queued
-        self.result.pack_forget(); self.cap_card.pack_forget()
+        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
         self._clear_log()
         self._queue_label()
         self.btn.set('running', 'Staging game files…', 0.0)
@@ -1651,6 +1785,9 @@ class App(tk.Tk):
         self._write(f'Game input  {folder}\n', 'dim')
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
         self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
+        self.red_errors, self.generic_errors = [], []
+        self.active_stage, self.build_folder = '', str(folder)
+        self.err_logs_dir, self._last_failure = None, None
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         env['NXW_MODS_ENABLED'] = '1' if snap['mods_enabled'] else '0'
         env['NXW_ACHIEVEMENTS'] = '1' if snap['achievements'] else '0'
@@ -1660,7 +1797,7 @@ class App(tk.Tk):
             self.proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
         except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return False
-        self.result.pack_forget(); self.cap_card.pack_forget()
+        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
         self.current, self.stages, self.queued_job, self.cancelled = snap['game'], [], snap['queued'], False
         self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
@@ -1730,7 +1867,15 @@ class App(tk.Tk):
                     if v.strip():
                         cap = parse_capture_ipa(v)
                         if cap: self.cap_info = cap
-                        if self.proc and ('[RED]' in v or 'Error' in v): self.warn.append(v.strip())
+                        if self.proc:
+                            if '[RED]' in v:
+                                red_msg = v.split('[RED]', 1)[1].strip() or v.strip()
+                                self.red_errors.append(red_msg)
+                                self.warn.append(red_msg)
+                            elif 'Error' in v:
+                                err_msg = v.strip()
+                                self.generic_errors.append(err_msg)
+                                self.warn.append(err_msg)
                         self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
                 elif kind == 'staged': self._staged(*v)
                 elif kind == 'cache':
@@ -1773,6 +1918,7 @@ class App(tk.Tk):
             if ev.get('icon'): self.current['cover'] = ev['icon']
         elif e == 'stage':
             k, self.n = ev.get('k', 0), max(ev.get('n', 1), 1); self.k = k
+            self.active_stage = ev.get('name', '')
             self.btn.set('running', self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
         elif e == 'step':
             self.btn.set('running', self._stage_text(ev.get('k', 1), ev.get('name', ''), ev.get('step', '')))
@@ -1801,7 +1947,14 @@ class App(tk.Tk):
             if m: self.out_ipa = m.group(1)
             cap = parse_capture_ipa(msg)
             if cap: self.cap_info = cap
-            if '[RED]' in msg: self.warn.append(msg.split('[RED]', 1)[1].strip())
+            if '[RED]' in msg:
+                red_msg = msg.split('[RED]', 1)[1].strip() or msg.strip()
+                self.red_errors.append(red_msg)
+                self.warn.append(red_msg)
+            elif 'Error' in msg:
+                err_msg = msg.strip()
+                self.generic_errors.append(err_msg)
+                self.warn.append(err_msg)
             self._write(msg + '\n', 'red' if '[RED]' in msg else 'dim')
 
     def _done(self, rc):
@@ -1811,8 +1964,14 @@ class App(tk.Tk):
         status = ('Cancelled' if self.cancelled else 'Ready' if rc == 0 and self.out_ipa
                   else 'Capture' if capture else 'Failed')
         output = self.out_ipa if status == 'Ready' else self.cap_info[0] if status == 'Capture' else ''
+        build_dir = self.current.get('build', '') if self.current else ''
+        tid = self.current.get('title_id', '') if self.current else ''
+        cur_files = (self.current.get('files') if self.current else None) or self.files
+        game_dir = self.build_folder or (str(Path(cur_files[0]).parent) if cur_files else '')
+        root_err = select_root_error(self.red_errors, self.generic_errors)
         if status == 'Failed':
-            self.current['error'] = self.warn[-1][:500] if self.warn else f'Builder exit {rc}. Check the stage logs.'
+            fallback_err = f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'
+            self.current['error'] = (root_err or fallback_err)[:500]
         try:
             self.library.finish(self.current, status, took, self.stages, output, self.queued_job)
         except OSError as exc:
@@ -1850,11 +2009,23 @@ class App(tk.Tk):
             self.cancelled = False
         else:
             self._refresh()
-            last = self.warn[-1] if self.warn else ''
-            self.status.configure(text=('Build stopped: ' + last[:140] + ('…' if len(last) > 140 else '')) if last else ('Build stopped. See details.' if rc else 'Finished, but the log named no IPA.'), fg=BAD)
-            if rc and not getattr(self, 'cancelled', False):
-                self._write(f'\nThe build stopped (exit code {rc}). Each stage\'s full log is in <TitleID>_build\\logs next to the game files.\n', 'red')
-                if not self.details: self._toggle_details()
+            logs_dir = resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid)
+            if not logs_dir and cur_files:
+                logs_dir = resolve_logs_dir(build_dir=build_dir, game_dir=str(Path(cur_files[0]).parent), title_id=tid)
+            self.status.configure(text=('Build stopped: ' + root_err[:140] + ('…' if len(root_err) > 140 else '')) if root_err else ('Build stopped. See details.' if rc else 'Finished, but the log named no IPA.'), fg=BAD)
+            if status == 'Failed':
+                if rc:
+                    if logs_dir:
+                        self._write(f'\nThe build stopped (exit code {rc}). Stage logs folder: {logs_dir}\n', 'red')
+                    else:
+                        self._write(f'\nThe build stopped (exit code {rc}) before stage logs were created.\n', 'red')
+                    if not self.details: self._toggle_details()
+                failed_stage = next((s['name'] for s in reversed(self.stages) if not s.get('ok', True)), '') or self.active_stage
+                recent = self.log.get('1.0', 'end-1c').splitlines()[-40:]
+                self._show_error_card(
+                    root_err or (f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'),
+                    logs_dir, rc, failed_stage, recent,
+                )
             self.cancelled = False
 
     def _doctor_done(self, results):
@@ -1889,6 +2060,67 @@ class App(tk.Tk):
         else:
             opener = shutil.which('xdg-open') or shutil.which('open')
             if opener: subprocess.Popen([opener, str(p.parent)])
+
+    def _open_folder(self, path):
+        if not (path and Path(path).exists()): return
+        p = Path(path)
+        if p.is_dir():
+            if os.name == 'nt':
+                os.startfile(str(p))
+            else:
+                opener = shutil.which('xdg-open') or shutil.which('open')
+                if opener: subprocess.Popen([opener, str(p)])
+        else:
+            self._reveal_in_folder(p)
+
+    def _show_error_card(self, root_err, logs_dir, exit_code, stage, recent_lines):
+        self.err_logs_dir = logs_dir
+        self._last_failure = dict(root_error=root_err, exit_code=exit_code, stage=stage,
+                                  recent_lines=list(recent_lines), logs_dir=str(logs_dir) if logs_dir else '')
+        self.err_msg.configure(text=root_err)
+        self.err_logs.configure(text=f'Logs folder: {logs_dir}' if logs_dir else 'Logs folder: not created yet')
+        hint = match_error_hint(root_err)
+        if hint:
+            self.err_hint.configure(text=hint['hint'])
+            self.err_hint.pack(fill='x', pady=(4, 0))
+        else:
+            self.err_hint.pack_forget()
+        for wdg in self.err_actions.winfo_children():
+            wdg.destroy()
+        if logs_dir:
+            Ghost(self.err_actions, 'Open logs folder', self._open_err_logs, bg=ERR_BG).pack(side='left', padx=(0, 8))
+        Ghost(self.err_actions, 'Copy diagnostics', self._copy_diagnostics, bg=ERR_BG).pack(side='left', padx=(0, 8))
+        Ghost(self.err_actions, 'Retry', self._start, bg=ERR_BG).pack(side='left', padx=(0, 8))
+        if hint:
+            Ghost(self.err_actions, hint['label'], lambda a=hint['action']: self._run_error_hint(a), bg=ERR_BG).pack(side='left')
+        self.err_card.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
+        self.after_idle(self._fit_all)
+
+    def _open_err_logs(self):
+        self._open_folder(self.err_logs_dir)
+
+    def _copy_diagnostics(self):
+        info = self._last_failure or {}
+        text = format_diagnostics(
+            root_error=info.get('root_error', ''),
+            exit_code=info.get('exit_code'),
+            stage=info.get('stage', ''),
+            doctor_results=self.doctor_results or None,
+            recent_lines=info.get('recent_lines') or (),
+            logs_dir=info.get('logs_dir', ''),
+        )
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+        self.status.configure(text='Diagnostics copied to clipboard (home paths redacted).', fg=OK)
+
+    def _run_error_hint(self, action):
+        if action == 'install_nsz':
+            self._maintenance([console_python(), '-m', 'pip', 'install', 'nsz'])
+        elif action == 'pick_keys':
+            self._pick_keys()
+        elif action == 'open_doctor':
+            self._open_doctor()
 
     def _open_out(self):
         self._reveal_in_folder(self.out_ipa)

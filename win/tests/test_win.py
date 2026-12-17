@@ -1562,6 +1562,7 @@ class DoctorAndGui(unittest.TestCase):
             ('FAINT on FIELD_HI', gui.FAINT, gui.FIELD_HI),
             ('FAINT on FIELD', gui.FAINT, gui.FIELD),
             ('FAINT on RES_BG', gui.FAINT, gui.RES_BG),
+            ('FAINT on ERR_BG', gui.FAINT, gui.ERR_BG),
             ('FAINT on DROP_BG', gui.FAINT, gui.DROP_BG),
             ('FAINT on CAP_BG', gui.FAINT, gui.CAP_BG),
             ('FAINT on CARD', gui.FAINT, gui.CARD),
@@ -1582,12 +1583,14 @@ class DoctorAndGui(unittest.TestCase):
             ('TEXT on FIELD', gui.TEXT, gui.FIELD),
             ('TEXT on FIELD_HI', gui.TEXT, gui.FIELD_HI),
             ('TEXT on RES_BG', gui.TEXT, gui.RES_BG),
+            ('TEXT on ERR_BG', gui.TEXT, gui.ERR_BG),
             ('TEXT on CAP_BG', gui.TEXT, gui.CAP_BG),
             ('TEXT on DROP_BG', gui.TEXT, gui.DROP_BG),
             ('MUTED on BG', gui.MUTED, gui.BG),
             ('MUTED on CARD', gui.MUTED, gui.CARD),
             ('MUTED on FIELD', gui.MUTED, gui.FIELD),
             ('MUTED on RES_BG', gui.MUTED, gui.RES_BG),
+            ('MUTED on ERR_BG', gui.MUTED, gui.ERR_BG),
             ('MUTED on CAP_BG', gui.MUTED, gui.CAP_BG),
             ('OK on CARD', gui.OK, gui.CARD),
             ('OK on FIELD', gui.OK, gui.FIELD),
@@ -1596,6 +1599,7 @@ class DoctorAndGui(unittest.TestCase):
             ('BAD on BG', gui.BAD, gui.BG),
             ('BAD on CARD', gui.BAD, gui.CARD),
             ('BAD on FIELD', gui.BAD, gui.FIELD),
+            ('BAD on ERR_BG', gui.BAD, gui.ERR_BG),
             ('BAD on LOG_BG', gui.BAD, gui.LOG_BG),
             ('PINK on BG', gui.PINK, gui.BG),
             ('PINK on CARD', gui.PINK, gui.CARD),
@@ -1623,6 +1627,7 @@ class DoctorAndGui(unittest.TestCase):
             ('SCROLL_ARROW on SCROLL_THUMB', gui.SCROLL_ARROW, gui.SCROLL_THUMB),
             ('DROP_OUTLINE on CARD', gui.DROP_OUTLINE, gui.CARD),
             ('RES_OUTLINE on BG', gui.RES_OUTLINE, gui.BG),
+            ('ERR_OUTLINE on BG', gui.ERR_OUTLINE, gui.BG),
             ('Choice radio ring (FAINT) on FIELD', gui.FAINT, gui.FIELD),
             ('GRAD[0] on FIELD', gui.GRAD[0], gui.FIELD),
             ('GRAD[1] on FIELD', gui.GRAD[1], gui.FIELD),
@@ -1718,6 +1723,135 @@ class DoctorAndGui(unittest.TestCase):
                 self.assertGreaterEqual(y0 - inner_top, 2.0, f'{state} {kind} top gap < 2px')
                 self.assertGreaterEqual(inner_right - x1, 2.0, f'{state} {kind} right gap < 2px')
                 self.assertGreaterEqual(inner_bottom - y1, 2.0, f'{state} {kind} bottom gap < 2px')
+
+    def _load_gui_mod(self, name='_nxw_gui_helpers_mod'):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader(name, loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+        return gui
+
+    def test_gui_select_root_error(self):
+        gui = self._load_gui_mod('_nxw_gui_select_err')
+        # Prefers the first [RED] line over later [RED] lines and over generic Error lines
+        self.assertEqual(
+            gui.select_root_error(
+                ['[RED] prod.keys has no master_key_12', '[RED] trailing wrapper summary'],
+                ['RuntimeError: stage failed', 'BuildError: exited 1'],
+            ),
+            'prod.keys has no master_key_12',
+        )
+        # Falls back to the first generic Error line when there are no [RED] lines
+        self.assertEqual(
+            gui.select_root_error([], ['  ', 'BuildError: NSZ / XCZ files need the nsz tool', 'Error: exit 1']),
+            'BuildError: NSZ / XCZ files need the nsz tool',
+        )
+        # Returns fallback when both lists are empty
+        self.assertEqual(gui.select_root_error([], [], fallback='Builder exit 1'), 'Builder exit 1')
+        self.assertEqual(gui.select_root_error([], []), '')
+
+    def test_gui_resolve_logs_dir(self):
+        gui = self._load_gui_mod('_nxw_gui_resolve_logs')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game_dir = root / 'GameFolder'
+            game_dir.mkdir()
+            tid = '010015100B514000'
+            build_dir = root / 'CustomWork'
+            build_dir.mkdir()
+
+            # Neither logs dir exists yet -> falls back to existing parent build_dir
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), build_dir)
+
+            # Fallback to <game_dir>/<title_id>_build/logs when build_dir has no logs/
+            tid_logs = game_dir / f'{tid}_build' / 'logs'
+            tid_logs.mkdir(parents=True)
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), tid_logs)
+
+            # Prefers <build_dir>/logs when it exists
+            bd_logs = build_dir / 'logs'
+            bd_logs.mkdir()
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), bd_logs)
+
+            # Fails before creating build_dir or logs -> falls back to game_dir
+            self.assertEqual(
+                gui.resolve_logs_dir(build_dir=root / 'missing_build', game_dir=game_dir, title_id='0100000000000000'),
+                game_dir,
+            )
+
+            # Nothing exists on disk -> None
+            self.assertIsNone(
+                gui.resolve_logs_dir(build_dir=root / 'nope', game_dir=root / 'also_nope', title_id=tid)
+            )
+
+    def test_gui_match_error_hint(self):
+        gui = self._load_gui_mod('_nxw_gui_match_hint')
+        h_nsz = gui.match_error_hint(
+            'NSZ / XCZ files need the nsz tool in the current Python (python.exe: pip install nsz)'
+        )
+        self.assertIsNotNone(h_nsz)
+        self.assertEqual(h_nsz['action'], 'install_nsz')
+
+        h_keys = gui.match_error_hint(
+            'game.nsp: prod.keys has no master_key_12 (master key 12): the keys are older than the game'
+        )
+        self.assertIsNotNone(h_keys)
+        self.assertEqual(h_keys['action'], 'pick_keys')
+
+        h_doc = gui.match_error_hint(
+            'missing on this PC: Metal compiler (iphoneos) (python win/doctor.py lists them)'
+        )
+        self.assertIsNotNone(h_doc)
+        self.assertEqual(h_doc['action'], 'open_doctor')
+
+        self.assertIsNone(gui.match_error_hint('unexpected shader opcode 0x99'))
+        self.assertIsNone(gui.match_error_hint(''))
+
+    def test_gui_format_diagnostics(self):
+        gui = self._load_gui_mod('_nxw_gui_format_diag')
+        doc = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14.0', 'required': True},
+            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'detail': 'not found', 'required': True},
+            {'name': 'unicorn', 'ok': False, 'detail': '', 'required': False},
+        ]
+        txt = gui.format_diagnostics(
+            root_error=r'Failed reading C:\Users\Alice\Games\Title\game.nsp',
+            exit_code=1,
+            stage='extract',
+            doctor_results=doc,
+            recent_lines=[
+                'Game input  /home/alice/Games/Title',
+                r'[RED] Failed reading C:\Users\Alice\Games\Title\game.nsp',
+            ],
+            logs_dir=r'C:\Users\Alice\Games\Title\010015100B514000_build\logs',
+            home=r'C:\Users\Alice',
+        )
+        self.assertIn('Exit code: 1', txt)
+        self.assertIn('Failing stage: extract', txt)
+        self.assertIn('Toolchain:', txt)
+        self.assertIn('[ok] Python 3.12+: 3.14.0', txt)
+        self.assertIn('[MISSING] Metal compiler (iphoneos): not found', txt)
+        self.assertIn('[missing (optional)] unicorn', txt)
+        self.assertIn('Recent log lines:', txt)
+        # Home paths redacted (both Windows and POSIX)
+        self.assertNotIn('Alice', txt)
+        self.assertNotIn('/home/alice', txt)
+        self.assertIn('<HOME>', txt)
+        self.assertIn('/home/<USER>', txt)
+
+        # Empty doctor_results omits the Toolchain section instead of blocking
+        txt_no_doc = gui.format_diagnostics(
+            root_error='Builder exit 2',
+            exit_code=2,
+            stage='rewrite',
+            doctor_results=[],
+            recent_lines=['line 1'],
+            home='/home/alice',
+        )
+        self.assertNotIn('Toolchain:', txt_no_doc)
+        self.assertIn('Error: Builder exit 2', txt_no_doc)
 
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
         import love_shaders, zbic
