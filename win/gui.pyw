@@ -452,6 +452,7 @@ class App(tk.Tk):
         self.mods_enabled_var = tk.BooleanVar(value=self.s.get('mods_enabled', True))
         self.achievements_var = tk.BooleanVar(value=self.s.get('achievements', True))
         self.adv_open = False
+        self.dev_open = False
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
@@ -570,7 +571,7 @@ class App(tk.Tk):
         self.key_row = tk.Frame(self.c2.body, bg=CARD); self.key_row.pack(fill='x', pady=(14, 0))
 
         # 3. package: one IPA, or a small app IPA plus a data folder
-        self.c3 = Surface(wrap); self.c3.pack(fill='x', pady=(0, 16))
+        self.c3 = Surface(wrap); self.c3.pack(fill='x', pady=(0, 12))
         top = tk.Frame(self.c3.body, bg=CARD); top.pack(fill='x')
         self._step(top, '3', 'Package', 'How the game reaches your iPhone or iPad')
         tiles = tk.Frame(self.c3.body, bg=CARD); tiles.pack(fill='x', pady=(14, 0))
@@ -579,22 +580,25 @@ class App(tk.Tk):
         self.tiles = [Choice(tiles, 'Single IPA', 'Everything in one file. Simplest to install.', lambda: self._set_split(False)),
                       Choice(tiles, 'App + data folder', 'Small IPA that signs in seconds. Copy the data into the app once.', lambda: self._set_split(True))]
         self.tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
-        # Increased Memory Limit: the app asks for it in its own signature; SideStore / SideInstaller keeps it when the App ID allows it
+        # Increased Memory Limit: the app requests extra memory; Sideloadly or SideStore keeps it when supported
         tk.Label(self.c3.body, text='Increased Memory Limit', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(16, 0))
         tiles2 = tk.Frame(self.c3.body, bg=CARD); tiles2.pack(fill='x', pady=(8, 0))
         tiles2.columnconfigure(0, weight=1, uniform='t'); tiles2.columnconfigure(1, weight=1, uniform='t')
         self.iml = bool(self.s.get('iml', True))
-        self.iml_tiles = [Choice(tiles2, 'On', 'More memory for big games (TotK). Needs the capability on in SideStore / SideInstaller.', lambda: self._set_iml(True)),
-                          Choice(tiles2, 'Off', 'Plain app, no entitlement. For signers that refuse it.', lambda: self._set_iml(False))]
+        self.iml_tiles = [Choice(tiles2, 'On', 'Recommended for large games. Keep this on if Sideloadly or SideStore supports it.', lambda: self._set_iml(True)),
+                          Choice(tiles2, 'Off', 'Standard memory limit. Use this if your signing tool does not support extra memory.', lambda: self._set_iml(False))]
         self.iml_tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.iml_tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
         out = tk.Frame(self.c3.body, bg=CARD); out.pack(fill='x', pady=(12, 0))
         self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w'); self.out_lbl.pack(side='left')
         self.out_link = Link(out, 'Change', self._pick_out); self.out_link.pack(side='left', padx=8)
         self.out_reset = Link(out, 'Reset', self._reset_out, color=MUTED)
-        self.adv_link = Link(out, 'Advanced options ▸', self._toggle_adv, color=MUTED); self.adv_link.pack(side='right')
 
-        # collapsible advanced options inside step 03
-        self.adv = tk.Frame(self.c3.body, bg=CARD)
+        # 4. customize & features: app identity, gameplay features, and collapsible developer options
+        self.c4 = Surface(wrap); self.c4.pack(fill='x', pady=(0, 16))
+        top4 = tk.Frame(self.c4.body, bg=CARD); top4.pack(fill='x')
+        self.adv_link = Link(top4, 'Show ▸', self._toggle_adv, color=MUTED); self.adv_link.pack(side='right')
+        self._step(top4, '4', 'Customize & features', 'App identity, mods, achievements, and display options')
+        self.adv = tk.Frame(self.c4.body, bg=CARD)
         self._build_advanced(self.adv)
 
         # build
@@ -635,7 +639,7 @@ class App(tk.Tk):
     def _intro(self):   # what a build uses when nothing is changed: the pipeline's own defaults
         self._write('NXNative for Windows\n', 'pink')
         for k, v in (('App name', "the game's own name"), ('Bundle ID', 'org.nxnativewindows.<title ID>'), ('Language', "the game's default (en-US when it has it)"),
-                     ('IPA', 'saved next to your game files'), ('Package', 'one IPA, or app + data folder (step 03)'), ('Memory', 'Increased Memory Limit asked for (step 03)'), ('Signing', 'ad-hoc; SideStore re-signs it when you install')):
+                     ('IPA', 'saved next to your game files'), ('Package', 'one IPA, or app + data folder (step 03)'), ('Memory', 'Increased Memory Limit requested (step 03)'), ('Signing', 'ad-hoc; Sideloadly or SideStore re-signs it when you install')):
             self._write(f'  {k:<10}', 'dim'); self._write(f'{v}\n')
         self._write('\nPick the game files and prod.keys above, then press Build IPA.\n', 'dim')
 
@@ -684,36 +688,36 @@ class App(tk.Tk):
         return e
 
     def _build_advanced(self, parent):
-        tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=(12, 12))
-        grid = tk.Frame(parent, bg=CARD); grid.pack(fill='x')
-        grid.columnconfigure(1, weight=1); grid.columnconfigure(3, weight=1)
+        tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=(12, 10))
 
-        def lbl(r, c, text):
-            tk.Label(grid, text=text, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=r, column=c, sticky='w', padx=(0 if c == 0 else 14, 8), pady=5)
+        # App identity subsection
+        tk.Label(parent, text='App identity', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(0, 6))
+        id_grid = tk.Frame(parent, bg=CARD); id_grid.pack(fill='x')
+        id_grid.columnconfigure(1, weight=1); id_grid.columnconfigure(3, weight=1)
 
-        lbl(0, 0, 'App name')
-        self._entry(grid, self.app_name_var).grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
-        lbl(0, 2, 'Language')
-        ttk.Combobox(grid, textvariable=self.lang_var, values=LANGUAGES, state='readonly', style='Dark.TCombobox', width=12).grid(row=0, column=3, sticky='ew', pady=5)
+        def id_lbl(r, c, text):
+            tk.Label(id_grid, text=text, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=r, column=c, sticky='w', padx=(0 if c == 0 else 14, 8), pady=5)
 
-        lbl(1, 0, 'Bundle ID')
-        self._entry(grid, self.bundle_id_var).grid(row=1, column=1, sticky='ew', pady=5, ipady=4)
-        lbl(1, 2, 'PSO iOS min')
-        ttk.Combobox(grid, textvariable=self.pso_min_var, values=PSO_TARGETS, state='readonly', style='Dark.TCombobox', width=12).grid(row=1, column=3, sticky='ew', pady=5)
+        id_lbl(0, 0, 'App name')
+        self._entry(id_grid, self.app_name_var).grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+        id_lbl(0, 2, 'Language')
+        ttk.Combobox(id_grid, textvariable=self.lang_var, values=LANGUAGES, state='readonly', style='Dark.TCombobox', width=12).grid(row=0, column=3, sticky='ew', pady=5)
 
-        lbl(2, 0, 'Custom icon')
-        icon_f = tk.Frame(grid, bg=CARD); icon_f.grid(row=2, column=1, columnspan=3, sticky='ew', pady=5)
+        id_lbl(1, 0, 'Custom icon')
+        icon_f = tk.Frame(id_grid, bg=CARD); icon_f.grid(row=1, column=1, columnspan=3, sticky='ew', pady=5)
         self._entry(icon_f, self.icon_var).pack(side='left', fill='x', expand=True, ipady=4)
         Link(icon_f, 'Browse', self._pick_icon).pack(side='left', padx=(8, 4))
         Link(icon_f, 'Clear', lambda: self.icon_var.set(''), color=MUTED).pack(side='left')
 
-        lbl(3, 0, 'Mods folder')
-        mods_f = tk.Frame(grid, bg=CARD); mods_f.grid(row=3, column=1, columnspan=3, sticky='ew', pady=5)
-        self._entry(mods_f, self.mods_var).pack(side='left', fill='x', expand=True, ipady=4)
-        Link(mods_f, 'Browse', self._pick_mods).pack(side='left', padx=(8, 4))
-        Link(mods_f, 'Auto', lambda: (self.mods_var.set(''), self._update_mods_summary()), color=MUTED).pack(side='left')
+        # Gameplay subsection
+        tk.Label(parent, text='Gameplay', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(12, 6))
+        mods_row = tk.Frame(parent, bg=CARD); mods_row.pack(fill='x', pady=(0, 4))
+        tk.Label(mods_row, text='Mods folder', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', padx=(0, 8))
+        self._entry(mods_row, self.mods_var).pack(side='left', fill='x', expand=True, ipady=4)
+        Link(mods_row, 'Browse', self._pick_mods).pack(side='left', padx=(8, 4))
+        Link(mods_row, 'Auto', lambda: (self.mods_var.set(''), self._update_mods_summary()), color=MUTED).pack(side='left')
 
-        self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w')
+        self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
@@ -724,21 +728,57 @@ class App(tk.Tk):
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
         tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left', padx=(0, 18))
-        tk.Checkbutton(checks, text='Clear shared compile cache (--clean-obj)', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
                        selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
+
+        # Nested collapsible developer options
+        tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=(12, 8))
+        dev_hdr = tk.Frame(parent, bg=CARD); dev_hdr.pack(fill='x')
+        self.dev_link = Link(dev_hdr, 'Developer options ▸', self._toggle_dev, color=MUTED)
+        self.dev_link.pack(side='left')
+
+        self.dev = tk.Frame(parent, bg=CARD)
+        dev_grid = tk.Frame(self.dev, bg=CARD); dev_grid.pack(fill='x', pady=(6, 0))
+        dev_grid.columnconfigure(1, weight=1)
+
+        tk.Label(dev_grid, text='Bundle ID', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=0, column=0, sticky='w', padx=(0, 12), pady=5)
+        self._entry(dev_grid, self.bundle_id_var).grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+
+        tk.Label(dev_grid, text='Minimum iOS shader target', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=1, column=0, sticky='w', padx=(0, 12), pady=5)
+        ttk.Combobox(dev_grid, textvariable=self.pso_min_var, values=PSO_TARGETS, state='readonly', style='Dark.TCombobox', width=12).grid(row=1, column=1, sticky='w', pady=5)
+
+        shader_hint = tk.Label(self.dev, text='Keep Auto unless you need to target a specific iOS version for precompiled shaders.',
+                               bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
+        shader_hint.pack(fill='x', pady=(0, 8))
+        self.dev.bind('<Configure>', lambda e, s=shader_hint: s.configure(wraplength=max(160, e.width)))
+
+        cache_row = tk.Frame(self.dev, bg=CARD); cache_row.pack(fill='x', pady=(2, 0))
+        tk.Checkbutton(cache_row, text='Rebuild compiler cache once', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
+        Link(cache_row, 'Manage compile cache', self._cache).pack(side='right')
 
     def _toggle_adv(self):
         self.adv_open = not self.adv_open
         if self.adv_open:
             self.adv.pack(fill='x')
             self.adv_link.base = PINK
-            self.adv_link.configure(text='Advanced options ▾', fg=PINK_HI if self.adv_link._focused else PINK)
+            self.adv_link.configure(text='Hide ▾', fg=PINK_HI if self.adv_link._focused else PINK)
             self._update_mods_summary()
         else:
             self.adv.pack_forget()
             self.adv_link.base = MUTED
-            self.adv_link.configure(text='Advanced options ▸', fg=PINK_HI if self.adv_link._focused else MUTED)
+            self.adv_link.configure(text='Show ▸', fg=PINK_HI if self.adv_link._focused else MUTED)
+        self.after_idle(self._fit_all)
+
+    def _toggle_dev(self):
+        self.dev_open = not self.dev_open
+        if self.dev_open:
+            self.dev.pack(fill='x')
+            self.dev_link.base = PINK
+            self.dev_link.configure(text='Developer options ▾', fg=PINK_HI if self.dev_link._focused else PINK)
+        else:
+            self.dev.pack_forget()
+            self.dev_link.base = MUTED
+            self.dev_link.configure(text='Developer options ▸', fg=PINK_HI if self.dev_link._focused else MUTED)
         self.after_idle(self._fit_all)
 
     def _active_mods_dir(self):
@@ -1789,9 +1829,9 @@ class App(tk.Tk):
             data = Path(self.out_ipa).with_name(Path(self.out_ipa).stem + '-data')
             if self.split and data.is_dir():
                 self.res_path.configure(text=f'{self.out_ipa}\n{data}')
-                self.res_hint.configure(text="Install the IPA with Sideloadly, then copy the data folder into the app's Documents\n(Apple Devices app > Files, or the Files app). README.txt inside it explains.")
+                self.res_hint.configure(text="Install the IPA with a sideloading tool such as Sideloadly or SideStore, then copy the data folder into the app's Documents\n(Apple Devices app > Files, or the Files app). README.txt inside it explains.")
             else:
-                self.res_path.configure(text=self.out_ipa); self.res_hint.configure(text='Sign and install it with Sideloadly.')
+                self.res_path.configure(text=self.out_ipa); self.res_hint.configure(text='Sign and install it with a sideloading tool such as Sideloadly or SideStore.')
             self.result.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nIPA ready  →  {self.out_ipa}\n', 'ok')
             self.after_idle(self._fit_all)

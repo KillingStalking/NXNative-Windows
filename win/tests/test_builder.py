@@ -605,3 +605,116 @@ class Builder(unittest.TestCase):
         self.assertIn('pause', fail_block)
         self.assertIn('exit /b 1', fail_block)
 
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_step_03_and_step_04_split_plain_copy_and_drop(self):
+        gui, app = self._make_gui_app()
+
+        def widget_texts(root):
+            texts = []
+            for w in root.winfo_children():
+                try:
+                    t = w.cget('text')
+                    if t:
+                        texts.append(str(t))
+                except Exception:
+                    pass
+                texts.extend(widget_texts(w))
+            return texts
+
+        # Step 03 contains only packaging, memory limit, and output controls
+        c3_texts = widget_texts(app.c3)
+        c3_joined = '\n'.join(c3_texts)
+        for expected in ('Package', 'Single IPA', 'App + data folder', 'Increased Memory Limit', 'Change'):
+            self.assertIn(expected, c3_joined)
+        for forbidden in ('App name', 'Mods folder', 'Bundle ID', 'Developer options', 'Advanced options'):
+            self.assertNotIn(forbidden, c3_joined)
+
+        # Step 04 Customize & features is separate and collapsed by default
+        self.assertFalse(app.adv_open)
+        self.assertFalse(app.dev_open)
+        self.assertEqual(app.adv.winfo_manager(), '')
+        self.assertEqual(app.dev.winfo_manager(), '')
+        c4_texts = widget_texts(app.c4)
+        c4_joined = '\n'.join(c4_texts)
+        for expected in (
+            'Customize & features', 'App identity', 'App name', 'Language', 'Custom icon',
+            'Gameplay', 'Mods folder', 'Apply mods', 'Enable achievements', 'View catalog',
+            'Show FPS counter in game', 'Developer options', 'Bundle ID',
+            'Minimum iOS shader target', 'Keep Auto', 'Rebuild compiler cache once',
+            'Manage compile cache',
+        ):
+            self.assertIn(expected, c4_joined)
+
+        # No visible UI label contains raw CLI flags or unexplained jargon
+        all_texts = '\n'.join(widget_texts(app))
+        for jargon in ('--clean-obj', 'PSO', 'TotK', 'entitlement', 'SideInstaller'):
+            self.assertNotIn(jargon, all_texts)
+
+        # Toggle Step 04 and nested Developer options
+        app._toggle_adv()
+        self.assertTrue(app.adv_open)
+        self.assertEqual(app.adv.winfo_manager(), 'pack')
+        self.assertEqual(app.dev.winfo_manager(), '')
+        app._toggle_dev()
+        self.assertTrue(app.dev_open)
+        self.assertEqual(app.dev.winfo_manager(), 'pack')
+
+        # Drag-and-drop custom icon works when Step 04 is expanded and is ignored when collapsed
+        icon_file = self.root / 'custom_icon.png'
+        icon_file.write_bytes(b'\x89PNG\r\n\x1a\n')
+        app._toggle_adv()
+        self.assertFalse(app.adv_open)
+        app._on_drop([str(icon_file)])
+        self.assertEqual(app.icon_var.get(), '')
+        app._toggle_adv()
+        self.assertTrue(app.adv_open)
+        app._on_drop([str(icon_file)])
+        self.assertEqual(app.icon_var.get(), str(icon_file))
+
+        # Sideloading copy is consistent across intro log, Step 03, and completion hints
+        intro_text = app.log.get('1.0', 'end')
+        for text_block in (intro_text, c3_joined):
+            self.assertIn('Sideloadly', text_block)
+            self.assertIn('SideStore', text_block)
+
+        ipa = self.root / 'TestGame.ipa'
+        ipa.write_bytes(b'ipa')
+        app.warn = []
+        app.current = library.selection([self.base], {})
+        app.out_ipa = str(ipa)
+        app.split = False
+        app._done(0)
+        self.assertIn('Sideloadly', app.res_hint.cget('text'))
+        self.assertIn('SideStore', app.res_hint.cget('text'))
+
+        data_dir = self.root / 'TestGame-data'
+        data_dir.mkdir()
+        app.warn = []
+        app.current = library.selection([self.base], {})
+        app.out_ipa = str(ipa)
+        app.split = True
+        app._done(0)
+        self.assertIn('Sideloadly', app.res_hint.cget('text'))
+        self.assertIn('SideStore', app.res_hint.cget('text'))
+
+        # Save/load round-trip preserves all option keys in library.DEFAULTS
+        self.base.write_bytes(b'game')
+        app.files = [str(self.base)]
+        app.app_name_var.set('Custom Title')
+        app.bundle_id_var.set('org.example.custom')
+        app.pso_min_var.set('26.0')
+        app.show_fps_var.set(False)
+        app.mods_enabled_var.set(False)
+        app.achievements_var.set(False)
+        app._remember(False)
+        saved = app.library.games[library.key(app.files)]
+        self.assertEqual(set(saved['options'].keys()), set(library.DEFAULTS.keys()))
+        app._new_game()
+        app._load_game(saved)
+        self.assertEqual(app.app_name_var.get(), 'Custom Title')
+        self.assertEqual(app.bundle_id_var.get(), 'org.example.custom')
+        self.assertEqual(app.pso_min_var.get(), '26.0')
+        self.assertFalse(app.show_fps_var.get())
+        self.assertFalse(app.mods_enabled_var.get())
+        self.assertFalse(app.achievements_var.get())
+

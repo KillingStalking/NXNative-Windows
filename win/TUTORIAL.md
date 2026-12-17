@@ -42,8 +42,8 @@ Click **Show in folder** when the build finishes. The `.ipa` is usually beside t
 
 ## Install on your device
 
-1. Connect the iPhone or iPad to your PC. Open a sideloading tool such as [Sideloadly](https://sideloadly.io/) and select your device.
-2. Drag the finished `.ipa` into Sideloadly. Enable **Increased Memory Limit** if available and follow its signing and installation prompts.
+1. Connect the iPhone or iPad to your PC. Open a sideloading tool such as [Sideloadly](https://sideloadly.io/) or [SideStore](https://sidestore.io/) and select your device.
+2. Open or drag the finished `.ipa` into Sideloadly or SideStore. Enable **Increased Memory Limit** if available and follow its signing and installation prompts.
 3. If prompted on the device, enable **Developer Mode** in **Settings → Privacy & Security** and trust your signing account under **Settings → General → VPN & Device Management**.
 4. Open the installed app and tap **Play**. For a split build, first [transfer the data folder](#large-games).
 
@@ -70,7 +70,7 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 ## Library and batch builds
 
-1. Select one game and its updates. In **Advanced options**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
+1. Select one game and its updates. In **Customize & features**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
 2. Open **Library** to search by name or title ID, see the version and build status, and load saved options. The cover comes from a custom icon, an extracted icon or a local `cover.jpg`, `cover.png` or `icon.jpg`. Ctrl-click multiple games and click **Add to queue** to batch them.
 3. Open **Queue** and choose **Run queue**. Each job keeps the options it had when added. Remove and add it again to change them. Missing inputs pause the queue. Failed builds and capture IPAs are recorded before the next game starts. **Pause after current** finishes the active job. Cancelling stops it and leaves the remaining jobs waiting.
 4. **History** shows results, the slowest stages, and shortcuts to the IPA and logs. Estimated time remaining uses up to three recent successful builds of the same selection.
@@ -93,12 +93,12 @@ Some games generate graphics shaders while running. If the builder creates a cap
 2. Open the capture app’s folder in **Files**. Copy `glslc_capture` or `vk_capture` to the Windows folder named in the builder.
 3. Click **Build IPA** again to make the playable package.
 
-## Advanced options
+## Customize & features
 
 <details>
 <summary>Mods and achievements</summary>
 
-In **Advanced options**, select a mods folder or let the builder find `mods` beside your game. Use **Apply mods** and **Enable achievements** to set your preferences. **View catalog** shows bundled achievements when available. Choose **Save to library** to keep those settings.
+In **Customize & features**, select a mods folder or let the builder find `mods` beside your game. Use **Apply mods** and **Enable achievements** to set your preferences. **View catalog** shows bundled achievements when available. Choose **Save to library** to keep those settings.
 
 Windows builds support standard emulator (Yuzu/Ryujinx/Eden) and Atmosphère mod layouts. Create a `mods` folder next to your game files, with one subfolder per mod:
 
@@ -123,7 +123,7 @@ C:\Games\TotK\
 - **Version:** Use **1.4.3** (update `v720896`). Place the base XCI/NSP and the 1.4.3 update NSP in the same folder. The official profile targets 1.4.3; other versions do not receive the 60 fps and render scale patches.
 - **Split mode is strongly recommended.** Game data is ~17 GB, so a single monolithic IPA takes a very long time to sign and install.
 - **Free space on device:** At least ~25 GB (game data plus shader cache and saves).
-- **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
+- **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly or SideStore. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
 - **Slow first launch:** "Preparing shaders" on first launch is normal—wait for it to complete without closing the app.
 - **Experimental on A14–A16.** Rebuild the IPA with the updated builder. The app automatically converts BC color textures to ASTC 4×4 on devices without native BC support. No switch or separate download is needed. Look for `BC texture conversion active` in `Documents/log.txt`. Conversion is lossy and may increase loading time and memory use. A game can still exceed the phone's memory limit.
 - **If it crashes:** Retrieve `log.txt` and `log.prev.txt` from Files → *On My iPhone/iPad* → the TotK app folder.
