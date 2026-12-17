@@ -737,7 +737,7 @@ class App(tk.Tk):
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
         self.library = library.Library(STATE / 'library.json')
-        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = False
+        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = self.stop_queue_on_cancel = False
         self.current = self.browser = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
@@ -930,6 +930,7 @@ class App(tk.Tk):
         under = tk.Frame(wrap, bg=BG); under.pack(fill='x', pady=(10, 0), padx=4)
         self.det_link = Link(under, 'Show details', self._toggle_details, bg=BG, color=MUTED); self.det_link.pack(side='right')
         self.cancel = Link(under, 'Cancel', self._cancel, bg=BG, color=BAD)
+        self.stop_queue_btn = Link(under, 'Stop queue', lambda: self._cancel(stop_queue=True), bg=BG, color=BAD)
         self.status = tk.Label(under, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.status.pack(side='left', fill='x', expand=True)
 
         # result
@@ -1480,7 +1481,7 @@ class App(tk.Tk):
             elapsed = time.time() - self.started
             eta = self.library.estimate(self.current['id'], elapsed)
             left = f'    About {duration(eta)} left based on history' if eta else ''
-            count = f'    {len(self.library.queue)-1} waiting' if self.queued_job else ''
+            count = f'    {max(0, len(self.library.queue) - 1)} waiting' if self.queued_job else ''
             self.live.configure(text=f'{self.current["name"]}    {duration(elapsed)} elapsed{left}{count}')
         self.after(1000, self._tick)
 
@@ -1622,6 +1623,7 @@ class App(tk.Tk):
         def redraw(*_):
             cur_tab = state['tab']
             old = table.selection()
+            old_ids = [rows[k]['id'] for k in old if k in rows] if tab in ('Library', 'Queue') else []
             table.delete(*table.get_children()); rows.clear()
             items = (list(lib.games.values()) if cur_tab == 'Library' else lib.queue if cur_tab == 'Queue' else lib.history)
             q_text = '' if cur_tab == 'Queue' else query.get().casefold()
@@ -1633,7 +1635,10 @@ class App(tk.Tk):
                 when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if cur_tab == 'History' else duration(g.get('elapsed'))
                 rows[str(i)] = g
                 table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when))
-            if rows: table.selection_set([k for k in old if k in rows] or [next(iter(rows))])
+            if rows:
+                keep = ([k for k, g in rows.items() if g['id'] in old_ids] if tab in ('Library', 'Queue')
+                        else [k for k in old if k in rows])
+                table.selection_set(keep or [next(iter(rows))])
             details()
 
         def open_game(*_):
@@ -1651,15 +1656,42 @@ class App(tk.Tk):
             self._queue_label()
             if lib.queue: set_tab('Queue', focus_target='table')
 
+        def active_id():
+            return self.current['id'] if self.queued_job and self.current else None
+
         def remove():
             if not selected(): return
             if state['tab'] == 'Queue':
-                if self.running_queue or self.queued_job: return
-                lib.queue.remove(selected()[0])
-            else:
-                if not messagebox.askyesno('Forget selection', 'Remove from the library? Files, history and queued builds stay on disk.', parent=win): return
-                for game in selected(): lib.games.pop(game['id'], None)
+                try:
+                    lib.remove_queued(selected()[0]['id'], active_id=active_id())
+                except (ValueError, OSError) as exc:
+                    messagebox.showwarning('Queue', str(exc), parent=win)
+                    return
+                self._queue_label()
+                return
+            if not messagebox.askyesno('Forget selection', 'Remove from the library? Files, history and queued builds stay on disk.', parent=win): return
+            for game in selected(): lib.games.pop(game['id'], None)
             lib.save(); self._queue_label()
+
+        def move(delta):
+            if not selected(): return
+            try:
+                lib.move_queued(selected()[0]['id'], delta, active_id=active_id())
+            except (ValueError, OSError) as exc:
+                messagebox.showwarning('Queue', str(exc), parent=win)
+                return
+            self._queue_label()
+
+        def clear_queue():
+            act = active_id()
+            waiting = len([g for g in lib.queue if g['id'] != act]) if act else len(lib.queue)
+            if not waiting: return
+            try:
+                lib.clear_queue(active_id=act)
+            except OSError as exc:
+                messagebox.showwarning('Queue', str(exc), parent=win)
+                return
+            self._queue_label()
 
         def run():
             if self.running_queue:
@@ -1685,7 +1717,6 @@ class App(tk.Tk):
                       activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
                       font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
                       **focus_style(BG)).pack(side='left', padx=(0, 10))
-
         def set_tab(new_tab, focus_target='table'):
             state['tab'] = new_tab
             win.current_tab = new_tab
@@ -1712,7 +1743,10 @@ class App(tk.Tk):
             for wdg in footer.winfo_children(): wdg.destroy()
             if new_tab == 'Queue':
                 action('Pause after current' if self.running_queue else 'Run queue', run, True)
+                action('Move up', lambda: move(-1))
+                action('Move down', lambda: move(1))
                 action('Remove from queue', remove)
+                action('Clear Queue', clear_queue)
             else:
                 action('Load in builder', open_game, True)
                 action('Add to queue', add)
@@ -1728,7 +1762,6 @@ class App(tk.Tk):
                     pass
             else:
                 win.set_initial_focus(target)
-
         table.bind('<<TreeviewSelect>>', details)
         table.bind('<Double-1>', open_game)
         table.bind('<Return>', open_game)
@@ -2188,14 +2221,14 @@ class App(tk.Tk):
         )
         if is_nup and len(self.files) == 1:
             return self._launch_build(snap, Path(snap['files'][0]), None)
-        self.staging, self.cancelled = True, False
+        self.staging, self.cancelled, self.stop_queue_on_cancel = True, False, False
         self.current, self.stages, self.queued_job = game, [], queued
         self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
         self._clear_log()
         self._queue_label()
         self.btn.set('running', 'Staging game files…', 0.0)
         self.status.configure(text='Preparing build folder…', fg=MUTED)
-        self.cancel.pack(side='right', padx=(14, 0))
+        self._show_cancel_controls(queued)
         def stage():
             try: folder, copied = library.stage_folder(snap['files'])
             except (OSError, ValueError) as exc: self.q.put(('staged', (snap, None, None, exc)))
@@ -2232,24 +2265,50 @@ class App(tk.Tk):
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
         except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return False
         self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
-        self.current, self.stages, self.queued_job, self.cancelled = snap['game'], [], snap['queued'], False
+        self.current, self.stages, self.queued_job, self.cancelled, self.stop_queue_on_cancel = snap['game'], [], snap['queued'], False, False
         self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
-        self.cancel.pack(side='right', padx=(14, 0))
+        self._show_cancel_controls(snap['queued'])
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         return True
+
+    def _show_cancel_controls(self, queued=False):
+        self.cancel.pack_forget()
+        self.stop_queue_btn.pack_forget()
+        if queued:
+            self.cancel.configure(text='Cancel current')
+            self.stop_queue_btn.pack(side='right', padx=(14, 0))
+            self.cancel.pack(side='right', padx=(14, 0))
+        else:
+            self.cancel.configure(text='Cancel')
+            self.cancel.pack(side='right', padx=(14, 0))
+
+    def _hide_cancel_controls(self):
+        self.cancel.pack_forget()
+        self.stop_queue_btn.pack_forget()
 
     def _staged(self, snap, folder, copied, exc):
         self.staging = False
         if self.cancelled:
-            self.cancel.pack_forget()
-            self.running_queue = False
+            self._hide_cancel_controls()
+            stop = self.stop_queue_on_cancel
+            self.stop_queue_on_cancel = False
+            if stop:
+                self.running_queue = False
+            if snap['queued'] and not stop:
+                try:
+                    self.library.finish(snap['game'], 'Cancelled', 0, [], '', queued=True, remove_from_queue=True)
+                except OSError as err:
+                    self.running_queue = False
+                    messagebox.showerror('Build history', str(err))
             self.current, self.queued_job, self.cancelled = None, False, False
             self._refresh()
             self.status.configure(text='Build cancelled.', fg=BAD)
+            if self.running_queue:
+                self.after_idle(self._next)
             return
         if exc is not None:
-            self.cancel.pack_forget()
+            self._hide_cancel_controls()
             if snap['queued']:
                 self.running_queue = False
                 self.live.configure(text='Queue paused. Check the first game and resume.')
@@ -2259,7 +2318,7 @@ class App(tk.Tk):
             messagebox.showerror('Game files', str(exc))
             return
         if not self._launch_build(snap, folder, copied):
-            self.cancel.pack_forget()
+            self._hide_cancel_controls()
             if snap['queued']:
                 self.running_queue = False
                 self.live.configure(text='Queue paused. Check the first game and resume.')
@@ -2274,19 +2333,26 @@ class App(tk.Tk):
             self.q.put(('ev', ev) if isinstance(ev, dict) else ('line', line))
         self.q.put(('exit', p.wait()))
 
-    def _cancel(self):
-        self.running_queue = False
+    def _cancel(self, stop_queue=False):
+        if stop_queue:
+            self.stop_queue_on_cancel = True
+            self.running_queue = False
+        elif not self.cancelled:
+            self.stop_queue_on_cancel = False
         if self.proc and self.proc.poll() is None:
             if os.name == 'nt':
                 subprocess.run(['taskkill', '/PID', str(self.proc.pid), '/T', '/F'], capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             else:
                 try: os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
                 except OSError: self.proc.terminate()
-            self._write('Cancelled.\n', 'red'); self.cancelled = True
-        elif self.staging:
+            if not self.cancelled:
+                self._write('Cancelled.\n', 'red')
             self.cancelled = True
-            self.status.configure(text='Cancelling staging…', fg=MUTED)
-            self._write('Cancelled.\n', 'red')
+        elif self.staging:
+            if not self.cancelled:
+                self._write('Cancelled.\n', 'red')
+            self.cancelled = True
+            self.status.configure(text='Stopping queue…' if stop_queue else 'Cancelling staging…', fg=MUTED)
 
     def _pump(self):
         processed = 0
@@ -2396,7 +2462,7 @@ class App(tk.Tk):
             self._write(msg + '\n', 'red' if '[RED]' in msg else 'dim')
 
     def _done(self, rc):
-        self.proc = None; self.cancel.pack_forget()
+        self.proc = None; self._hide_cancel_controls()
         took = time.time() - self.started
         capture = self.cap_info and Path(self.cap_info[0]).is_file()
         status = ('Cancelled' if self.cancelled else 'Ready' if rc == 0 and self.out_ipa
@@ -2410,13 +2476,16 @@ class App(tk.Tk):
         if status == 'Failed':
             fallback_err = f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'
             self.current['error'] = (root_err or fallback_err)[:500]
+        remove_from_queue = not (self.cancelled and self.stop_queue_on_cancel)
         try:
-            self.library.finish(self.current, status, took, self.stages, output, self.queued_job)
+            self.library.finish(self.current, status, took, self.stages, output, self.queued_job,
+                                remove_from_queue=remove_from_queue)
         except OSError as exc:
             self.running_queue = False
             messagebox.showerror('Build history', str(exc))
         self.live.configure(text=f'{self.current["name"]}   ·   {status}   ·   {duration(took)}')
         self.current, self.queued_job = None, False
+        self.stop_queue_on_cancel = False
         self._queue_label()
         if self.running_queue: self.after_idle(self._next)
         if status == 'Ready':
@@ -2637,7 +2706,7 @@ class App(tk.Tk):
             messagebox.showinfo('Setup running', 'Let setup finish before closing the builder.'); return
         if (self.proc and self.proc.poll() is None) or self.staging:
             if not messagebox.askyesno('Build running', 'Stop the build and close?'): return
-            self._cancel()
+            self._cancel(stop_queue=True)
         self._save_prefs()
         self.destroy()
 
