@@ -1609,6 +1609,15 @@ class DoctorAndGui(unittest.TestCase):
             ('PINK_HI on CARD', gui.PINK_HI, gui.CARD),
             ('PINK_HI on PINK_DEEP', gui.PINK_HI, gui.PINK_DEEP),
             ('PINK_HI on LOG_BG', gui.PINK_HI, gui.LOG_BG),
+            # Pre-build compatibility warning banner surface
+            ('WARN on WARN_BG', gui.WARN, gui.WARN_BG),
+            ('WARN on BG', gui.WARN, gui.BG),
+            ('WARN on CARD', gui.WARN, gui.CARD),
+            ('TEXT on WARN_BG', gui.TEXT, gui.WARN_BG),
+            ('MUTED on WARN_BG', gui.MUTED, gui.WARN_BG),
+            ('FAINT on WARN_BG', gui.FAINT, gui.WARN_BG),
+            ('PINK on WARN_BG', gui.PINK, gui.WARN_BG),
+            ('PINK_HI on WARN_BG', gui.PINK_HI, gui.WARN_BG),
         ]
         for name, fg, bg in text_pairs:
             ratio = contrast(fg, bg)
@@ -1631,6 +1640,8 @@ class DoctorAndGui(unittest.TestCase):
             ('Choice radio ring (FAINT) on FIELD', gui.FAINT, gui.FIELD),
             ('GRAD[0] on FIELD', gui.GRAD[0], gui.FIELD),
             ('GRAD[1] on FIELD', gui.GRAD[1], gui.FIELD),
+            ('WARN_OUTLINE on BG', gui.WARN_OUTLINE, gui.BG),
+            ('WARN_OUTLINE on WARN_BG', gui.WARN_OUTLINE, gui.WARN_BG),
         ]
         for name, fg, bg in nontext_pairs:
             ratio = contrast(fg, bg)

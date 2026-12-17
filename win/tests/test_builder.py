@@ -870,3 +870,157 @@ class Builder(unittest.TestCase):
             wait_for(lambda: not app.checking)
             app.update()
 
+    def test_read_profile_and_compatibility_screening(self):
+        # 1. Real bundled profile parsing (TotK has build, package, shader_versions, fps_target, patches.py)
+        totk_id = '0100F2C0115B6000'
+        totk = library.read_profile(totk_id)
+        self.assertIsNotNone(totk)
+        self.assertIn(('v720896', '1.4.3'), totk['builds'])
+        self.assertEqual(totk['package'], 'v720896')
+        self.assertIn('v720896', totk['shader_versions'])
+        self.assertEqual(totk['fps_target'], '60')
+        self.assertTrue(totk['has_patches'])
+        self.assertFalse(totk['has_vk_capture'])
+        self.assertFalse(totk['has_gl_capture'])
+
+        # Multi-build profile parsing (MK8D)
+        mk8d = library.read_profile('0100152000022000')
+        self.assertIsNotNone(mk8d)
+        self.assertEqual(len(mk8d['builds']), 2)
+        self.assertEqual(mk8d['shader_versions'], ['v1441792', 'v1507328'])
+
+        # 2. Matching tested version under 4 GB -> no warnings
+        base_ok = self.root / f'TotK [{totk_id}][v0].nsp'
+        upd_ok = self.root / 'TotK [0100F2C0115B6800][v720896].nsp'
+        base_ok.write_bytes(b'x' * 16)
+        upd_ok.write_bytes(b'x' * 16)
+        ok_res = library.assess_compatibility([base_ok, upd_ok], split=False)
+        self.assertEqual(ok_res['warnings'], [])
+
+        # 3. Base-only selection (no update) for TotK -> version mismatch naming 1.4.3 / v720896 and 60 fps
+        base_only = self.root / f'TotK [{totk_id}].nsp'
+        base_only.write_bytes(b'x' * 16)
+        mm_base = library.assess_compatibility([base_only], split=False)
+        self.assertEqual([w['code'] for w in mm_base['warnings']], ['version_mismatch'])
+        self.assertIn('1.4.3 / v720896', mm_base['warnings'][0]['detail'])
+        self.assertIn('60 fps', mm_base['warnings'][0]['detail'])
+
+        # 4. Unregistered update [vN] tag -> version mismatch
+        upd_old = self.root / 'TotK [0100F2C0115B6800][v65536].nsp'
+        upd_old.write_bytes(b'x' * 16)
+        mm_upd = library.assess_compatibility([base_only, upd_old], split=False)
+        self.assertEqual([w['code'] for w in mm_upd['warnings']], ['version_mismatch'])
+        self.assertIn('v65536', mm_upd['warnings'][0]['detail'])
+
+        # 5. Missing [TitleID] or update lacking [vN] -> no crash and no false mismatch warnings
+        untagged = self.root / 'MyGame.nsp'
+        untagged.write_bytes(b'x' * 16)
+        self.assertEqual(library.assess_compatibility([untagged], split=False)['warnings'], [])
+        upd_untagged = self.root / 'TotK Update [0100F2C0115B6800].nsp'
+        upd_untagged.write_bytes(b'x' * 16)
+        self.assertEqual(library.assess_compatibility([base_only, upd_untagged], split=False)['warnings'], [])
+        self.assertEqual(library.assess_compatibility([], split=False)['warnings'], [])
+
+        # 6. Unprofiled recognized Title ID -> unprofiled warning
+        unprof = self.root / 'Unknown [0100DEAD00001000][v0].nsp'
+        unprof.write_bytes(b'x' * 16)
+        unprof_res = library.assess_compatibility([unprof], split=False)
+        self.assertEqual([w['code'] for w in unprof_res['warnings']], ['unprofiled'])
+        self.assertIn('provisional profile', unprof_res['warnings'][0]['detail'])
+
+        # 7. Shader capture profile (synthetic root with vk_capture.tsv and gl_capture.tsv)
+        fake_root = self.root / 'repo'
+        cap_tid = '0100CAFE00000000'
+        cap_dir = fake_root / 'dm/games' / cap_tid
+        cap_dir.mkdir(parents=True)
+        (cap_dir / 'game.tsv').write_text(
+            f'title_id\t{cap_tid}\nname\tCapture Game\nbuild\tv0\t1.0.0\tmain=abc\npackage\tv0\nshader_versions\tv0\n',
+            encoding='utf-8',
+        )
+        (cap_dir / 'gl_capture.tsv').write_text('hash\n', encoding='utf-8')
+        game_dir = self.root / 'cap_game'
+        game_dir.mkdir()
+        cap_nsp = game_dir / f'Capture [{cap_tid}][v0].nsp'
+        cap_nsp.write_bytes(b'x' * 16)
+        cap_res = library.assess_compatibility([cap_nsp], split=False, root=fake_root)
+        self.assertEqual([w['code'] for w in cap_res['warnings']], ['shader_capture'])
+        self.assertIn('capture IPA', cap_res['warnings'][0]['detail'])
+        # Once a local capture folder exists beside the game files, the warning disappears
+        (game_dir / 'gl_capture').mkdir()
+        self.assertEqual(library.assess_compatibility([cap_nsp], split=False, root=fake_root)['warnings'], [])
+
+        # 8. Oversized Single IPA (> 4 GB) threshold logic
+        big_stat = os.stat_result((0o100644, 0, 0, 1, 0, 0, library.SPLIT_RECOMMEND_BYTES + 1024, 0, 0, 0))
+        exact_stat = os.stat_result((0o100644, 0, 0, 1, 0, 0, library.SPLIT_RECOMMEND_BYTES, 0, 0, 0))
+        orig_stat = Path.stat
+        def stat_for(target_paths, result):
+            def _stat(p, *a, **kw):
+                return result if p in target_paths else orig_stat(p, *a, **kw)
+            return _stat
+        with mock.patch.object(Path, 'stat', stat_for({base_ok, upd_ok}, big_stat)):
+            big_single = library.assess_compatibility([base_ok, upd_ok], split=False)
+            self.assertEqual([w['code'] for w in big_single['warnings']], ['oversized_single_ipa'])
+            self.assertEqual(big_single['warnings'][0]['action'], 'switch_split')
+            self.assertEqual(library.assess_compatibility([base_ok, upd_ok], split=True)['warnings'], [])
+        with mock.patch.object(Path, 'stat', stat_for({untagged}, exact_stat)):
+            # Single file at exact 4 GB <= 4 GB -> no warning
+            self.assertEqual(library.assess_compatibility([untagged], split=False)['warnings'], [])
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_compat_banner_and_one_click_split_switch(self):
+        gui, app = self._make_gui_app()
+        keys = self.root / 'prod.keys'
+        keys.write_text('key=0\n')
+        totk_base = self.root / 'TotK [0100F2C0115B6000].nsp'
+        totk_upd = self.root / 'TotK [0100F2C0115B6800][v720896].nsp'
+        totk_base.write_bytes(b'a')
+        totk_upd.write_bytes(b'b')
+        app.keys = str(keys)
+
+        # No files -> banner hidden
+        app.files = []
+        app._refresh()
+        self.assertFalse(app.compat_card.winfo_manager())
+
+        # Base-only + oversized Single IPA -> banner visible above Build IPA, Build button still enabled
+        big_stat = os.stat_result((0o100644, 0, 0, 1, 0, 0, 5 * 2**30, 0, 0, 0))
+        orig_stat = Path.stat
+        def fake_stat(p, *a, **kw):
+            if p == totk_base:
+                return big_stat
+            return orig_stat(p, *a, **kw)
+
+        with mock.patch.object(Path, 'stat', fake_stat):
+            app.split = False
+            app.files = [str(totk_base)]
+            app._refresh()
+            app.update()
+            self.assertTrue(app.compat_card.winfo_manager())
+            self.assertEqual([w['code'] for w in app.compat_warnings], ['version_mismatch', 'oversized_single_ipa'])
+            self.assertEqual(app.btn.state, 'ready')
+
+            # Find the one-click Ghost button inside compat_card and invoke it
+            def find_ghosts(w):
+                out = []
+                for c in w.winfo_children():
+                    if isinstance(c, gui.Ghost):
+                        out.append(c)
+                    out.extend(find_ghosts(c))
+                return out
+
+            ghosts = find_ghosts(app.compat_card.body)
+            self.assertEqual(len(ghosts), 1)
+            self.assertEqual(ghosts[0].text, 'Switch to App + data folder')
+            ghosts[0].command()
+            app.update()
+            self.assertTrue(app.split)
+            self.assertEqual([w['code'] for w in app.compat_warnings], ['version_mismatch'])
+            self.assertTrue(app.tiles[1].selected)
+
+            # Adding matching v720896 update clears version_mismatch too -> banner hidden
+            app.files = [str(totk_base), str(totk_upd)]
+            app._refresh()
+            app.update()
+            self.assertEqual(app.compat_warnings, [])
+            self.assertFalse(app.compat_card.winfo_manager())
+

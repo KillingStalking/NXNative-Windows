@@ -34,7 +34,55 @@ def save(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def identify(files):
+SPLIT_RECOMMEND_BYTES = 4 * 2**30
+CAPTURE_DIRS = ('vk_capture', 'gl_capture', 'glslc_capture')
+
+
+def read_profile(tid, root=ROOT):
+    """Read bundled profile metadata and companion files from dm/games/<tid>/, or None if unprofiled."""
+    if not tid or not re.fullmatch(r'[0-9A-Fa-f]{16}', tid):
+        return None
+    tid = tid.upper()
+    folder = Path(root) / 'dm/games' / tid
+    tsv = folder / 'game.tsv'
+    try:
+        lines = tsv.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return None
+    name = ''
+    builds = []
+    package = ''
+    shader_versions = []
+    fps_target = ''
+    for row in lines:
+        if not row or row.startswith('#'):
+            continue
+        parts = row.split('\t')
+        key_name = parts[0]
+        if key_name == 'name' and len(parts) >= 2:
+            name = parts[1].strip()
+        elif key_name == 'build' and len(parts) >= 3:
+            builds.append((parts[1].strip(), parts[2].strip()))
+        elif key_name == 'package' and len(parts) >= 2:
+            package = parts[1].strip()
+        elif key_name == 'shader_versions' and len(parts) >= 2:
+            shader_versions = parts[1].split()
+        elif key_name == 'fps_target' and len(parts) >= 2:
+            fps_target = parts[1].strip()
+    return dict(
+        title_id=tid,
+        name=name,
+        builds=builds,
+        package=package,
+        shader_versions=shader_versions,
+        fps_target=fps_target,
+        has_patches=(folder / 'patches.py').is_file(),
+        has_vk_capture=(folder / 'vk_capture.tsv').is_file(),
+        has_gl_capture=(folder / 'gl_capture.tsv').is_file(),
+    )
+
+
+def identify(files, root=ROOT):
     """Prefer the base title, even when an update or DLC was selected first."""
     ids = [m[1].upper() for f in files if (m := re.search(r'\[([0-9a-fA-F]{16})\]', Path(f).name))]
     tid = next((i for i in ids if i.endswith('000')), '')
@@ -44,14 +92,95 @@ def identify(files):
     name = re.split(r'\s*\[(?:[0-9a-fA-F]{16}|v\d+)\]', stem)[0].strip() or stem
     version = max((int(v) for f in files for v in re.findall(r'\[v(\d+)\]', Path(f).name, re.I)), default=None)
     if tid:
+        profile = read_profile(tid, root=root)
+        if profile and profile['name']:
+            name = profile['name']
+    return dict(title_id=tid, name=name, version=f'v{version}' if version is not None else '')
+
+
+def _format_size_gb(size_bytes):
+    return f'{size_bytes / 2**30:.2f} GB'
+
+
+def assess_compatibility(files, split=False, root=ROOT):
+    """Run a fast local pre-build compatibility check on selected files and package mode."""
+    files = list(files or ())
+    if not files:
+        return dict(title_id='', name='', version='', profile=None, total_bytes=0, warnings=[])
+
+    info = identify(files, root=root)
+    tid = info['title_id']
+    version = info['version']
+    profile = read_profile(tid, root=root) if tid else None
+    warnings = []
+
+    if tid and profile is None:
+        warnings.append(dict(
+            code='unprofiled',
+            title='No bundled profile',
+            detail=f'Title ID {tid} is not in dm/games/. The builder will generate a provisional profile automatically.',
+            action=None,
+        ))
+    elif profile is not None:
+        ids = [m[1].upper() for f in files if (m := re.search(r'\[([0-9a-fA-F]{16})\]', Path(f).name))]
+        has_update = any(i.endswith('800') for i in ids)
+        builds = profile['builds']
+        if builds:
+            registered = {tag.lower() for tag, _ in builds}
+            effective_ver = version.lower() if version else ('v0' if not has_update else '')
+            if effective_ver and effective_ver not in registered:
+                tested = ', '.join(f'{disp} / {tag}' for tag, disp in builds)
+                selected_label = version if version else 'base only (v0)'
+                if profile['fps_target']:
+                    patch_note = f'Version-bound patches (such as {profile["fps_target"]} fps fixes) may be skipped.'
+                elif profile['has_patches']:
+                    patch_note = 'Version-bound patches may be skipped.'
+                else:
+                    patch_note = 'The builder will use a derived profile for this version.'
+                warnings.append(dict(
+                    code='version_mismatch',
+                    title='Untested game version',
+                    detail=f'Selected {selected_label}, but this profile was tested on {tested}. {patch_note}',
+                    action=None,
+                ))
+
+        if profile['has_vk_capture'] or profile['has_gl_capture']:
+            parents = {Path(f).parent for f in files}
+            has_capture = any((parent / cap).is_dir() for parent in parents for cap in CAPTURE_DIRS)
+            if not has_capture:
+                api = 'Vulkan' if profile['has_vk_capture'] else 'OpenGL'
+                warnings.append(dict(
+                    code='shader_capture',
+                    title='Runtime shader capture required',
+                    detail=(f'This {api} game compiles shaders at runtime and no capture folder was found beside your game files. '
+                            'The first run will build a capture IPA.'),
+                    action=None,
+                ))
+
+    total_bytes = 0
+    for f in files:
         try:
-            for row in (ROOT / 'dm/games' / tid / 'game.tsv').read_text(encoding='utf-8').splitlines():
-                if row.startswith('name\t'):
-                    name = row.split('\t', 1)[1]
-                    break
+            total_bytes += Path(f).stat().st_size
         except OSError:
             pass
-    return dict(title_id=tid, name=name, version=f'v{version}' if version is not None else '')
+
+    if not split and total_bytes > SPLIT_RECOMMEND_BYTES:
+        warnings.append(dict(
+            code='oversized_single_ipa',
+            title='Large input for Single IPA',
+            detail=(f'Selected files total {_format_size_gb(total_bytes)}, which exceeds the 4 GB Single IPA recommendation. '
+                    'Switch to App + data folder for faster signing and installation.'),
+            action='switch_split',
+        ))
+
+    return dict(
+        title_id=tid,
+        name=info['name'],
+        version=version,
+        profile=profile,
+        total_bytes=total_bytes,
+        warnings=warnings,
+    )
 
 
 def key(files):
