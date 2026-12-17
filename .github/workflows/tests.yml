@@ -47,6 +47,7 @@ jobs:
       run_coverage: ${{ steps.filter.outputs.run_coverage }}
       run_coverage_c: ${{ steps.filter.outputs.run_coverage_c }}
       run_coverage_py: ${{ steps.filter.outputs.run_coverage_py }}
+      run_gui: ${{ steps.filter.outputs.run_gui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +74,7 @@ jobs:
           all_on = {
               'run_c': True, 'run_ios': True, 'run_tool_linux': True, 'run_tool_mac': True,
               'run_coverage': True, 'run_coverage_c': True, 'run_coverage_py': True,
+              'run_gui': True,
           }
 
           if event == 'workflow_dispatch':
@@ -147,6 +149,10 @@ jobs:
           run_cov_c = run_c
           run_cov_py = any(is_py_coverage_file(p) for p in files)
           run_cov = run_cov_c or run_cov_py
+          run_gui = any(
+              is_gui_only_file(p) or p in ('.github/workflows/tests.yml', 'dm/tools/tests/test_gui_app.py')
+              for p in files
+          )
           if event != 'pull_request' and run_cov:
               # On push to main, keep the combined C + Python report complete whenever coverage runs.
               run_cov_c = True
@@ -161,6 +167,7 @@ jobs:
               'run_coverage': run_cov,
               'run_coverage_c': run_cov_c,
               'run_coverage_py': run_cov_py,
+              'run_gui': run_gui,
           })
           PY
 
@@ -583,5 +590,41 @@ jobs:
         if: failure()
         with:
           name: logs-ios-build
+          path: logs
+          retention-days: 7
+
+  gui-tests:
+    name: macOS GUI tests and app bundle
+    needs: changes
+    if: needs.changes.outputs.run_gui == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache SwiftPM build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: gui/.build
+          key: gui-swiftpm-xcode27-${{ github.sha }}
+          restore-keys: |
+            gui-swiftpm-xcode27-
+      - name: Swift GUI unit tests
+        run: |
+          mkdir -p logs
+          swift test --package-path gui 2>&1 | tee logs/swift-test.log
+      - name: GUI privacy strings and bundle check
+        run: |
+          mkdir -p logs
+          python3 -m unittest dm/tools/tests/test_gui_app.py 2>&1 | tee logs/test-gui-app.log
+      - name: GUI app bundle build (/bin/bash)
+        run: |
+          mkdir -p logs
+          MAKE_DMG=0 /bin/bash ./gui/build_app.sh 2>&1 | tee logs/build-app.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-gui-tests
           path: logs
           retention-days: 7
