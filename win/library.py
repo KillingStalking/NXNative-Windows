@@ -1158,9 +1158,10 @@ def _game_staging_dirs(game):
     if not game.get('files'): return []
     parent = Path(game['files'][0]).absolute().parent
     candidates = []
-    if game.get('id'):
-        label = game.get('title_id') or Path(game['files'][0]).stem[:40]
-        candidates.append(parent / f'{label}_{game["id"][:12]}_nxw')
+    label = game.get('title_id') or Path(game['files'][0]).stem[:40]
+    for tag in (path_hash(game['files'])[:12], (game.get('id') or '')[:12]):
+        if tag:
+            candidates.append(parent / f'{label}_{tag}_nxw')
     if game.get('build'):
         bparent = Path(game['build']).parent
         if bparent.parent == parent and bparent.name.endswith('_nxw'):

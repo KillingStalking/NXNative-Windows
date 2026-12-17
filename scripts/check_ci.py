@@ -175,8 +175,6 @@ def is_win_tests_path(path: str) -> bool:
 
 
 def is_lint_py_path(path: str) -> bool:
-    if path.startswith('win/'):
-        return False
     return match_any(path, LINT_PY_PATTERNS)
 
 

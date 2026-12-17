@@ -182,10 +182,11 @@ def clear_caches():
 
 def print_report(res):
     for r in res:
-        mark = 'ok ' if r['ok'] else ('MISSING' if r['required'] else 'missing (optional)')
-        print(f'[{mark}] {r["name"]}: {r["detail"]}')
-        if not r['ok'] and r['how']: print(f'         get it: {r["how"]}')
-    bad = [r for r in res if r['required'] and not r['ok']]
+        req = r.get('required', True)
+        mark = 'ok ' if r['ok'] else ('MISSING' if req else 'missing (optional)')
+        print(f'[{mark}] {r["name"]}: {r.get("detail", "")}')
+        if not r['ok'] and r.get('how'): print(f'         get it: {r["how"]}')
+    bad = [r for r in res if r.get('required', True) and not r['ok']]
     print(f'\n{len(bad)} required item(s) missing' if bad else '\neverything a build needs is there')
     return 1 if bad else 0
 

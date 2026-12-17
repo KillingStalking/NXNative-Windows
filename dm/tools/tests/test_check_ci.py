@@ -44,7 +44,7 @@ class JobSelection(unittest.TestCase):
     def test_python_tool_runs_lint_python_and_tool_tests(self):
         self.assertEqual(check_ci.select_jobs(['scripts/check_ci.py']), ['lint-python', 'tool-tests'])
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/dmsh_pull.py']), ['lint-python', 'tool-tests'])
-        self.assertEqual(check_ci.select_jobs(['win/gui.pyw']), ['lint-python'])
+        self.assertEqual(check_ci.select_jobs(['win/gui.pyw']), ['lint-python', 'win-tests'])
 
         # Provably leaf scripts/tools narrow to the tests referencing them (+ env switch check), without Metal warmup.
         script_plan = check_ci.select_tool_tests(['scripts/check_ci.py'])
@@ -161,14 +161,14 @@ class JobSelection(unittest.TestCase):
     def test_win_changes_select_win_tests_only(self):
         self.assertIn('win-tests', check_ci.ALL_JOBS)
         self.assertIn('win-tests', check_ci.VALID_JOBS)
-        for path in (
-            'win/build_ipa_windows.py',
-            'win/gui.pyw',
-            'win/tests/test_win.py',
-            '.github/workflows/win-tests.yml',
+        for path, expected_jobs in (
+            ('win/build_ipa_windows.py', ['lint-python', 'win-tests']),
+            ('win/gui.pyw', ['lint-python', 'win-tests']),
+            ('win/tests/test_win.py', ['lint-python', 'win-tests']),
+            ('.github/workflows/win-tests.yml', ['win-tests']),
         ):
             with self.subTest(path=path):
-                self.assertEqual(check_ci.select_jobs([path]), ['win-tests'])
+                self.assertEqual(check_ci.select_jobs([path]), expected_jobs)
                 self.assertEqual(check_ci.select_tool_tests([path]).mode, 'none')
                 self.assertEqual(check_ci.select_tool_tests([path], full=True).mode, 'none')
                 self.assertFalse(check_ci.is_tool_tests_path(path))
@@ -179,7 +179,7 @@ class JobSelection(unittest.TestCase):
         )
         self.assertEqual(
             check_ci.select_jobs(['win/gui.pyw', 'AGENTS.md']),
-            ['docs', 'win-tests'],
+            ['docs', 'lint-python', 'win-tests'],
         )
 
     def test_game_profile_selection(self):

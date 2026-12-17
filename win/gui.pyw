@@ -471,7 +471,11 @@ class AccessibleDialog(tk.Toplevel):
         self._opener = opener
         self._on_close_cb = on_close
         self._closed = False
-        self.transient(master)
+        try:
+            if master.state() != 'withdrawn':
+                self.transient(master)
+        except tk.TclError:
+            pass
         if title:
             self.title(title)
         if bg is not None:
@@ -1387,6 +1391,10 @@ class App(tk.Tk):
         self._pill_state = (text, color)
         c = self.pill
         f = self._pill_font
+        cur_scale = str(c.tk.call('tk', 'scaling'))
+        if getattr(self, '_pill_font_scale', None) != cur_scale:
+            f.configure(size=f.cget('size'))
+            self._pill_font_scale = cur_scale
         tw = f.measure(text)
         lh = f.metrics('linespace')
         w_base, h_base, dot_d, text_x = pill_size(tw, lh)
@@ -1441,9 +1449,9 @@ class App(tk.Tk):
         if busy:
             border = rounded(c, 1, 1, w - 1, h - 1, 14, fill=DISABLED_BG, outline=DISABLED_OUTLINE, dash=(6, 4), width=1)
             c.tag_lower(border)
-            pr = m['plus_r']
-            c.create_oval(w // 2 - pr, m['plus_cy'] - pr, w // 2 + pr, m['plus_cy'] + pr, fill=FIELD, outline='')
-            c.create_text(w // 2, m['plus_cy'], text='+', fill=DISABLED_FG, font=plus_font)
+            r = m['circle_d'] // 2
+            c.create_oval(w // 2 - r, m['circle_y1'], w // 2 + r, m['circle_y1'] + m['circle_d'], fill=FIELD, outline='')
+            c.create_text(w // 2, m['plus_y'], text='+', fill=DISABLED_FG, font=plus_font)
             return
         if focused:
             border = rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else DROP_BG, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
@@ -1807,12 +1815,7 @@ class App(tk.Tk):
             g = self.library.games.get(library.key(self.files))
             game_name = (g.get('name') if g else None) or library.identify(self.files).get('name', '')
 
-        win = tk.Toplevel(self)
-        win.configure(bg=BG)
-        win.title(f'{game_name} · Mod Manager' if game_name else 'Mod Manager')
-        win.geometry('840x510')
-        win.minsize(700, 400)
-        dark_title_bar(win)
+        win = self._dialog(f'{game_name} · Mod Manager' if game_name else 'Mod Manager', '840x510', minsize=(700, 400))
 
         hdr = tk.Frame(win, bg=BG); hdr.pack(fill='x', padx=20, pady=(18, 10))
         tk.Label(hdr, text='Mod Manager', bg=BG, fg=TEXT, font=(FONT_D, 16, 'bold')).pack(anchor='w')
@@ -2733,12 +2736,6 @@ class App(tk.Tk):
             detail_body.pack(fill='x', expand=True)
             detail_body.bind('<MouseWheel>', _on_right_wheel)
             games = selected()
-            if clean_btn is not None:
-                busy = bool(self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning)
-                can_clean = (not busy and len(games) == 1 and library.cleanable_build_folder(games[0]) is not None)
-                clean_btn.configure(state='normal' if can_clean else 'disabled',
-                                    fg=TEXT if can_clean else FAINT,
-                                    cursor='hand2' if can_clean else 'arrow')
             def line(text, color=TEXT, size=10):
                 lbl = tk.Label(detail_body, text=text, justify='left', anchor='w', bg=CARD, fg=color, font=(FONT, size))
                 lbl.pack(fill='x', padx=15, pady=3)
@@ -2897,7 +2894,11 @@ class App(tk.Tk):
             if lib.queue: set_tab('Queue', focus_target='table')
 
         def active_id():
-            return self.current['id'] if self.queued_job and self.current else None
+            if self.queued_job and self.current:
+                return self.current['id']
+            if self.running_queue and lib.queue:
+                return lib.queue[0]['id']
+            return None
 
         def rebuild_outdated():
             outdated = [g for g in lib.games.values() if (fr := freshness_map.get(g['id'])) and fr.is_outdated]
@@ -3320,10 +3321,8 @@ class App(tk.Tk):
             self._updates_win.lift()
             self._render_updates_dialog()
             return self._updates_win
-        win = tk.Toplevel(self)
-        win.title('NXNative Updates'); win.configure(bg=BG); win.geometry('540x330'); win.minsize(460, 290)
+        win = self._dialog('NXNative Updates', '540x330', minsize=(460, 290))
         self._updates_win = win
-        dark_title_bar(win)
 
         top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
         tk.Label(top, text='Windows Updates', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(side='left')
@@ -3560,10 +3559,9 @@ class App(tk.Tk):
     def _open_settings(self):
         if self._settings_win and self._settings_win.winfo_exists():
             self._settings_win.lift(); return self._settings_win
-        win = tk.Toplevel(self)
-        win.title('NXNative Settings'); win.configure(bg=BG); win.geometry('460x180'); win.resizable(False, False)
+        win = self._dialog('NXNative Settings', '460x180')
+        win.resizable(False, False)
         self._settings_win = win
-        dark_title_bar(win)
         tk.Label(win, text='Settings', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(anchor='w', padx=18, pady=(16, 10))
         automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
         def toggle():
@@ -3835,8 +3833,9 @@ class App(tk.Tk):
         if getattr(self, '_doctor_box', None) and self._doctor_box.winfo_exists():
             t = self._doctor_box
             t.configure(state='normal'); t.delete('1.0', 'end')
-            for tag in t.tag_names():
-                if tag.startswith('url_'): t.tag_delete(tag)
+            if hasattr(t, 'tag_names'):
+                for tag in t.tag_names():
+                    if tag.startswith('url_'): t.tag_delete(tag)
             if not self.doctor_results:
                 t.insert('end', 'Checking toolchain…\n', 'dim')
             else:
@@ -3857,7 +3856,10 @@ class App(tk.Tk):
                     guidance = r.get('gui_how') or r.get('how', '')
                     if not ok and guidance:
                         t.insert('end', '       → ', 'dim')
-                        url_idx = self._insert_linked_text(t, guidance, 'dim', url_idx)
+                        if hasattr(self, '_insert_linked_text'):
+                            url_idx = self._insert_linked_text(t, guidance, 'dim', url_idx)
+                        else:
+                            t.insert('end', guidance, 'dim')
                         t.insert('end', '\n', 'dim')
             t.configure(state='disabled')
         if not getattr(self, '_doctor_list', None) or not self._doctor_list.winfo_exists(): return
@@ -3966,7 +3968,6 @@ class App(tk.Tk):
 
     def _extract_xip(self):
         if self._is_busy():
-            messagebox.showinfo('Busy', 'Wait for the current task to finish before extracting Xcode.xip.')
             return
         xip = filedialog.askopenfilename(title='Choose Xcode_*.xip', initialdir=self._initial(), filetypes=[('Xcode XIP archive', '*.xip'), ('All files', '*.*')])
         if not xip or self._is_busy(): return
@@ -4011,18 +4012,18 @@ class App(tk.Tk):
             return False
         is_folder_input = len(self.files) == 1 and Path(self.files[0]).is_dir()
         if not self.files:
-            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return False
         if is_folder_input:
             if not library.is_game_folder(self.files[0]):
-                messagebox.showwarning('Game files', 'The selected folder is not a valid extracted dump or build folder.'); return
-        elif any(not Path(f).is_file() for f in self.files):
-            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+                messagebox.showwarning('Game files', 'The selected folder is not a valid extracted dump or build folder.'); return False
         try:
             library.preflight_build_storage(self.files, out=self.out, split=self.split)
         except FileNotFoundError:
-            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return False
         except (OSError, ValueError) as exc:
-            messagebox.showerror('Disk space / drive check', str(exc)); return
+            messagebox.showerror('Disk space / drive check', str(exc)); return False
+        if not is_folder_input and any(not Path(f).is_file() for f in self.files):
+            messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return False
         is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
         needs_keys = library.requires_keys(self.files)
         if needs_keys and not Path(self.keys).is_file():
@@ -4265,11 +4266,13 @@ class App(tk.Tk):
                         if self.proc:
                             if '[RED]' in v:
                                 red_msg = v.split('[RED]', 1)[1].strip() or v.strip()
-                                self.red_errors.append(red_msg)
-                                self.warn.append(red_msg)
+                                if 'red_errors' in self.__dict__:
+                                    self.red_errors.append(red_msg)
+                                self.warn.append(v.strip())
                             elif 'Error' in v:
                                 err_msg = v.strip()
-                                self.generic_errors.append(err_msg)
+                                if 'generic_errors' in self.__dict__:
+                                    self.generic_errors.append(err_msg)
                                 self.warn.append(err_msg)
                         self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
                 elif kind == 'staged': self._staged(*v)
@@ -4314,7 +4317,7 @@ class App(tk.Tk):
                         self._write('Setup complete.\n', 'ok')
                         self.status.configure(text='Setup complete.', fg=OK)
                     elif v == 2:
-                        self._write('Automated setup complete. Manual Apple downloads are still required before building IPAs (click the status pill for instructions).\n', 'pink')
+                        self._write('Automated setup complete. Manual Apple downloads are still required before building IPAs (open Toolchain Check from the status pill for instructions).\n', 'pink')
                         self.status.configure(text='Automated setup complete — manual Apple downloads required.', fg=PINK_HI)
                     else:
                         self._write(f'Setup needs attention (exit {v}). See details above.\n', 'red')
@@ -4390,11 +4393,13 @@ class App(tk.Tk):
             if self.proc:
                 if '[RED]' in msg:
                     red_msg = msg.split('[RED]', 1)[1].strip() or msg.strip()
-                    self.red_errors.append(red_msg)
+                    if 'red_errors' in self.__dict__:
+                        self.red_errors.append(red_msg)
                     self.warn.append(red_msg)
                 elif 'Error' in msg:
                     err_msg = msg.strip()
-                    self.generic_errors.append(err_msg)
+                    if 'generic_errors' in self.__dict__:
+                        self.generic_errors.append(err_msg)
                     self.warn.append(err_msg)
             self._write(msg + '\n', 'red' if '[RED]' in msg else 'dim')
 
@@ -4494,7 +4499,7 @@ class App(tk.Tk):
     def _doctor_done(self, results):
         self.doctor_results = results
         self._render_doctor_dialog()
-        bad = self._missing_required_tools()
+        bad = [r for r in results if r.get('required', True) and not r.get('ok')]
         if not bad:
             self._pill('All tools ready', OK)
             if hasattr(self, '_refresh'): self._refresh()

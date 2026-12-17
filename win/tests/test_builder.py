@@ -227,7 +227,7 @@ class Builder(unittest.TestCase):
                 app.update()
                 time.sleep(.01)
             text = app.log.get('1.0', 'end').strip()
-            tags = {tag for tag in ('ok', 'red') if app.log.tag_ranges(tag)}
+            tags = {tag for tag in ('ok', 'pink', 'red') if app.log.tag_ranges(tag)}
             return text, tags
 
         text0, tags0 = pump_code(0)
@@ -237,7 +237,7 @@ class Builder(unittest.TestCase):
         text2, tags2 = pump_code(2)
         self.assertIn('Automated setup complete', text2)
         self.assertIn('Toolchain Check', text2)
-        self.assertEqual(tags2, {'ok'})
+        self.assertEqual(tags2, {'pink'})
 
         text1, tags1 = pump_code(1)
         self.assertIn('Setup needs attention (exit 1)', text1)
@@ -697,7 +697,7 @@ class Builder(unittest.TestCase):
         # Step 03 contains only packaging, memory limit, and output controls
         c3_texts = widget_texts(app.c3)
         c3_joined = '\n'.join(c3_texts)
-        for expected in ('Package', 'Single IPA', 'App + data folder', 'Increased Memory Limit', 'Change'):
+        for expected in ('Package', 'Single IPA', 'App + RomFS.img', 'Increased Memory Limit', 'Change'):
             self.assertIn(expected, c3_joined)
         for forbidden in ('App name', 'Mods folder', 'Bundle ID', 'Developer options', 'Advanced options'):
             self.assertNotIn(forbidden, c3_joined)
@@ -747,8 +747,8 @@ class Builder(unittest.TestCase):
         # Sideloading copy is consistent across intro log, Step 03, and completion hints
         intro_text = app.log.get('1.0', 'end')
         for text_block in (intro_text, c3_joined):
-            self.assertIn('Sideloadly', text_block)
-            self.assertIn('SideStore', text_block)
+            self.assertIn('Impactor', text_block)
+            self.assertIn('AltStore Classic 2.2+', text_block)
 
         ipa = self.root / 'TestGame.ipa'
         ipa.write_bytes(b'ipa')
@@ -757,8 +757,8 @@ class Builder(unittest.TestCase):
         app.out_ipa = str(ipa)
         app.split = False
         app._done(0)
-        self.assertIn('Sideloadly', app.res_hint.cget('text'))
-        self.assertIn('SideStore', app.res_hint.cget('text'))
+        self.assertIn('Impactor', app.res_hint.cget('text'))
+        self.assertIn('AltStore Classic 2.2+', app.res_hint.cget('text'))
 
         data_dir = self.root / 'TestGame-data'
         data_dir.mkdir()
@@ -767,8 +767,8 @@ class Builder(unittest.TestCase):
         app.out_ipa = str(ipa)
         app.split = True
         app._done(0)
-        self.assertIn('Sideloadly', app.res_hint.cget('text'))
-        self.assertIn('SideStore', app.res_hint.cget('text'))
+        self.assertIn('Impactor', app.res_hint.cget('text'))
+        self.assertIn('AltStore Classic 2.2+', app.res_hint.cget('text'))
 
         # Save/load round-trip preserves all option keys in library.DEFAULTS
         self.base.write_bytes(b'game')
@@ -1099,8 +1099,9 @@ class Builder(unittest.TestCase):
         app._done(0)
         app.update()
 
-        self.assertIn(str(ipa), app.res_path.cget('text'))
-        self.assertIn(str(romfs), app.res_path.cget('text'))
+        res_full = getattr(app.res_path, '_full_text', app.res_path.cget('text'))
+        self.assertIn(str(ipa), res_full)
+        self.assertIn(str(romfs), res_full)
         self.assertIn('Impactor', app.res_hint.cget('text'))
         self.assertIn('AltStore Classic 2.2+', app.res_hint.cget('text'))
         self.assertIn('Sideloadly strips increased-memory-limit', app.res_hint.cget('text'))
@@ -1146,7 +1147,7 @@ class Builder(unittest.TestCase):
         import doctor
         rows = doctor.checks()
         by_name = {r['name']: r for r in rows}
-        manual_expected = {'iPhoneOS SDK 26+', 'Metal compiler (iphoneos)', 'Metal compiler (macosx)'}
+        manual_expected = {'iPhoneOS SDK 26+', 'Metal compiler'}
         for name in manual_expected:
             self.assertIn(name, by_name)
             self.assertTrue(by_name[name]['required'])
@@ -1166,68 +1167,66 @@ class Builder(unittest.TestCase):
             self.assertEqual(doctor.main(), 1)
 
     def test_setup_windows_exit_codes(self):
-        def run_setup(post_stdout, post_rc=0, plan_cmds=(), cmd_rc=0, prepare_rc=0, has_dotnet=True):
+        def run_setup(post_rows, plan_cmds=(), cmd_rc=0, prepare_rc=0, has_dotnet=True):
             calls = []
             def fake_run(cmd, **kwargs):
                 calls.append(cmd)
-                if len(cmd) >= 3 and str(cmd[1]).endswith('doctor.py') and '--json' in cmd:
-                    return subprocess.CompletedProcess(cmd, post_rc, stdout=post_stdout, stderr='')
                 if len(cmd) >= 3 and '--prepare-tools' in cmd:
                     return subprocess.CompletedProcess(cmd, prepare_rc)
                 return subprocess.CompletedProcess(cmd, cmd_rc)
             out = []
+            check_calls = [0]
+            def fake_checks():
+                check_calls[0] += 1
+                return [] if check_calls[0] == 1 else post_rows
             with mock.patch.object(os, 'name', 'nt'), \
                  mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply']), \
-                 mock.patch.object(setup_windows.doctor, 'checks', return_value=[]), \
+                 mock.patch.object(setup_windows.doctor, 'clear_caches'), \
+                 mock.patch.object(setup_windows.doctor, 'checks', side_effect=fake_checks), \
                  mock.patch.object(setup_windows, 'plan', return_value=iter(plan_cmds)), \
                  mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet' if has_dotnet else None), \
                  mock.patch.object(setup_windows.subprocess, 'run', side_effect=fake_run), \
                  mock.patch('builtins.print', side_effect=lambda *a, **kw: out.append(' '.join(str(x) for x in a))):
                 rc = setup_windows.main()
-            return rc, '\n'.join(out), calls
+            return rc, '\n'.join(out), calls, check_calls[0]
 
         # Exit 0: everything ready
-        all_ok = json.dumps([
-            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': ''},
-            {'name': 'iPhoneOS SDK 26+', 'ok': True, 'required': True, 'manual': True, 'how': 'extract_xip'},
-        ])
-        rc, _, calls = run_setup(all_ok, post_rc=0)
+        all_ok = [
+            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': '', 'detail': '20.1'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': True, 'required': True, 'manual': True, 'how': 'extract_xip', 'detail': '26.0'},
+        ]
+        rc, _, _, n_checks = run_setup(all_ok)
         self.assertEqual(rc, 0)
-        self.assertTrue(any('--json' in c for c in calls))
+        self.assertEqual(n_checks, 2)
 
         # Exit 2: automated tools ready, only manual Apple downloads missing
-        manual_only = json.dumps([
-            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': ''},
-            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip'},
-            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'required': True, 'manual': True, 'how': 'install Metal tools'},
-        ])
-        rc, text, _ = run_setup(manual_only, post_rc=1)
+        manual_only = [
+            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': '', 'detail': '20.1'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip', 'detail': 'not found'},
+            {'name': 'Metal compiler', 'ok': False, 'required': True, 'manual': True, 'how': 'install Metal tools', 'detail': 'not found'},
+        ]
+        rc, text, _, _ = run_setup(manual_only)
         self.assertEqual(rc, 2)
         self.assertIn('extract Xcode.xip', text)
         self.assertIn('install Metal tools', text)
 
         # Exit 1: automated required item still missing
-        auto_missing = json.dumps([
-            {'name': 'LLVM clang (20+)', 'ok': False, 'required': True, 'manual': False, 'how': 'install LLVM'},
-            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip'},
-        ])
-        rc, _, _ = run_setup(auto_missing, post_rc=1)
+        auto_missing = [
+            {'name': 'LLVM clang (20+)', 'ok': False, 'required': True, 'manual': False, 'how': 'install LLVM', 'detail': 'not found'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip', 'detail': 'not found'},
+        ]
+        rc, _, _, _ = run_setup(auto_missing)
         self.assertEqual(rc, 1)
 
         # Exit 1: automated install command failed even if only manual items remain
-        rc, text, _ = run_setup(manual_only, post_rc=1, plan_cmds=[['pip', 'install', 'lz4']], cmd_rc=1)
+        rc, text, _, _ = run_setup(manual_only, plan_cmds=[['pip', 'install', 'lz4']], cmd_rc=1)
         self.assertEqual(rc, 1)
         self.assertIn('lz4', text)
 
         # Exit 1: --prepare-tools failed even if only manual items remain
-        rc, text, _ = run_setup(manual_only, post_rc=1, prepare_rc=1)
+        rc, text, _, _ = run_setup(manual_only, prepare_rc=1)
         self.assertEqual(rc, 1)
         self.assertIn('native .NET tools', text)
-
-        # Exit 1: malformed / non-JSON output from doctor.py --json
-        rc, text, _ = run_setup('not json output', post_rc=1)
-        self.assertEqual(rc, 1)
-        self.assertIn('invalid JSON', text)
 
     def test_batch_launchers_python_312_and_error_handling(self):
         repo = WIN.parent
@@ -1235,15 +1234,15 @@ class Builder(unittest.TestCase):
         gui_bat = (repo / 'Build-IPA-GUI.bat').read_text(encoding='utf-8')
 
         for name, content in (('Setup-Windows.bat', setup_bat), ('Build-IPA-GUI.bat', gui_bat)):
-            self.assertIn('sys.version_info >= (3,12)', content, f'{name} must accept Python 3.12+')
+            self.assertRegex(content, r'sys\.version_info\s*>=\s*\(3,\s*12\)', f'{name} must accept Python 3.12+')
             self.assertIn('tkinter', content, f'{name} must check tkinter')
-            self.assertIn('3.14 3.13 3.12', content, f'{name} must probe 3.14, 3.13, and 3.12')
+            self.assertIn('-3.14 -3.13 -3.12', content, f'{name} must probe 3.14, 3.13, and 3.12')
 
         # Setup-Windows.bat must check errorlevel 2 before errorlevel 1 and exit 0 on manual-only
-        idx2 = setup_bat.index('if errorlevel 2 goto manual')
+        idx2 = setup_bat.index('if errorlevel 2 goto manual_only')
         idx1 = setup_bat.index('if errorlevel 1 goto fail', idx2)
         self.assertLess(idx2, idx1)
-        manual_section = setup_bat.split(':manual', 1)[1].split(':fail', 1)[0]
+        manual_section = setup_bat.split(':manual_only', 1)[1].split(':no_winget', 1)[0]
         self.assertIn('pause', manual_section)
         self.assertIn('exit /b 0', manual_section)
 
@@ -1281,10 +1280,19 @@ class Builder(unittest.TestCase):
 
         app._open_doctor()
         self.addCleanup(lambda: app._doctor_win and app._doctor_win.winfo_exists() and app._doctor_win.destroy())
-        dialog_text = app._doctor_box.get('1.0', 'end')
-        self.assertIn('[APPLE]', dialog_text)
-        self.assertIn('(manual Apple download)', dialog_text)
-        self.assertNotIn('[MISS]', dialog_text)
+        def walk_texts(w):
+            out = []
+            try:
+                t = w.cget('text')
+                if t: out.append(str(t))
+            except Exception:
+                pass
+            for ch in w.winfo_children():
+                out.extend(walk_texts(ch))
+            return out
+        dialog_text = '\n'.join(walk_texts(app._doctor_list))
+        self.assertIn('Required — manual Apple download', dialog_text)
+        self.assertNotIn('Required — missing', dialog_text)
 
     def test_gui_startup_crash_dialog_and_logging(self):
         spec = importlib.util.spec_from_loader('gui_crash_test', SourceFileLoader('gui_crash_test', str(WIN / 'gui.pyw')))
@@ -1439,33 +1447,38 @@ class Builder(unittest.TestCase):
 
             app._browse('Queue')
             win = app.browser
-            footer = next(w for w in win.winfo_children() if w.winfo_class() == 'Frame' and any(c.winfo_class() == 'Button' for c in w.winfo_children()))
+            footer = win.footer
             buttons = {b.cget('text'): b for b in footer.winfo_children() if b.winfo_class() == 'Button'}
             self.assertTrue({'Move up', 'Move down', 'Remove from queue', 'Clear Queue'}.issubset(buttons))
             body = next(w for w in win.winfo_children() if any(c.winfo_class() == 'Treeview' for c in w.winfo_children()))
             table = next(c for c in body.winfo_children() if c.winfo_class() == 'Treeview')
 
-            # Attempting to remove or move the running item at index 0 warns and does not mutate queue
+            # Attempting to remove or move the running item at index 0 is blocked; moving index 1 ahead of 0 warns
+            table.selection_set('0')
+            win.sync_state()
+            self.assertEqual(buttons['Remove from queue'].cget('state'), 'disabled')
+            self.assertEqual(buttons['Move down'].cget('state'), 'disabled')
             with mock.patch.object(gui.messagebox, 'showwarning') as warn:
-                table.selection_set('0')
-                buttons['Remove from queue'].invoke()
-                buttons['Move down'].invoke()
                 table.selection_set('1')
+                win.sync_state()
                 buttons['Move up'].invoke()
-                self.assertEqual(warn.call_count, 3)
+                self.assertEqual(warn.call_count, 1)
             self.assertEqual([g['id'] for g in app.library.queue], ids)
 
             # Reorder and remove waiting items while active build runs
             table.selection_set('3')
+            win.sync_state()
             buttons['Move up'].invoke()
             self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[1], ids[3], ids[2]])
             self.assertEqual([g['id'] for g in library.Library(app.library.path).queue], [ids[0], ids[1], ids[3], ids[2]])
 
             table.selection_set('1')
+            win.sync_state()
             buttons['Move down'].invoke()
             self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[3], ids[1], ids[2]])
 
             table.selection_set('2')
+            win.sync_state()
             buttons['Remove from queue'].invoke()
             self.assertEqual([g['id'] for g in app.library.queue], [ids[0], ids[3], ids[2]])
             self.assertEqual(app.queue_link.cget('text'), 'Queue  3')
@@ -2030,6 +2043,10 @@ class Builder(unittest.TestCase):
 
         with mock.patch.object(gui.filedialog, 'askdirectory', return_value=str(folder_b)):
             app._add_folder()
+            deadline = time.monotonic() + 3
+            while app.files != [str(game_b)] and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
 
         # Per-game fields cleared, global preferences preserved from self.s
         self.assertEqual(app.files, [str(game_b)])
@@ -2144,7 +2161,8 @@ class Builder(unittest.TestCase):
         }
         library.save(legacy_path, legacy_data)
         legacy_lib = library.Library(legacy_path)
-        self.assertIn('abc', legacy_lib.games)
+        self.assertIn('0100000000000000', legacy_lib.games)
+        self.assertEqual(legacy_lib.games['0100000000000000']['name'], 'Legacy')
 
     def test_gui_build_cli_args_and_launch_validation(self):
         spec = importlib.util.spec_from_loader('gui_cli_test', SourceFileLoader('gui_cli_test', str(WIN / 'gui.pyw')))
@@ -3286,11 +3304,13 @@ class Builder(unittest.TestCase):
             dict(name='LLVM clang (20+)', ok=False, how='https://github.com/llvm/llvm-project/releases'),
             dict(name='iPhoneOS SDK 26+', ok=True, how=''),
         ]
+        ok_rows = [dict(r, ok=True) for r in rows]
         ok_proc = subprocess.CompletedProcess([], 0)
         buf = io.StringIO()
         with mock.patch.object(setup_windows.os, 'name', 'nt'), \
              mock.patch.object(setup_windows, 'Path', type(self.root)), \
-             mock.patch.object(setup_windows.doctor, 'checks', return_value=rows), \
+             mock.patch.object(setup_windows.doctor, 'clear_caches'), \
+             mock.patch.object(setup_windows.doctor, 'checks', side_effect=[rows, ok_rows]), \
              mock.patch.object(setup_windows.subprocess, 'run', return_value=ok_proc), \
              mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet'), \
              mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply', '--progress', 'json']), \
@@ -3309,7 +3329,8 @@ class Builder(unittest.TestCase):
         buf_plain = io.StringIO()
         with mock.patch.object(setup_windows.os, 'name', 'nt'), \
              mock.patch.object(setup_windows, 'Path', type(self.root)), \
-             mock.patch.object(setup_windows.doctor, 'checks', return_value=rows), \
+             mock.patch.object(setup_windows.doctor, 'clear_caches'), \
+             mock.patch.object(setup_windows.doctor, 'checks', side_effect=[rows, ok_rows]), \
              mock.patch.object(setup_windows.subprocess, 'run', return_value=ok_proc), \
              mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet'), \
              mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply']), \
@@ -3322,7 +3343,7 @@ class Builder(unittest.TestCase):
         rows = {r['name']: r for r in doctor.checks()}
         self.assertIn('https://developer.apple.com/download', rows['iPhoneOS SDK 26+']['how'])
         self.assertIn('https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows',
-                      rows['Metal compiler (iphoneos)']['how'])
+                      rows['Metal compiler']['how'])
         self.assertIn('https://vulkan.lunarg.com', rows['spirv-cross']['how'])
         self.assertIn('https://github.com/facebook/zstd/releases', rows['zstd']['how'])
 
@@ -3424,26 +3445,27 @@ class Builder(unittest.TestCase):
         checkbuttons = [w for w in app._doctor_win.winfo_children() if w.winfo_class() == 'Checkbutton']
         self.assertEqual(checkbuttons, [])
 
-        # URLs are tagged with 'link' and invoking their click binding opens webbrowser
-        txt = app._doctor_box
-        ranges = txt.tag_ranges('link')
-        linked_urls = [txt.get(ranges[i], ranges[i + 1]) for i in range(0, len(ranges), 2)]
-        self.assertEqual(linked_urls, [
+        # Structured doctor cards expose clickable Download controls that open webbrowser
+        def find_downloads(w):
+            found = []
+            if isinstance(w, (gui.Ghost, gui.Link)) and getattr(w, 'text', '') == 'Download':
+                found.append(w)
+            elif isinstance(w, gui.Link) and w.cget('text') == 'Download':
+                found.append(w)
+            for ch in w.winfo_children():
+                found.extend(find_downloads(ch))
+            return found
+
+        dl_controls = find_downloads(app._doctor_list)
+        self.assertEqual(len(dl_controls), 2)
+        opened = []
+        with mock.patch.object(gui.webbrowser, 'open', side_effect=opened.append):
+            for ctrl in dl_controls:
+                ctrl.command()
+        self.assertEqual(opened, [
             'https://developer.apple.com/download',
             'https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows',
         ])
-        opened = []
-        with mock.patch.object(gui.webbrowser, 'open', side_effect=opened.append):
-            app._doctor_win.update()
-            for i in range(0, len(ranges), 2):
-                txt.see(ranges[i])
-                app._doctor_win.update()
-                bbox = txt.bbox(ranges[i])
-                self.assertIsNotNone(bbox)
-                txt.event_generate('<Motion>', x=bbox[0] + 2, y=bbox[1] + 2)
-                txt.event_generate('<Button-1>', x=bbox[0] + 2, y=bbox[1] + 2)
-                app._doctor_win.update()
-        self.assertEqual(opened, linked_urls)
         app._doctor_win.destroy()
 
         # Settings dialog toggles and persists check_updates
@@ -3674,7 +3696,8 @@ class PersistentToolchainAndUpdater(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(tc, 'WIN', fake_win), \
              mock.patch.object(tc, 'CONFIG', legacy_cfg):
-            os.environ.pop('NXW_IOS_SDK', None)
+            for k in ('NXW_IOS_SDK', 'NXW_LLVM', 'NXW_ZSTD_DIR'):
+                os.environ.pop(k, None)
             tc.clear_caches()
             # Falls back to legacy win/toolchain.json and win/sdk/out
             self.assertEqual(tc.setting('llvm'), str(self.root / 'legacy_llvm'))

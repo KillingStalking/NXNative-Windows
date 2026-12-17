@@ -1694,8 +1694,8 @@ class DoctorAndGui(unittest.TestCase):
                 self.assertIn(key, r)
         self.assertEqual(by_name['iPhoneOS SDK 26+'].get('action_kind'), 'extract_xip')
         self.assertTrue(by_name['iPhoneOS SDK 26+'].get('url', '').startswith('https://'))
-        self.assertEqual(by_name['Metal compiler (iphoneos)'].get('action_kind'), 'url')
-        self.assertTrue(by_name['Metal compiler (iphoneos)'].get('url', '').startswith('https://'))
+        self.assertEqual(by_name['Metal compiler'].get('action_kind'), 'url')
+        self.assertTrue(by_name['Metal compiler'].get('url', '').startswith('https://'))
         self.assertEqual(by_name['.NET SDK 10'].get('action_kind'), 'setup')
         self.assertEqual(by_name['LLVM clang (20+)'].get('action_kind'), 'setup')
         self.assertEqual(by_name['spirv-cross'].get('action_kind'), 'setup')
@@ -2604,6 +2604,9 @@ class GuiAccessibility(unittest.TestCase):
             self.assertEqual(act_indices, sorted(act_indices), f'actions order wrong: {link_texts}')
 
             # _browse: table precedes footer action buttons
+            sample_nsp = Path(d) / 'Sample [0100000000000000].nsp'
+            sample_nsp.write_bytes(b'nsp')
+            app.library.remember(gui.library.selection([sample_nsp], {}))
             win = app._browse('Library')
             app.update_idletasks(); app.update()
             b_chain = self._focus_chain(win, limit=100)
@@ -2613,14 +2616,11 @@ class GuiAccessibility(unittest.TestCase):
             self.assertTrue(all(table_idx < b_chain.index(b) for b in footer_btns))
             win.close()
 
-            # _open_doctor: log text box precedes bottom startup-update checkbox
+            # _open_doctor: top actions and tool paths precede structured check canvas
             doc = app._open_doctor()
             app.update_idletasks(); app.update()
             d_chain = self._focus_chain(doc, limit=100)
-            import tkinter as tk
-            cbs = [w for w in d_chain if isinstance(w, tk.Checkbutton)]
-            self.assertEqual(len(cbs), 1)
-            self.assertLess(d_chain.index(app._doctor_box), d_chain.index(cbs[0]))
+            self.assertIn(app._doctor_canvas, d_chain)
             doc.close()
 
     def test_canvas_autoscroll_and_keyboard_scroll(self):
@@ -2713,8 +2713,12 @@ class GuiAccessibility(unittest.TestCase):
                 cwin = app._cache()
                 app.update_idletasks(); app.update()
                 self.assertIsInstance(cwin, gui.AccessibleDialog)
-                sbs = [w for f in cwin.winfo_children() for w in f.winfo_children() if isinstance(w, ttk.Scrollbar)]
-                lbs = [w for f in cwin.winfo_children() for w in f.winfo_children() if isinstance(w, tk.Listbox)]
+                def _walk(w):
+                    for child in w.winfo_children():
+                        yield child
+                        yield from _walk(child)
+                sbs = [w for w in _walk(cwin) if isinstance(w, ttk.Scrollbar)]
+                lbs = [w for w in _walk(cwin) if isinstance(w, tk.Listbox)]
                 self.assertEqual(len(sbs), 1)
                 self.assertEqual(len(lbs), 1)
                 self.assertIs(cwin.focus_get() or cwin.focus_lastfor(), lbs[0])

@@ -206,7 +206,7 @@ def default_out_dir():
 def main():
     parser = argparse.ArgumentParser(description='Extract iPhoneOS.sdk from Xcode_*.xip')
     parser.add_argument('xip', help='Path to Xcode_*.xip')
-    parser.add_argument('out', nargs='?', default=None, help='Output folder (default: %LOCALAPPDATA%\\NXNative\\sdk or win/sdk/out)')
+    parser.add_argument('out', nargs='?', default=None, help='Output folder (default: %%LOCALAPPDATA%%\\NXNative\\sdk or win/sdk/out)')
     parser.add_argument('--progress', choices=('plain', 'json'), default='plain', help='Progress output format')
     args = parser.parse_args()
     xip = Path(args.xip)
