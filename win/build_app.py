@@ -652,6 +652,19 @@ def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=Fal
     else: t(f'[RED] no control data at {vnacp}: fs::GetCacheStorageMax fails in the app')
 
 
+def resolve_pso_gpus(env=None):
+    """Resolve offline pipeline archive GPU architectures from DM_PSO_GPUS via game.py pso-gpus."""
+    return py(DM / 'games/game.py', 'pso-gpus', env=env)
+
+
+def pso_skip_message(env, gpus, has_shader_pairs):
+    """Format the offline pipeline archive skip log message matching dm/ios/tools/build_ipa.sh."""
+    reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
+    if not has_shader_pairs:
+        reason += ', no shader_pairs.tsv'
+    return f'no pipeline archive ({reason})'
+
+
 def probe_metal_tt(gpus, osmin):
     """Check whether the installed metal-tt supports the requested GPU arch(s) and iOS deployment target before pso_offline.py runs its isolation loop. Returns an error string, or None."""
     exe = tc.metal_tool('iphoneos', 'metal-tt')
@@ -797,11 +810,9 @@ def main():
 
     # Offline Metal 4 pipeline archive (pso_offline.py with metal-tt)
     pso = None
-    try:
-        gpus = gm.ios_pso_gpus(env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else None, explicit_name='DM_PSO_GPUS')
-    except ValueError as e:
-        die(f'game profile {prof0.dir}: pipeline archive GPUs (DM_PSO_GPUS): {e}')
-    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
+    gpus = resolve_pso_gpus(env)
+    has_shader_pairs = (prof0.dir / 'shader_pairs.tsv').exists()
+    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and has_shader_pairs:
         pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
         tt_err = probe_metal_tt(gpus, pso_osmin)
         if tt_err and not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower() and env.get('NXW_PSO_AUTO_FALLBACK', '1') != '0':
@@ -828,10 +839,7 @@ def main():
                 shutil.rmtree(pso, ignore_errors=True)
                 pso = None
     elif gfx0 == 'nvn':
-        reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
-        if not (prof0.dir / 'shader_pairs.tsv').exists():
-            reason += ', no shader_pairs.tsv'
-        t(f'no pipeline archive ({reason})')
+        t(pso_skip_message(env, gpus, has_shader_pairs))
 
     if env.get('DM_ENV_FILE'): shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
     if env.get('DM_IOS_VARIANT'):
