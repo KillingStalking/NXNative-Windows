@@ -1864,6 +1864,84 @@ class DoctorAndGui(unittest.TestCase):
         self.assertNotIn('Toolchain:', txt_no_doc)
         self.assertIn('Error: Builder exit 2', txt_no_doc)
 
+    def test_gui_font_metric_sizing_formulas(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_sizing_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_sizing_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        # Base 100% metrics typical of Segoe UI Variable at 96 DPI; scaled to 150% and 200%.
+        scales = (1.0, 1.5, 2.0)
+
+        # Ghost: width accommodates text + pill caps, height grows with line height
+        ghost_dims = [gui.ghost_size(48 * s, 16 * s) for s in scales]
+        self.assertEqual(ghost_dims[0][1], 32)
+        self.assertGreater(ghost_dims[1][1], ghost_dims[0][1])
+        self.assertGreater(ghost_dims[2][1], ghost_dims[1][1])
+        for s, (w, h) in zip(scales, ghost_dims):
+            self.assertGreaterEqual(w - h, int(48 * s))
+            self.assertGreaterEqual(h, int(16 * s) + 14)
+
+        # Badge & logo box_size: respects minimum box at 100%, expands cleanly at 150%/200%
+        badge_dims = [gui.box_size(26 * s, 14 * s, min_w=32, min_h=32) for s in scales]
+        self.assertEqual(badge_dims[0][1], 32)
+        self.assertGreater(badge_dims[2][0], badge_dims[1][0])
+        self.assertGreater(badge_dims[2][1], badge_dims[0][1])
+        for s, (w, h) in zip(scales, badge_dims):
+            self.assertGreaterEqual(w, int(26 * s) + 12)
+            self.assertGreaterEqual(h, int(14 * s) + 10)
+
+        logo_dims = [gui.box_size(28 * s, 26 * s, min_w=46, min_h=46, pad_x=16, pad_y=16, square=True) for s in scales]
+        self.assertEqual(logo_dims[0], (46, 46))
+        for s, (w, h) in zip(scales, logo_dims):
+            self.assertEqual(w, h)
+            self.assertGreaterEqual(w, int(28 * s) + 16)
+            self.assertGreaterEqual(h, int(26 * s) + 16)
+        self.assertGreater(logo_dims[2][0], logo_dims[1][0])
+
+        # BuildButton height: preserves 58px at 100% and grows at 150%/200%
+        btn_heights = [gui.build_button_height(23 * s) for s in scales]
+        self.assertEqual(btn_heights[0], 58)
+        self.assertGreater(btn_heights[1], btn_heights[0])
+        self.assertGreater(btn_heights[2], btn_heights[1])
+        for s, h in zip(scales, btn_heights):
+            self.assertGreaterEqual(h, int(23 * s) + 24)
+
+        # Status pill: resizes width and height to fit dot + measured text
+        pill_dims = [gui.pill_size(110 * s, 15 * s) for s in scales]
+        self.assertEqual(pill_dims[0][1], 30)
+        for s, (w, h, dot_d, text_x) in zip(scales, pill_dims):
+            self.assertGreaterEqual(dot_d, 8)
+            self.assertGreater(text_x, 14 + dot_d)
+            self.assertGreaterEqual(w, text_x + int(110 * s) + 14)
+            self.assertGreaterEqual(h, int(15 * s) + 10)
+        self.assertGreater(pill_dims[2][0], pill_dims[1][0])
+        self.assertGreater(pill_dims[2][1], pill_dims[1][1])
+
+        # Drop zone: computes non-overlapping vertical offsets and grows when text wraps
+        drop_100 = gui.drop_metrics(600, 30, 320, 18, 340, 15)
+        drop_150 = gui.drop_metrics(600, 45, 480, 27, 510, 22.5)
+        drop_200 = gui.drop_metrics(600, 60, 640, 36, 680, 30)
+        for dm in (drop_100, drop_150, drop_200):
+            self.assertGreater(dm['title_y'], dm['circle_y2'])
+            self.assertGreater(dm['sub_y'], dm['title_y'])
+            self.assertGreater(dm['height'], dm['sub_y'])
+        self.assertGreater(drop_150['height'], drop_100['height'])
+        self.assertGreater(drop_200['height'], drop_150['height'])
+        # Narrow container forces wrapping and increases height
+        drop_narrow = gui.drop_metrics(300, 30, 320, 18, 340, 15)
+        self.assertGreater(drop_narrow['height'], drop_100['height'])
+
+        # Games.Treeview rowheight: preserves 39px at 100% and grows at 150%/200%
+        row_heights = [gui.treeview_rowheight(18 * s) for s in scales]
+        self.assertEqual(row_heights[0], 39)
+        self.assertGreater(row_heights[1], row_heights[0])
+        self.assertGreater(row_heights[2], row_heights[1])
+        for s, rh in zip(scales, row_heights):
+            self.assertGreaterEqual(rh, int(18 * s) + 16)
+
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
         import love_shaders, zbic
         # Build a minimal valid ZBIC-compressed NSO0 (flag bit 7 + segment 0/1/2 compressed bits)
