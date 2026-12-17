@@ -542,8 +542,13 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     if not (gd / 'game.tsv').exists(): die(f'no game profile {gd}/game.tsv')
     if not (patched / 'main.fixups.tsv').exists(): die(f'no rewritten main in {patched} (run dm/tools/patch_nso.py first)')
     mods = py(DM / 'games/game.py', 'modules', game_id, patched).split()
-    exts = ARM32_OUTPUT_EXTS if prof.get('arch', '') == '32' else ('patched.bin', 'fixups.tsv')
     for m in mods:
+        fixups = patched / f'{m}.fixups.tsv'
+        if not fixups.is_file(): die(f'missing rewritten module file {fixups}')
+        is_arm32 = prof.get('arch', '') == '32' or any(
+            re.match(r'^# ARCH\s+(?:0x)?32(?:\s|$)', ln) for ln in fixups.read_text(encoding='utf-8', errors='replace').splitlines()
+        )
+        exts = ARM32_OUTPUT_EXTS if is_arm32 else ('patched.bin', 'fixups.tsv')
         for ext in exts:
             module_file = patched / f'{m}.{ext}'
             if not module_file.is_file(): die(f'missing rewritten module file {module_file}')
@@ -793,14 +798,10 @@ def main():
 
     # Offline Metal 4 pipeline archive (pso_offline.py with metal-tt)
     pso = None
-    p4 = prof0.get('pso_mtl4', 'off')
-    pg = prof0.get('pso_gpu', '')
-    pgk = 'g18p'
-    if p4 == 'on' and pg:
-        ws = pg.split()
-        if 1 <= len(ws) <= 4 and all(w != 'none' and re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w) for w in ws):
-            pgk = ','.join(ws)
-    gpus = env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else (pgk if p4 == 'on' else 'none')
+    try:
+        gpus = gm.ios_pso_gpus(env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else None, explicit_name='DM_PSO_GPUS')
+    except ValueError as e:
+        die(f'game profile {prof0.dir}: pipeline archive GPUs (DM_PSO_GPUS): {e}')
     if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
         pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
         tt_err = probe_metal_tt(gpus, pso_osmin)
@@ -828,7 +829,10 @@ def main():
                 shutil.rmtree(pso, ignore_errors=True)
                 pso = None
     elif gfx0 == 'nvn':
-        t('no pipeline archive (' + (f'DM_PSO_GPUS={gpus}' if 'DM_PSO_GPUS' in env else 'profile does not set pso_mtl4 on') + ')')
+        reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
+        if not (prof0.dir / 'shader_pairs.tsv').exists():
+            reason += ', no shader_pairs.tsv'
+        t(f'no pipeline archive ({reason})')
 
     if env.get('DM_ENV_FILE'): shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
     if env.get('DM_IOS_VARIANT'):
