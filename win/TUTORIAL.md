@@ -11,7 +11,7 @@ An IPA is an app package for iPhone or iPad. NXNative Windows builds it on your 
 3. Right-click the ZIP, choose **Extract All** and open the extracted folder. Keep your games in a separate location such as `C:\Games`.
 4. Double-click **Setup-Windows.bat**. Review the WinGet prompt and press **Y** to install missing dependencies. If Windows requests a restart, run setup again afterward.
 
-**Setup stopped at the Apple downloads?** That’s expected on a new PC. Complete the next section. If a different tool failed, read the first error in the setup window.
+When automated setup finishes on a new PC, **Setup-Windows.bat** reports that automated setup is complete and reminds you to install the two Apple downloads before opening **Build-IPA-GUI.bat**. Complete the next section. If setup reports an error for another tool, read the failed step in the setup window.
 
 ## Apple tools
 
@@ -61,7 +61,7 @@ Click **Show in folder** when the build finishes. The `.ipa` is usually beside t
 | What you see | First thing to try |
 | --- | --- |
 | Setup cannot find WinGet | Install or update **App Installer** in the Microsoft Store, then reopen setup. |
-| A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json` and edit the relevant paths. |
+| A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, browse for the folder under **Tool paths** in the Toolchain dialog (saved to `%LOCALAPPDATA%\NXNative\toolchain.json`) or copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json`. |
 | Build stopped | Open **History**, select the failed job and click **Show logs**. Check the first `[RED]` line. Stage logs are in `<TitleID>_build\logs\`. |
 | A game version warning | Compare your installed update with the [games table](../dm/games/README.md#games). Untested builds may miss fixes. |
 | The IPA is too big to install | Rebuild with [App + RomFS.img](#large-games). |
@@ -71,15 +71,26 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 ## Updating
 
-**Updates** checks the Windows fork at startup and on demand. A release checks for a newer stable Windows version. A Git checkout checks for new commits on the fork’s main branch. Both ask before opening a browser. Installation is manual.
+Click **Updates** in the navigation bar to open the Updates dialog (or let startup checks notify you). A packaged Windows release checks for a newer stable `win-v*` version and can download, verify SHA-256, and update itself in place. A Git checkout or read-only install folder checks for updates and lets you open GitHub in your browser instead. GitHub source ZIP downloads without version metadata (`win/VERSION` or `.git`) do not show an **Update available** badge on startup; open the Updates dialog to check manually.
 
-1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename. Compare the result with the matching `.sha256` asset.
-2. Close the builder, extract the new ZIP into a fresh folder and run **Setup-Windows.bat** there. Keep your previous folder until the new tool check passes. If the SDK lives in the previous folder, extract it again or point the new tool configuration to it.
-3. Open **Build-IPA-GUI.bat** in the new folder. Your library and preferences live in `%LOCALAPPDATA%\NXNative`. Leave game folders in place so saved paths still work.
+1. When **Update available** appears in the upper-right corner, click it and confirm **Install Windows update** (finish any active build, queue, or setup task first).
+2. The builder downloads `NXNative-<tag>.zip` and its `.sha256` checksum over HTTPS, verifies the SHA-256 digest before extracting, stages the new release, migrates any legacy `win\sdk\out` or `win\toolchain.json` into `%LOCALAPPDATA%\NXNative`, swaps the files after closing, and relaunches **Build-IPA-GUI.bat**. If a file is locked during the swap, the previous release is restored automatically.
+3. Your extracted iPhoneOS SDK (`%LOCALAPPDATA%\NXNative\sdk`), tool paths (`%LOCALAPPDATA%\NXNative\toolchain.json`), library, and preferences live in `%LOCALAPPDATA%\NXNative` and persist across updates without re-extracting Xcode. Leave game folders in place so saved paths still work.
+
+<details>
+<summary>Manual ZIP update (fallback)</summary>
+
+If you prefer to update manually or installed into a read-only folder:
+
+1. Download the [latest Windows ZIP](https://github.com/chillsam0/NXNative-Windows/releases/latest). To check its integrity, run `Get-FileHash .\NXNative-win-v2.0.1.zip` in PowerShell with your ZIP’s filename and compare it with the matching `.sha256` asset.
+2. Close the builder, extract the new ZIP into a fresh folder, and run **Setup-Windows.bat** if new dependencies were added.
+3. Open **Build-IPA-GUI.bat** in the new folder. Any SDK in `%LOCALAPPDATA%\NXNative\sdk` and tool overrides in `%LOCALAPPDATA%\NXNative\toolchain.json` are detected automatically.
+
+</details>
 
 ## Library and batch builds
 
-1. Select one game and its updates. In **Advanced options**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
+1. Select one game and its updates. In **Customize & features**, choose the language, icon, mods folder and whether to enable mods and achievements. Use **Save to library** or **Add to queue**. **New game** clears the game-specific choices. The keys path is shared.
 2. Open **Library** to search by name or title ID, see the version and build status, and load saved options. The cover comes from a custom icon, an extracted icon or a local `cover.jpg`, `cover.png` or `icon.jpg`. Ctrl-click multiple games and click **Add to queue** to batch them.
 3. Open **Queue** and choose **Run queue**. Each job keeps the options it had when added. Remove and add it again to change them. Missing inputs pause the queue. Failed builds and capture IPAs are recorded before the next game starts. **Pause after current** finishes the active job. Cancelling stops it and leaves the remaining jobs waiting.
 4. **History** shows results, the slowest stages, and shortcuts to the IPA and logs. Estimated time remaining uses up to three recent successful builds of the same selection.
@@ -92,7 +103,7 @@ Choose **App + RomFS.img** in the **Package** section (or pass `--romfs separate
 When the build finishes, the result card shows both paths and an **Open RomFS folder** button that selects the image in Windows Explorer.
 
 1. Sideload the small IPA using an entitlement-preserving signer (**Impactor** or **AltStore Classic 2.2+**) and launch the app. The **Game data needed** screen shows the expected game title, version, and `romfs.img` size.
-2. Provide `romfs.img` using either option:
+2. Provide the image as `Documents/romfs.img` using either option:
    - **Import from Files:** Save the image on your device or external storage, tap **Import RomFS image**, and select `RomFS.img` (or `RomFS.mods.img`). The app validates the file, copies it into `Documents/romfs.img` with a progress bar, and launches automatically when the copy completes.
    - **Copy from Windows via Apple Devices:** Use **Apple Devices → Files** on Windows to copy the image into the app’s `Documents` folder as `romfs.img` (or copy it into **On My iPhone/iPad → \<your app\>** in Files). `Documents/romfs.img` matching is case-insensitive (`RomFS.img` works as-is); if you built with RomFS mods (`RomFS.mods.img`), rename the copied file to `romfs.img` inside `Documents`. Tap **Check again** or switch back to the app—it detects `romfs.img` and launches in the same session without restarting.
 3. The app checks `romfs.id` against `Documents/romfs.img` on launch, so you only need to provide `romfs.img` again when the game version or RomFS mods change.
@@ -105,12 +116,12 @@ Some games generate graphics shaders while running. If the builder creates a cap
 2. Open the capture app’s folder in **Files**. Copy `glslc_capture` or `vk_capture` to the Windows folder named in the builder.
 3. Click **Build IPA** again to make the playable package.
 
-## Advanced options
+## Customize & features
 
 <details>
 <summary>Mods and achievements</summary>
 
-In **Advanced options**, select a mods folder or let the builder find `mods` beside your game. Use **Apply mods** and **Enable achievements** to set your preferences. **View catalog** shows bundled achievements when available. Choose **Save to library** to keep those settings.
+In **Customize & features**, select a mods folder or let the builder find `mods` beside your game. Use **Apply mods** and **Enable achievements** to set your preferences. **View catalog** shows bundled achievements when available. Choose **Save to library** to keep those settings.
 
 Windows builds support standard emulator (Yuzu/Ryujinx/Eden) and Atmosphère mod layouts. Create a `mods` folder next to your game files, with one subfolder per mod:
 
