@@ -111,7 +111,11 @@ void dm_switch2_active(int on) { (void)on; }
 s2_pad *dm_switch2_pads(void) { return NULL; }
 void dm_switch2_rumble(const dm_haptic_state *state) { (void)state; }
 
+#include "romfs_identity.h"
 int front_ios_boot_ok(void) { return 1; }
+int front_ios_boot_retry(void) { return 1; }
+int front_ios_romfs_status(romfs_id_status *out) { (void)out; return 0; }
+int front_ios_boot_recoverable(void) { return 1; }
 void front_ios_boot(void) {}
 bool dm_show_launcher(void *viewController, void (*done)(void)) { (void)viewController; (void)done; return false; }
 

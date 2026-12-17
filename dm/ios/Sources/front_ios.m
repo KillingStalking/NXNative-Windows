@@ -28,6 +28,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#import "DmDataRecovery.h"
 #include "ios_audio_channels.h"
 
 void front_ios_boot(void);
@@ -101,6 +102,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
+@property (nonatomic) BOOL bootSetupDone;
+@property (nonatomic, strong) DmDataRecoveryVC *recoveryVC;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
@@ -112,6 +115,9 @@ static void tv_attach(void);
 #endif
 - (void)startGame;
 - (void)showFPS:(BOOL)on;
+- (void)finishBootSetup;
+- (void)launchIfReady;
+- (void)handleForegroundRecoveryCheck;
 @end
 static DmRootVC *g_root;
 static CGFloat picture_number(const char *value, CGFloat fallback) {
@@ -143,10 +149,13 @@ static void launcher_done(void) { [g_root startGame]; }
 #endif
     front_ios_power_watch();
     front_ios_notify_setup();
-    if (!front_ios_boot_ok()) {   // No game files: show a hint and do not start the host
-        const char *why = front_ios_boot_message();
-        [self showHint:why ? [NSString stringWithFormat:@"Game files unusable.\n%s", why] : @"Game files not found.\nPut the RomFS folder into this App's Documents as \"romfs\" (Files app), then restart."]; return;
-    }
+    g_root = self;
+    if (!front_ios_boot_ok()) return;   // Defer audio/TV setup until recovery succeeds (viewDidAppear presents DmDataRecoveryVC)
+    [self finishBootSetup];
+}
+- (void)finishBootSetup {
+    if (self.bootSetupDone) return;
+    self.bootSetupDone = YES;
     front_ios_audio_watch();
 #if defined(__IPHONE_27_0)   // compiled only with an SDK that has the scene accessory API
     if (@available(iOS 27.0, *)) {   // iOS 27 offers a TV scene only to a registered scene accessory, no longer from the Info.plist entry alone (that path stays for iOS 26)
@@ -155,6 +164,17 @@ static void launcher_done(void) { [g_root startGame]; }
         self.tv = [self registerSceneAccessory:[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:c]];
     }
 #endif
+}
+- (void)launchIfReady {
+    if (self.launched || !front_ios_boot_ok()) return;
+    [self finishBootSetup];
+    self.launched = YES; g_root = self;
+    if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
+    front_ios_notify_ask();
+}
+- (void)handleForegroundRecoveryCheck {
+    if (self.launched || front_ios_boot_ok()) return;
+    if (self.recoveryVC) [self.recoveryVC checkAgainAutomatically];
 }
 #if __has_include(<UIKit/UIHingeInteraction.h>)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
@@ -254,15 +274,30 @@ static void launcher_done(void) { [g_root startGame]; }
 }
 - (void)viewDidAppear:(BOOL)a {
     [super viewDidAppear:a];
-    if (!front_ios_boot_ok() && front_ios_boot_message() && !self.presentedViewController) {   // a slim build whose game file image is missing or another version (main.m)
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Game files" message:@(front_ios_boot_message()) preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:a animated:YES completion:nil];
+    if (!front_ios_boot_ok()) {
+        if (!self.recoveryVC && !self.presentedViewController) {
+            DmDataRecoveryVC *vc = [DmDataRecoveryVC new];
+            vc.modalPresentationStyle = UIModalPresentationFullScreen;
+            __weak DmRootVC *weakSelf = self;
+            vc.onRecovered = ^{
+                DmRootVC *me = weakSelf;
+                if (!me) return;
+                DmDataRecoveryVC *rec = me.recoveryVC;
+                me.recoveryVC = nil;
+                if (rec && rec.presentingViewController == me) {
+                    [me dismissViewControllerAnimated:NO completion:^{
+                        [me launchIfReady];
+                    }];
+                } else {
+                    [me launchIfReady];
+                }
+            };
+            self.recoveryVC = vc;
+            [self presentViewController:vc animated:NO completion:nil];
+        }
+        return;
     }
-    if (self.launched || !front_ios_boot_ok()) return;
-    self.launched = YES; g_root = self;
-    if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
-    front_ios_notify_ask();
+    [self launchIfReady];
 }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
@@ -914,6 +949,7 @@ static void save_sync_background(void) {
 }
 
 void front_ios_focus_event(int ev) {
+    if (ev == 2 && !front_ios_boot_ok()) [g_root handleForegroundRecoveryCheck];
     if (!g_layer) return;
     switch (ev) {
         case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
