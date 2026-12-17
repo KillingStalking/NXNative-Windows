@@ -186,8 +186,9 @@ class Image:
 
     def _plt_targets(self, name):
         """Find all PLT stub addresses in .text that jump to the imported symbol name."""
-        if self._plt_by_name is None:
-            self._plt_by_name = {}
+        plt_by_name = getattr(self, '_plt_by_name', None)
+        if plt_by_name is None:
+            plt_by_name = {}
             limit = min(self.text_end, len(self.image))
             br_x17 = b'\x20\x02\x1f\xd6'
             pos = self.image.find(br_x17, 12, limit)
@@ -195,9 +196,10 @@ class Image:
                 if (pos & 3) == 0:
                     stub = pos - 12
                     sym = self._plt_import(stub)
-                    if sym: self._plt_by_name.setdefault(sym, set()).add(stub)
+                    if sym: plt_by_name.setdefault(sym, set()).add(stub)
                 pos = self.image.find(br_x17, pos + 4, limit)
-        return self._plt_by_name.get(name, ())
+            self._plt_by_name = plt_by_name
+        return plt_by_name.get(name, ())
 
     def callers(self, name):
         """{function start: [offsets in it of each bl to the imported symbol name]}: the complete unwind functions that call it directly"""
@@ -208,7 +210,10 @@ class Image:
         # Scan top bytes (0x94..0x97 = BL) via C-speed regex on strided top-byte slice
         tops = bytes(memoryview(self.image)[3:limit:4])
         words = self.text
-        starts = self._sorted_starts
+        starts = getattr(self, '_sorted_starts', None)
+        if starts is None:
+            starts = sorted(self.functions)
+            self._sorted_starts = starts
         funcs = self.functions
         out = {}
         for m in re.finditer(rb'[\x94-\x97]', tops):
@@ -269,7 +274,9 @@ class Image:
     def locate(self, size, fingerprints):
         """The start of the one function of this size with one of these fingerprints; MatchError unless exactly one matches"""
         matches = []
-        for start in self.by_size.get(size, ()):
+        by_size = getattr(self, 'by_size', None)
+        candidates = by_size.get(size, ()) if by_size is not None else (s for s, e in self.functions.items() if e - s == size)
+        for start in candidates:
             try: digest = self.fingerprint(start)
             except MatchError: continue
             if digest in fingerprints: matches.append(start)

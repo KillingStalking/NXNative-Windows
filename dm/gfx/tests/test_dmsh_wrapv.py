@@ -102,8 +102,16 @@ class WrappingOverflow(unittest.TestCase):
     def test_every_compile_wraps(self):
         self.assertIn('-fwrapv', mac_metal())
         self.assertIn('-fwrapv', ios_metal.METAL)
+        shared = TOOLS / 'metallib_build.py'
+        if shared.is_file():
+            shared_calls = re.findall(r"\['xcrun', '-sdk', sdk, 'metal', '-c'[^\]]*\]", shared.read_text())
+            self.assertTrue(shared_calls, 'metallib_build.py')
+            for c in shared_calls: self.assertIn("'-fwrapv'", c, 'metallib_build.py')
         for tool in ('vk_shaders.py', 'gl_shaders.py'):
-            calls = re.findall(r"\['xcrun', '-sdk', sdk, 'metal', '-c'[^\]]*\]", (TOOLS / tool).read_text())
+            src = (TOOLS / tool).read_text()
+            calls = re.findall(r"\['xcrun', '-sdk', sdk, 'metal', '-c'[^\]]*\]", src)
+            if not calls and shared.is_file() and 'metallib_build.build_metallib(' in src:
+                continue
             self.assertTrue(calls, tool)
             for c in calls: self.assertIn("'-fwrapv'", c, tool)
 

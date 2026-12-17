@@ -658,17 +658,18 @@ struct SlidingChoice: View {
         #endif
     }
 
-    var body: some View {
-        let count = max(options.count, 1), cell = Self.width / CGFloat(count)
-        let chosen = options.firstIndex { $0[0] == value } ?? 0, at = held ?? chosen
-        let key = isKey
-        let thumb = RoundedRectangle(cornerRadius: 6)
+    private func thumbView(cell: CGFloat, count: Int, at: Int) -> some View {
+        let offset = (CGFloat(at) - CGFloat(count - 1) / 2) * cell
+        return RoundedRectangle(cornerRadius: 6)
             .frame(width: cell - 4)
             .padding(.vertical, 2)
             .scaleEffect(held == nil ? 1 : 0.96)
-            .offset(x: (CGFloat(at) - CGFloat(count - 1) / 2) * cell)
-        let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: max(trackHeight, Self.height) + 48)
-        ZStack {
+            .offset(x: offset)
+    }
+
+    private func trackContent(cell: CGFloat, count: Int, at: Int, key: Bool) -> some View {
+        let thumb = thumbView(cell: cell, count: count, at: at)
+        return ZStack {
             if !options.isEmpty {
                 labels(cell)
                     .padding(.vertical, 4)
@@ -692,12 +693,15 @@ struct SlidingChoice: View {
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { trackHeight = $0 }
-        .animation(still ? nil : .spring(duration: 0.25, bounce: 0), value: at)
-        .animation(.easeOut(duration: 0.1), value: held == nil)
-        .opacity(enabled ? 1 : 0.5)
-        .contentShape(.rect)
-        .gesture(DragGesture(minimumDistance: 0)
+    }
+
+    private func selectRelative(_ delta: Int, from chosen: Int) {
+        let next = chosen + delta
+        if next != chosen, options.indices.contains(next) { set(options[next][0]) }
+    }
+
+    private func dragGesture(cell: CGFloat, count: Int, chosen: Int, hitBounds: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 0)
             .onChanged { drag in
                 guard !options.isEmpty, hitBounds.contains(drag.location) else { held = nil; return }
                 held = min(max(Int(drag.location.x / cell), 0), count - 1)
@@ -705,35 +709,51 @@ struct SlidingChoice: View {
             .onEnded { _ in
                 if let held, options.indices.contains(held), held != chosen { set(options[held][0]) }
                 held = nil
-            })
-        .focusable(interactions: .activate)
-        .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
+            }
+    }
+
+    var body: some View {
+        let count = max(options.count, 1)
+        let cell = Self.width / CGFloat(count)
+        let chosen = options.firstIndex { $0[0] == value } ?? 0
+        let at = held ?? chosen
+        let key = isKey
+        let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: max(trackHeight, Self.height) + 48)
+        let a11yValue = options.indices.contains(chosen) ? options[chosen][1] : ""
+        let core = trackContent(cell: cell, count: count, at: at, key: key)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { trackHeight = $0 }
+            .animation(still ? nil : .spring(duration: 0.25, bounce: 0), value: at)
+            .animation(.easeOut(duration: 0.1), value: held == nil)
+            .opacity(enabled ? 1 : 0.5)
+            .contentShape(.rect)
+            .gesture(dragGesture(cell: cell, count: count, chosen: chosen, hitBounds: hitBounds))
+            .focusable(interactions: .activate)
+            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
         #if os(macOS)
-        .onMoveCommand { direction in
-            let next = chosen + (direction == .right ? 1 : direction == .left ? -1 : 0)
-            if next != chosen, options.indices.contains(next) { set(options[next][0]) }
+        let interactive = core.onMoveCommand { direction in
+            let delta = direction == .right ? 1 : (direction == .left ? -1 : 0)
+            selectRelative(delta, from: chosen)
         }
         #else
-        .onKeyPress(.leftArrow) {
-            guard enabled else { return .ignored }
-            let next = chosen - 1
-            if options.indices.contains(next) { set(options[next][0]) }
-            return .handled
-        }
-        .onKeyPress(.rightArrow) {
-            guard enabled else { return .ignored }
-            let next = chosen + 1
-            if options.indices.contains(next) { set(options[next][0]) }
-            return .handled
-        }
+        let interactive = core
+            .onKeyPress(.leftArrow) {
+                guard enabled else { return .ignored }
+                selectRelative(-1, from: chosen)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                guard enabled else { return .ignored }
+                selectRelative(1, from: chosen)
+                return .handled
+            }
         #endif
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(options.indices.contains(chosen) ? options[chosen][1] : "")
-        .accessibilityAdjustableAction { direction in
-            let next = chosen + (direction == .increment ? 1 : -1)
-            if options.indices.contains(next) { set(options[next][0]) }
-        }
+        return interactive
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(a11yValue)
+            .accessibilityAdjustableAction { direction in
+                selectRelative(direction == .increment ? 1 : -1, from: chosen)
+            }
     }
 
     private func labels(_ cell: CGFloat) -> some View {
