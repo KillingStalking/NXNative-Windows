@@ -12,53 +12,24 @@ from pathlib import Path
 WIN = Path(__file__).resolve().parent
 REPO = WIN.parent
 SHIM = WIN / 'pyshim'
+if str(WIN) not in sys.path:
+    sys.path.insert(0, str(WIN))
+import dotnet_tools
 
 
-def _cached_tool_sha(exe):
-    """Include the managed DLL because an updated tool can keep the same .NET apphost."""
-    try:
-        st = exe.stat()
-        cf = exe.with_suffix('.sha_cache')
-        dll = exe.with_suffix('.dll').stat()
-        tag = f'{st.st_size}:{st.st_mtime_ns}:{dll.st_size}:{dll.st_mtime_ns}'
-        if cf.is_file():
-            lines = cf.read_text(encoding='utf-8').splitlines()
-            if len(lines) == 2 and lines[0] == tag:
-                return lines[1].strip()
-    except OSError:
-        tag = None
-    r = subprocess.run([str(exe), '--source-sha'], capture_output=True, text=True, timeout=60, errors='replace')
-    if r.returncode != 0:
-        return None
-    got = r.stdout.strip()
-    if tag is not None:
-        try: exe.with_suffix('.sha_cache').write_text(f'{tag}\n{got}\n', encoding='utf-8')
-        except OSError: pass
-    return got
-
-
-def _ensure_dotnet_tool(proj_rel, out_rel, exe_name, want_sha, extra_args=()):
-    out_dir = WIN / out_rel
-    exe = out_dir / (f'{exe_name}.exe' if os.name == 'nt' else exe_name)
-    r2r_mark = out_dir / '.r2r'
-    if exe.is_file() and r2r_mark.is_file() and _cached_tool_sha(exe) == want_sha:
-        return exe
-    proj = REPO / proj_rel
-    print(f'[nxnative-win] building {exe_name} (ReadyToRun) from {proj_rel}...', flush=True)
-    # PublishReadyToRun precompiles IL to native x64/arm64 code so every invocation skips CLR JIT (~3-5x faster)
-    r = subprocess.run(['dotnet', 'publish', str(proj), '-c', 'Release', '-p:PublishAot=false', '-p:PublishReadyToRun=true',
-                        '--self-contained', 'false', *extra_args, '-o', str(out_dir), '-v', 'quiet', '-nologo'],
-                       capture_output=True, text=True)
-    if r.returncode != 0 or not exe.is_file():
-        r = subprocess.run(['dotnet', 'build', str(proj), '-c', 'Release', '-p:PublishAot=false', *extra_args, '-o', str(out_dir), '-v', 'quiet', '-nologo'],
-                           capture_output=True, text=True)
-        if r.returncode != 0 or not exe.is_file():
-            sys.exit(f'[RED] failed to build {exe_name}:\n{(r.stderr or r.stdout)[-2000:]}')
-    try: r2r_mark.write_text('1\n', encoding='utf-8')
-    except OSError: pass
-    try: exe.with_suffix('.sha_cache').unlink(missing_ok=True)
-    except OSError: pass
-    return exe
+def _ensure_dotnet_tool(tool_name, want_sha):
+    res = dotnet_tools.ensure_tool(
+        REPO,
+        tool_name,
+        want_sha,
+        on_build=lambda spec: print(
+            f'[nxnative-win] building {spec.exe_name} (ReadyToRun) from {spec.proj_rel}...',
+            flush=True,
+        ),
+    )
+    if res['error']:
+        sys.exit(f"[RED] failed to build {tool_name}:\n{res['error']}")
+    return Path(res['exe'])
 
 
 def _discover_mods_dir(argv_rest):
@@ -202,9 +173,9 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
 
     if nx_exe is not None:
         def find_nx_extract(repo, env):
-            got, want = _cached_tool_sha(nx_exe), up.nx_extract_source_sha(repo)
+            got, want = dotnet_tools.cached_tool_sha(nx_exe), up.nx_extract_source_sha(repo)
             if not got or got != want:
-                raise BuildError(f'nx_extract mismatch ({got} / {want}): delete win/build/tools/nx_extract and rerun')
+                raise BuildError(f"nx_extract mismatch ({got} / {want}): delete {dotnet_tools.TOOL_SPECS['nx_extract'].out_rel} and rerun")
             return nx_exe
         up.find_nx_extract = find_nx_extract
 
@@ -442,7 +413,7 @@ def main():
     sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
     import dmsh_chain
     xl_sha = dmsh_chain.xlate_source_sha()
-    xl_exe = _ensure_dotnet_tool('dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj', 'build/tools/dmsh_xlate', 'dmsh_xlate', xl_sha, (f'-p:XlateSourceSha={xl_sha}',))
+    xl_exe = _ensure_dotnet_tool('dmsh_xlate', xl_sha)
     os.environ['XLATE'] = str(xl_exe)
 
     spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
@@ -450,10 +421,11 @@ def main():
     sys.modules['build_ipa_from_nsp'] = up
     spec.loader.exec_module(up)
 
-    nx_exe = _ensure_dotnet_tool('dm/tools/nx_extract/nx_extract.csproj', 'build/tools/nx_extract', 'nx_extract', up.nx_extract_source_sha(REPO))
+    nx_sha = up.nx_extract_source_sha(REPO)
+    nx_exe = _ensure_dotnet_tool('nx_extract', nx_sha)
     if rest == ['--prepare-tools']:
-        for exe, sha in ((xl_exe, xl_sha), (nx_exe, up.nx_extract_source_sha(REPO))):
-            if _cached_tool_sha(exe) != sha: sys.exit(f'[RED] native source hash mismatch for {exe.name}')
+        for exe, sha in ((xl_exe, xl_sha), (nx_exe, nx_sha)):
+            if dotnet_tools.cached_tool_sha(exe) != sha: sys.exit(f'[RED] native source hash mismatch for {exe.name}')
             print(f'{exe.name} verified')
         return 0
     mods_dir = _discover_mods_dir(rest)

@@ -176,6 +176,33 @@ class Write(Base):   # dmsh_build.py writes the image from functions that read i
                 shader_lib.write({'a_b.metallib': b'lib', 'b_b.metallib': bad, **{f'c{i}_b.metallib': (lambda: b'x') for i in range(100)}}, str(self.image))
             self.assertFalse(self.image.exists())
 
+    def test_write_part_uses_1mib_buffer_and_single_header_seek(self):
+        real_open = shader_lib.builtins.open
+        seeks, bufferings = [], []
+        class RecordingFile:
+            def __init__(self, f): self._f = f
+            def __enter__(self): self._f.__enter__(); return self
+            def __exit__(self, *args): return self._f.__exit__(*args)
+            def seek(self, *args): seeks.append(args); return self._f.seek(*args)
+            def __getattr__(self, name): return getattr(self._f, name)
+        def spy_open(file, mode='r', buffering=-1, *args, **kwargs):
+            f = real_open(file, mode, buffering, *args, **kwargs)
+            if str(file).endswith('.part') and 'w' in mode:
+                bufferings.append(buffering)
+                return RecordingFile(f)
+            return f
+        entries = {'a_b.metallib': b'123', 'b_b.metallib': b'4567890', 'c_b.metallib': b'', 'd_b.metallib': b'z' * 33}
+        with mock.patch.object(shader_lib.builtins, 'open', side_effect=spy_open):
+            shader_lib.write(entries, str(self.image))
+        self.assertEqual(bufferings, [1 << 20])
+        self.assertEqual(seeks, [(0,)], '_write_part should only seek(0) once to patch the header')
+        img = romfs.Image(self.image)
+        for name, want in entries.items():
+            off, size = img.entry(img.find(name))[:2]
+            self.assertEqual(off % shader_lib.ALIGN, 0)
+            self.assertEqual(size, len(want))
+            self.assertEqual((romfs.Path(self.image) / name).read_bytes(), want)
+
 
 class LeaveOutPulling(Base):
     def names(self): return sorted(p.name for p in shader_lib.view(self.lib).iterdir())
@@ -234,6 +261,79 @@ class AppSubset(Base):
     def test_refuses_a_library_with_no_shaders(self):
         self.folder(k_b__json=b'{}')
         with self.assertRaises(ValueError): shader_lib.subset(self.lib, self.root / 'app.img')
+
+    def test_image_and_folder_subset_produce_byte_identical_aligned_output(self):
+        self.folder(
+            a_b__metallib=b'1',
+            b_b__metallib=b'x' * 15,
+            c_b__metallib=b'y' * 16,
+            d_b__metallib=b'z' * 17,
+            e_b__metallib=b'',
+            f_b__json=b'{"k": 1}',
+            g_b__metal=b'excluded source',
+            _b_build__json=b'[]',
+        )
+        from_folder = self.root / 'from_folder.img'
+        from_image = self.root / 'from_image.img'
+        self.assertEqual(shader_lib.subset(self.lib, from_folder), 7)
+        self.assertTrue(self.pack())
+        with (mock.patch.object(shader_lib.romfs, 'open', side_effect=AssertionError('image subset must not call romfs.open')),
+              mock.patch.object(shader_lib.concurrent.futures, 'ThreadPoolExecutor', side_effect=AssertionError('image subset must not spawn threads'))):
+            self.assertEqual(shader_lib.subset(self.lib, from_image), 7)
+        self.assertEqual(from_image.read_bytes(), from_folder.read_bytes())
+        img = romfs.Image(from_image)
+        for _, k in img.children(0):
+            self.assertEqual(img.entry(k)[0] % shader_lib.ALIGN, 0)
+
+    def test_image_subset_zero_length_entry_skips_pread(self):
+        self.folder(k_b__metallib=b'lib', empty_b__metallib=b'')
+        self.assertTrue(self.pack())
+        app = self.root / 'app.img'
+        if hasattr(os, 'pread'):
+            real_pread = os.pread
+            sizes = []
+            def spy_pread(fd, size, offset):
+                sizes.append(size)
+                return real_pread(fd, size, offset)
+            with mock.patch.object(shader_lib.os, 'pread', side_effect=spy_pread):
+                self.assertEqual(shader_lib.subset(self.lib, app), 3)
+            self.assertNotIn(0, sizes, 'zero-length entry must not invoke os.pread')
+        else:
+            self.assertEqual(shader_lib.subset(self.lib, app), 3)
+        img = romfs.Image(app)
+        off, size = img.entry(img.find('empty_b.metallib'))[:2]
+        self.assertEqual((off % shader_lib.ALIGN, size), (0, 0))
+        self.assertEqual((romfs.Path(app) / 'empty_b.metallib').read_bytes(), b'')
+
+    def test_image_subset_truncated_read_raises_oserror_and_cleans_part(self):
+        self.folder(k_b__metallib=b'payload' * 10)
+        self.assertTrue(self.pack())
+        app = self.root / 'app.img'
+        if hasattr(os, 'pread'):
+            patcher = mock.patch.object(shader_lib.os, 'pread', return_value=b'short')
+        else:
+            patcher = mock.patch.object(shader_lib.os, 'read', return_value=b'short')
+        with patcher, self.assertRaisesRegex(OSError, 'truncated read'):
+            shader_lib.subset(self.lib, app)
+        self.assertFalse(app.exists())
+        self.assertFalse(Path(f'{app}.part').exists())
+
+    def test_image_subset_lseek_read_fallback_without_pread(self):
+        self.folder(a_b__metallib=b'alpha' * 13, b_b__metallib=b'beta', empty_b__metallib=b'')
+        self.assertTrue(self.pack())
+        expected = self.root / 'expected.img'
+        fallback = self.root / 'fallback.img'
+        self.assertEqual(shader_lib.subset(self.lib, expected), 4)
+        real_lseek = os.lseek
+        seeks = []
+        def spy_lseek(fd, pos, how):
+            seeks.append((pos, how))
+            return real_lseek(fd, pos, how)
+        with (mock.patch.object(shader_lib.os, 'pread', None, create=True),
+              mock.patch.object(shader_lib.os, 'lseek', side_effect=spy_lseek)):
+            self.assertEqual(shader_lib.subset(self.lib, fallback), 4)
+        self.assertGreater(len(seeks), 0)
+        self.assertEqual(fallback.read_bytes(), expected.read_bytes())
 
 
 class SharedPayloads(Base):
@@ -301,16 +401,30 @@ class SharedPayloads(Base):
             str(self.image),
             share={'a_b.metallib': 1, 'b_b.metallib': 1, 'c_b.metal': 1},
         )
+        src_img = romfs.Image(self.image)
+        shared_range = src_img.entry(src_img.find('a_b.metallib'))[:2]
         app = self.root / 'app.img'
-        real_open = romfs.open
-        opened = []
-        def count_open(path, *args, **kwargs):
-            opened.append(os.path.basename(str(path)))
-            return real_open(path, *args, **kwargs)
-        with mock.patch.object(shader_lib.romfs, 'open', side_effect=count_open):
+        reads = []
+        if hasattr(os, 'pread'):
+            real_pread = os.pread
+            def count_pread(fd, size, offset):
+                reads.append((offset, size))
+                return real_pread(fd, size, offset)
+            read_patch = mock.patch.object(shader_lib.os, 'pread', side_effect=count_pread)
+        else:
+            real_lseek, real_read = os.lseek, os.read
+            last_pos = [0]
+            def count_lseek(fd, pos, how):
+                last_pos[0] = pos
+                return real_lseek(fd, pos, how)
+            def count_read(fd, size):
+                reads.append((last_pos[0], size))
+                return real_read(fd, size)
+            read_patch = mock.patch.multiple(shader_lib.os, lseek=count_lseek, read=count_read)
+        with (mock.patch.object(shader_lib.romfs, 'open', side_effect=AssertionError('image subset must not call romfs.open')),
+              read_patch):
             self.assertEqual(shader_lib.subset(self.lib, app), 3)
-        self.assertEqual(opened.count('b_b.metallib'), 0, 'duplicate entry in source image must not be opened again')
-        self.assertEqual(opened.count('a_b.metallib'), 1)
+        self.assertEqual(reads.count(shared_range), 1, 'shared payload range must be read only once')
         image = romfs.Image(app)
         self.assertEqual(image.entry(image.find('a_b.metallib'))[:2], image.entry(image.find('b_b.metallib'))[:2])
         self.assertEqual((romfs.Path(app) / 'b_b.metallib').read_bytes(), payload)

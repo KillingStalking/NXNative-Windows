@@ -68,6 +68,46 @@ class ShaderCache(unittest.TestCase):
             self.ns['TOOL_FP'] = self.ns['tool_fingerprint']().encode()
         return self.ns['shader_key']('key', 'shader', b'original shader')
 
+    def test_matching_shader_survives_a_chain_change(self):
+        root = Path(self.tmp.name) / 'generations'
+        digest = self.digest()
+        old = shader_cache.for_chain(root, '111111111111')
+        for ext, data in [('json', b'{"chain":"old"}'), ('metal', b'MSL'), ('metallib', b'library')]:
+            old.put(f'shader/{digest}/mac/key_b.{ext}', data)
+        old.put('metallib/mac/base.metallib', b'library')
+        old.put('metallib/mac/unused.metallib', b'unused')
+        old.close()
+        current = shader_cache.for_chain(root, '222222222222')
+        current.put('metallib/mac/side.metallib', b'side')
+        self.ns.update(STORE=current, CHAIN='new')
+        try:
+            for field, changed in [('CODE_FP', 'changed translator'), ('METAL_FP', 'other compiler'), ('PROFILE_ROWS', b'other profile')]:
+                with mock.patch.dict(self.ns, {field: changed}):
+                    self.assertFalse(self.ns['restore_cache']('key', self.digest()))
+            self.assertTrue(self.ns['restore_cache']('key', self.digest()))
+            out = Path(self.ns['out'])
+            self.assertEqual(json.loads((out / 'key_b.json').read_text()), {'chain': 'new'})
+            self.assertEqual((out / 'key_b.metallib').read_bytes(), b'library')
+        finally: current.close()
+        shader_cache.drop_generations(root, '222222222222')
+        local = shader_cache.for_chain(root, '222222222222')
+        self.addCleanup(local.close)
+        self.assertEqual(local.get(f'shader/{digest}/mac/key_b.metal'), b'MSL')
+        self.assertEqual(local.get('metallib/mac/base.metallib'), b'library')
+        self.assertFalse(local.has('metallib/mac/unused.metallib'))
+
+    def test_typed_output_location_is_decided_again_on_restore(self):
+        out = Path(self.ns['out'])
+        (out / 'key_b.metal').write_text('MSL')
+        (out / 'key_b.metallib').write_bytes(b'base')
+        reflection = out / 'key_b.json'
+        reflection.write_text(json.dumps({'stage': 'ps', 'entry_u': 'main0_u', 'entry_u_side': True}))
+        self.ns['publish_cache']('key', 'digest', 'rule', 'source')
+        reflection.unlink()
+        self.assertTrue(self.ns['restore_cache']('key', 'digest'))
+        # If ps_libraries falls back to the base, its empty result must leave main0_u there.
+        self.assertEqual(json.loads(reflection.read_text()), {'stage': 'ps', 'entry_u': 'main0_u'})
+
     def test_return_to_tested_compiler_does_not_restore_override_libraries(self):
         for ios in (False, True):
             with self.subTest(ios=ios):
@@ -176,10 +216,10 @@ class ShaderCache(unittest.TestCase):
         self.assertNotIn('_cached_shader_names', self.ns)
         self.assertNotIn('_missed_keys', self.ns)
         self.assertNotIn('_miss_meta', self.ns)
-        # Startup: 1 prefix scan on main + 1 batched metadata query on main; 1 prefix scan on readonly; 0 queries on older!
+        # Startup: 1 prefix scan on main + 1 batched metadata query on main; 1 prefix scan on readonly; 1 prefix scan on older (shares shader/).
         self.assertEqual(len(main_sql), 2, f'unexpected main SQL queries at startup: {main_sql}')
         self.assertEqual(len(ro_sql), 1, f'unexpected readonly SQL queries at startup: {ro_sql}')
-        self.assertEqual(older_sql, [], f'older must not be queried at startup: {older_sql}')
+        self.assertEqual(len(older_sql), 1, f'unexpected older SQL queries at startup: {older_sql}')
 
         # Restore all 30 hits using the saved startup matches: 0 STORE.names queries, 1 batched query per hit.
         main_sql.clear(); ro_sql.clear(); older_sql.clear()
@@ -187,7 +227,7 @@ class ShaderCache(unittest.TestCase):
             self.assertTrue(self.ns['restore_cache'](k, digests[k], found=self.ns['cache_hits'][k]))
         self.assertEqual(len(main_sql), 30, f'expected 1 batched query per hit on main: {len(main_sql)}')
         self.assertEqual(len(ro_sql), 10, f'expected 1 batched fallback query per readonly hit: {len(ro_sql)}')
-        self.assertEqual(older_sql, [])
+        self.assertEqual(len(older_sql), 10, f'expected 1 batched fallback query per non-local hit on older: {len(older_sql)}')
         self.assertEqual(json.loads((Path(self.ns['out']) / f'{keys[0]}_b.json').read_text())['chain'], 'test-chain')
         self.assertEqual((ios_dir / f'{keys[25]}_b.metallib').read_bytes(), f'lib-ios-{keys[25]}'.encode())
 
@@ -898,6 +938,145 @@ class MetalPrefill(unittest.TestCase):
         result = self.root / 'result.metallib'
         cache.compile('ios', str(self.old / f'{2:016x}_b.metal'), str(result))
         self.assertEqual(result.read_bytes(), b'TESTED MSL 2')
+
+    def write_shaders(self, folder, sources):
+        for i, src in enumerate(sources):
+            stem = f'{i:016x}_b'
+            (folder / f'{stem}.metal').write_bytes(src)
+            (folder / f'{stem}.metallib').write_bytes(b'TESTED ' + src)
+            (folder / f'{stem}.json').write_text(json.dumps(self.cache.with_compiler('mac', {'stage': 'ps'})))
+
+    def test_prefill_batches_with_names_and_put_many(self):
+        sources = [f'MSL {i}'.encode() for i in range(5)]
+        self.write_shaders(self.old, sources)
+        store = self.cache.store
+        events = []
+        orig_put_many = store.put_many
+        orig_put = store.put
+
+        def record_put_many(items, *args, **kwargs):
+            events.append(('put_many', len(items)))
+            return orig_put_many(items, *args, **kwargs)
+
+        def record_put(name, data, *args, **kwargs):
+            events.append(('put', name))
+            return orig_put(name, data, *args, **kwargs)
+
+        with (
+            mock.patch.object(dmsh_mtlcache, 'FILL_BATCH_SIZE', 2),
+            mock.patch.object(store, 'names', wraps=store.names) as spy_names,
+            mock.patch.object(store, 'has', wraps=store.has) as spy_has,
+            mock.patch.object(store, 'put_many', side_effect=record_put_many),
+            mock.patch.object(store, 'put', side_effect=record_put),
+        ):
+            self.cache.fill(str(self.old))
+            spy_names.assert_called_once_with('metallib/')
+            spy_has.assert_not_called()
+            self.assertEqual(events, [
+                ('put_many', 2),
+                ('put_many', 2),
+                ('put_many', 1),
+                ('put', dmsh_mtlcache.STAMPS),
+            ])
+            self.assertEqual(self.cache.stats['mac', 'filled'], 5)
+
+            # Warm fill (already stamped): todo is empty, so names() is not scanned again.
+            spy_names.reset_mock()
+            self.cache.fill(str(self.old))
+            spy_names.assert_not_called()
+
+        for i, src in enumerate(sources):
+            out = self.root / f'out-{i}.metallib'
+            self.cache.compile('mac', str(self.old / f'{i:016x}_b.metal'), str(out))
+            self.assertEqual(out.read_bytes(), b'TESTED ' + src)
+        self.assertEqual(self.cache.stats['mac', 'reused'], 5)
+        self.assertEqual(self.cache.stats['mac', 'compiled'], 0)
+
+    def test_prefill_deduplicates_identical_msl_sources(self):
+        self.write_shaders(self.old, [b'SAME MSL', b'SAME MSL', b'UNIQUE MSL'])
+        with mock.patch.object(self.cache.store, 'put_many', wraps=self.cache.store.put_many) as spy_put_many:
+            self.cache.fill(str(self.old))
+        self.assertEqual(self.cache.stats['mac', 'filled'], 2)
+        self.assertEqual(spy_put_many.call_count, 1)
+        written_keys = [k for k, _ in spy_put_many.call_args[0][0]]
+        self.assertEqual(len(written_keys), 2)
+        self.assertEqual(len(set(written_keys)), 2)
+
+    def test_prefill_skips_entries_in_older_and_readonly_stores(self):
+        sources = [b'OLDER MSL', b'READONLY MSL', b'FRESH MSL']
+        self.write_shaders(self.old, sources)
+
+        older_path = self.root / 'older.db'
+        readonly_path = self.root / 'readonly.db'
+        older_store = shader_cache.Store(older_path)
+        older_store.put(self.cache.path('mac', sources[0]), b'TESTED ' + sources[0])
+        older_store.close()
+        readonly_store = shader_cache.Store(readonly_path)
+        readonly_store.put(self.cache.path('mac', sources[1]), b'TESTED ' + sources[1])
+        readonly_store.close()
+
+        store = shader_cache.Store(self.root / 'local.db', older=[older_path], readonly=readonly_path)
+        self.addCleanup(store.close)
+        self.cache.store = store
+
+        with (
+            mock.patch.object(store, 'has', wraps=store.has) as spy_has,
+            mock.patch.object(store, 'put_many', wraps=store.put_many) as spy_put_many,
+        ):
+            self.cache.fill(str(self.old))
+        spy_has.assert_not_called()
+        self.assertEqual(self.cache.stats['mac', 'filled'], 1)
+        self.assertEqual(spy_put_many.call_count, 1)
+        written_keys = [k for k, _ in spy_put_many.call_args[0][0]]
+        self.assertEqual(written_keys, [self.cache.path('mac', sources[2])])
+        local_only = {r[0] for r in store._run("SELECT name FROM entry WHERE name>='metallib/' AND name<'metallib/\U0010ffff'")}
+        self.assertIn(self.cache.path('mac', sources[2]), local_only)
+        self.assertNotIn(self.cache.path('mac', sources[0]), local_only)
+        self.assertNotIn(self.cache.path('mac', sources[1]), local_only)
+
+    def test_prefill_falls_back_to_batch_put_without_put_many(self):
+        sources = [f'FALLBACK {i}'.encode() for i in range(3)]
+        self.write_shaders(self.old, sources)
+        real_store = self.cache.store
+        batch_sizes = []
+
+        class BatchOnlyStore:
+            def __init__(self, inner):
+                self._inner = inner
+                self._in_batch = False
+                self._count = 0
+
+            def get(self, name): return self._inner.get(name)
+            def names(self, prefix): return self._inner.names(prefix)
+            def to_file(self, name, path): return self._inner.to_file(name, path)
+
+            def batch(self):
+                outer = self
+                class _Ctx:
+                    def __enter__(self):
+                        outer._ctx = outer._inner.batch()
+                        outer._ctx.__enter__()
+                        outer._in_batch = True
+                        outer._count = 0
+                    def __exit__(self, *exc):
+                        outer._in_batch = False
+                        batch_sizes.append(outer._count)
+                        return outer._ctx.__exit__(*exc)
+                return _Ctx()
+
+            def put(self, name, data):
+                if self._in_batch: self._count += 1
+                return self._inner.put(name, data)
+
+        self.cache.store = BatchOnlyStore(real_store)
+        with mock.patch.object(dmsh_mtlcache, 'FILL_BATCH_SIZE', 2):
+            self.cache.fill(str(self.old))
+        self.assertEqual(batch_sizes, [2, 1])
+        self.assertEqual(self.cache.stats['mac', 'filled'], 3)
+        for i, src in enumerate(sources):
+            out = self.root / f'fallback-{i}.metallib'
+            self.cache.compile('mac', str(self.old / f'{i:016x}_b.metal'), str(out))
+            self.assertEqual(out.read_bytes(), b'TESTED ' + src)
 
     def test_compile_split_keeps_every_piece(self):
         msl = self.root / 'unit.metal'; msl.write_bytes(b'UNIT'); a, b = self.root / 'a.metallib', self.root / 'b.metallib'

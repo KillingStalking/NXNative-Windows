@@ -10,7 +10,8 @@ struct ContentView: View {
     @State private var showMoreBuildOptions = false
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
-    @State private var gameToClean: GameBundle?
+    @State private var cleanConfirmation: (game: GameBundle, target: CleanableBuildTarget)?
+    @State private var gameToTrash: GameBundle?
     @State private var missingSourceGame: (game: GameBundle, path: String)?
     @State private var rebuildBatchReport: RebuildBatchReport?
 
@@ -103,6 +104,28 @@ struct ContentView: View {
         } message: {
             Text(state.launchErrorMessage ?? "")
         }
+        .alert("Unable to Move App to Trash", isPresented: Binding(
+            get: { state.trashError != nil },
+            set: { if !$0 { state.trashError = nil } }
+        )) {
+            Button("Reveal .app in Finder") {
+                if let game = state.trashError?.game {
+                    NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
+                }
+                state.trashError = nil
+            }
+            Button("OK", role: .cancel) { state.trashError = nil }
+        } message: {
+            Text(state.trashError?.message ?? "")
+        }
+        .alert("Unable to Change Icon", isPresented: Binding(
+            get: { state.iconChangeError != nil && state.selectedGameForSheet == nil },
+            set: { if !$0 { state.iconChangeError = nil } }
+        )) {
+            Button("OK", role: .cancel) { state.iconChangeError = nil }
+        } message: {
+            Text(state.iconChangeError?.message ?? "")
+        }
         .alert("Saved source not found", isPresented: Binding(
             get: { missingSourceGame != nil },
             set: { if !$0 { missingSourceGame = nil } }
@@ -110,7 +133,7 @@ struct ContentView: View {
             Button("Choose Source…") {
                 if let item = missingSourceGame {
                     missingSourceGame = nil
-                    pickSourceAndRebuild(item.game)
+                    OpenPanelHelper.pickSourceAndRebuild(for: item.game, state: state)
                 }
             }
             Button("Cancel", role: .cancel) { missingSourceGame = nil }
@@ -133,16 +156,29 @@ struct ContentView: View {
         } message: {
             Text(state.cleanMessage ?? "")
         }
-        .confirmationDialog("Delete the build folder of \(gameToClean?.name ?? "")?", isPresented: Binding(
-            get: { gameToClean != nil },
-            set: { if !$0 { gameToClean = nil } }
+        .confirmationDialog("Delete the build folder of \(cleanConfirmation?.game.name ?? "")?", isPresented: Binding(
+            get: { cleanConfirmation != nil },
+            set: { if !$0 { cleanConfirmation = nil } }
         ), titleVisibility: .visible) {
             Button("Delete Build Folder", role: .destructive) {
-                if let game = gameToClean { state.cleanBuildFolder(titleID: game.titleID, name: game.name) }
-                gameToClean = nil
+                if let item = cleanConfirmation {
+                    state.cleanBuildFolder(titleID: item.game.titleID, name: item.game.name, expectedTarget: item.target)
+                }
+                cleanConfirmation = nil
             }
         } message: {
-            Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+            Text("\(cleanConfirmation?.target.folder.path ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+        }
+        .confirmationDialog("Move \(gameToTrash?.name ?? "") to Trash?", isPresented: Binding(
+            get: { gameToTrash != nil },
+            set: { if !$0 { gameToTrash = nil } }
+        ), titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                if let game = gameToTrash { state.trashGame(game) }
+                gameToTrash = nil
+            }
+        } message: {
+            Text("\(gameToTrash?.appURL.path ?? "")\n\nMoves the .app bundle to the Trash. Your saves, cheats, and settings in Application Support are kept.")
         }
         .onChange(of: state.repairSummary) { _, summary in
             if let summary, !summary.isEmpty {
@@ -757,7 +793,7 @@ struct ContentView: View {
                 .controlSize(.small)
 
                 Button {
-                    pickScanFolder()
+                    OpenPanelHelper.pickLibraryFolder(title: "Choose Folder to Scan for Games", state: state)
                 } label: {
                     Label("Scan Folder", systemImage: "folder.badge.plus")
                 }
@@ -801,13 +837,21 @@ struct ContentView: View {
                     ForEach(filteredGames) { game in
                         let rebuilding = state.isRebuilding(game)
                         let queued = state.isRebuildQueued(game)
+                        let trashing = state.trashingGameIDs.contains(game.id)
+                        let changingIcon = state.changingIconGameIDs.contains(game.id)
                         SimpleGameCard(
                             game: game,
+                            iconRevision: state.iconRevisions[game.id] ?? 0,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            isStopping: state.stoppingGameIDs.contains(game.id),
                             isRebuilding: rebuilding,
+                            isChangingIcon: changingIcon,
                             freshness: state.freshness[game.id],
                             canClean: !state.isBuildBusy && state.cleanableBuildFolder(for: game) != nil,
-                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued,
+                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued && !trashing && !changingIcon,
+                            canChangeIcon: state.canChangeIcon(game),
+                            canRemoveFromLibrary: state.canRemoveFromLibrary(game),
+                            canTrash: state.canTrash(game),
                             rebuildLabel: rebuilding ? "Rebuilding…"
                                 : queued ? "Rebuild (queued)"
                                 : state.isBuildBusy ? "Queue Rebuild"
@@ -815,9 +859,20 @@ struct ContentView: View {
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
+                            onChangeIcon: {
+                                if let imageURL = pickGameIconImage(for: game.name) {
+                                    state.changeIcon(of: game, to: imageURL)
+                                }
+                            },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
-                            onClean: { gameToClean = game },
-                            onRebuild: { handleRebuild(game) }
+                            onClean: {
+                                if let target = state.cleanableBuildTarget(for: game) {
+                                    cleanConfirmation = (game, target)
+                                }
+                            },
+                            onRebuild: { handleRebuild(game) },
+                            onRemoveFromLibrary: { state.removePinnedApp(game) },
+                            onTrash: { gameToTrash = game }
                         )
                     }
                 }
@@ -865,21 +920,9 @@ struct ContentView: View {
         case .queued, .running:
             break
         case .noSavedBuild:
-            pickSourceAndRebuild(game)
+            OpenPanelHelper.pickSourceAndRebuild(for: game, state: state)
         case .missingInput(let path):
             missingSourceGame = (game, path)
-        }
-    }
-
-    private func pickSourceAndRebuild(_ game: GameBundle) {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Source Folder or .nup File for \(game.name)"
-        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
-        panel.prompt = "Rebuild"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            _ = state.rebuild(game, withInputPath: url.path)
         }
     }
 
@@ -893,32 +936,32 @@ struct ContentView: View {
     // MARK: - Pickers & Drag-and-Drop
 
     private func pickRepoFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Select nxnative Repository Folder"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Select nxnative Repository Folder",
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) {
             state.repoRootPath = url.path
             state.runHealthCheck()
         }
     }
 
     private func pickInputPath() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Game Folder or Switch 2 .nup File"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Choose Game Folder or Switch 2 .nup File",
+            canChooseFiles: true,
+            canChooseDirectories: true
+        ) {
             state.buildConfig.inputPath = url.path
         }
     }
 
     private func pickKeysFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Select prod.keys"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Select prod.keys",
+            canChooseFiles: true,
+            canChooseDirectories: false
+        ) {
             state.buildConfig.keysPath = url.path
             state.defaultKeysPath = url.path
         }
@@ -934,38 +977,32 @@ struct ContentView: View {
     }
 
     private func pickFolderInto(_ binding: Binding<String>) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url { binding.wrappedValue = url.path }
-    }
-
-    private func pickFileInto(_ binding: Binding<String>) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url { binding.wrappedValue = url.path }
-    }
-
-    private func pickAppBundle() {
-        let panel = NSOpenPanel()
-        panel.title = "Select Built nxnative Mac App"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.applicationBundle]
-        if panel.runModal() == .OK {
-            _ = state.addAppBundles(at: panel.urls)
+        if let url = OpenPanelHelper.pickURL(
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) {
+            binding.wrappedValue = url.path
         }
     }
 
-    private func pickScanFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Folder to Scan for Games"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            state.addLibraryFolder(url)
+    private func pickFileInto(_ binding: Binding<String>) {
+        if let url = OpenPanelHelper.pickURL(
+            canChooseFiles: true,
+            canChooseDirectories: false
+        ) {
+            binding.wrappedValue = url.path
+        }
+    }
+
+    private func pickAppBundle() {
+        if let urls = OpenPanelHelper.pickURLs(
+            title: "Select Built nxnative Mac App",
+            canChooseFiles: true,
+            canChooseDirectories: false,
+            allowsMultipleSelection: true,
+            allowedContentTypes: [.applicationBundle]
+        ) {
+            _ = state.addAppBundles(at: urls)
         }
     }
 
@@ -1002,18 +1039,27 @@ struct ContentView: View {
 
 private struct SimpleGameCard: View {
     let game: GameBundle
+    let iconRevision: Int
     let isRunning: Bool
+    let isStopping: Bool
     let isRebuilding: Bool
+    let isChangingIcon: Bool
     let freshness: AppFreshness?
     let canClean: Bool
     let canRebuild: Bool
+    let canChangeIcon: Bool
+    let canRemoveFromLibrary: Bool
+    let canTrash: Bool
     let rebuildLabel: String
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
+    let onChangeIcon: () -> Void
     let onReveal: () -> Void
     let onClean: () -> Void
     let onRebuild: () -> Void
+    let onRemoveFromLibrary: () -> Void
+    let onTrash: () -> Void
     @State private var isHovering = false
     @FocusState private var isCardFocused: Bool
 
@@ -1031,9 +1077,21 @@ private struct SimpleGameCard: View {
             Button(action: onConfigure) {
                 VStack(alignment: .leading, spacing: 10) {
                     ZStack(alignment: .topTrailing) {
-                        GameArtworkView(iconURL: game.iconURL, size: 96)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 12)
+                        GameArtworkView(
+                            iconURL: game.iconURL,
+                            iconModificationDate: game.iconModificationDate,
+                            revision: iconRevision,
+                            size: 96
+                        )
+                        .overlay {
+                            if isChangingIcon {
+                                RoundedRectangle(cornerRadius: 96 * 0.18, style: .continuous)
+                                    .fill(.black.opacity(0.45))
+                                    .overlay { ProgressView().controlSize(.small).colorScheme(.dark) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 12)
 
                         if let freshness, let badge = FreshnessBadge(freshness) {
                             badge
@@ -1043,7 +1101,7 @@ private struct SimpleGameCard: View {
 
                         HStack(spacing: 4) {
                             if isRunning {
-                                StatusBadge("Running", tone: .success)
+                                StatusBadge(isStopping ? "Stopping…" : "Running", tone: isStopping ? .warning : .success)
                             }
                             StatusBadge(game.isSwitch2 ? "SW2" : "SW1", tone: game.isSwitch2 ? .danger : .neutral)
                         }
@@ -1073,19 +1131,19 @@ private struct SimpleGameCard: View {
             }
             .highPriorityGesture(
                 TapGesture(count: 2).onEnded {
-                    if !isRebuilding { onPlay() }
+                    if !isRebuilding && !isChangingIcon { onPlay() }
                 }
             )
             .accessibilityLabel(cardAccessibilityLabel)
             .accessibilityHint("Opens game settings, cheats, saves, and logs")
             .accessibilityAction(named: "Play") {
-                if !isRebuilding { onPlay() }
+                if !isRebuilding && !isChangingIcon { onPlay() }
             }
 
             HStack(spacing: 6) {
                 if isRunning {
                     Button(role: .destructive, action: onStop) {
-                        Label("Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                        Label(isStopping ? "Force Stop" : "Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1095,14 +1153,13 @@ private struct SimpleGameCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isRebuilding)
+                    .disabled(isRebuilding || isChangingIcon)
                 }
 
                 AccessibleIconButton(
                     systemImage: "slider.horizontal.3",
                     accessibilityLabel: "Configure \(game.name)",
                     help: "Settings, cheats, saves, and logs",
-                    enforceMinimumTarget: false,
                     action: onConfigure
                 )
                 .buttonStyle(.bordered)
@@ -1121,16 +1178,24 @@ private struct SimpleGameCard: View {
         .shadow(color: .black.opacity(isHovering ? 0.12 : 0.05), radius: isHovering ? 6 : 3, y: 2)
         .onHover { isHovering = $0 }
         .contextMenu {
-            Button("Play", action: onPlay).disabled(isRunning || isRebuilding)
-            if isRunning { Button("Stop", role: .destructive, action: onStop) }
+            Button("Play", action: onPlay).disabled(isRunning || isRebuilding || isChangingIcon)
+            if isRunning { Button(isStopping ? "Force Stop" : "Stop", role: .destructive, action: onStop) }
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
+            Button(isChangingIcon ? "Changing Icon…" : "Change Icon…", action: onChangeIcon)
+                .disabled(!canChangeIcon)
             Button("Reveal .app in Finder", action: onReveal)
             Divider()
             Button(rebuildLabel, action: onRebuild)
                 .disabled(!canRebuild)
             Button("Clean Build Folder…", action: onClean)
                 .disabled(!canClean)
+            Divider()
+            if canRemoveFromLibrary {
+                Button("Remove from Library", role: .destructive, action: onRemoveFromLibrary)
+            }
+            Button("Move .app to Trash…", role: .destructive, action: onTrash)
+                .disabled(!canTrash)
             if let freshness {
                 Divider()
                 Text(freshness.summary)
@@ -1139,13 +1204,30 @@ private struct SimpleGameCard: View {
     }
 }
 
+@MainActor
+func pickGameIconImage(for gameName: String) -> URL? {
+    let panel = NSOpenPanel()
+    panel.title = "Choose Icon for \(gameName)"
+    panel.message = "Select a PNG, JPEG, WebP, HEIC, TIFF, or ICNS image. Non-square images are cropped to their center square."
+    panel.prompt = "Set Icon"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.image, .icns]
+    return panel.runModal() == .OK ? panel.url : nil
+}
+
 struct GameArtworkView: View {
     let iconURL: URL?
+    var iconModificationDate: Date? = nil
+    var revision: Int = 0
     let size: CGFloat
 
     var body: some View {
+        let _ = iconModificationDate
+        let _ = revision
         Group {
-            if let iconURL, let image = NSImage(contentsOf: iconURL) {
+            if let iconURL, let data = try? Data(contentsOf: iconURL), let image = NSImage(data: data) {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)

@@ -8,7 +8,7 @@ WIN = Path(__file__).resolve().parents[1]
 REPO = WIN.parent
 sys.path.insert(0, str(WIN))
 sys.path.insert(0, str(WIN / 'sdk'))
-import xcrun, build_app, extract_xip, toolchain
+import xcrun, build_app, extract_xip, toolchain, sync_helper
 
 
 class Toolchain(unittest.TestCase):
@@ -151,10 +151,19 @@ class HostSources(unittest.TestCase):
             flags = build_app.py(script, '--tag', 'p1', root, asm, 'main')
             text = asm.read_text(encoding='utf-8')
             self.assertEqual(flags, '-Wl,-segprot,__DMp1mainW,rw,rw')
-            for section, ext in (('__TEXT,__dmp1maintr', 'tr.bin'), ('__DMp1mainW,__img', 'bin'), ('__DATA,__dmp1mainix', 'tr.idx')):
-                part = text.split('.section ' + section)[1].split('.section')[0]
-                self.assertIn(f'main.{ext}"', part)
-                self.assertIn('.p2align 14', part)
+            tr_part = text.split('.section __TEXT,__dmp1maintr')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.tr.bin")}", 0x0, 0x10', tr_part)
+            self.assertIn('.p2align 14', tr_part)
+            self.assertIn('.space 0x3ff0', tr_part)
+            img_part = text.split('.section __DMp1mainW,__img')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.bin")}"\n', img_part)
+            self.assertIn('.p2align 14', img_part)
+            self.assertNotIn('.space', img_part)
+            ix_part = text.split('.section __DATA,__dmp1mainix')[1].split('.section')[0]
+            self.assertIn(f'.incbin "{os.path.abspath(root / "main.tr.idx")}"\n', ix_part)
+            self.assertIn('.p2align 3', ix_part)
+            self.assertNotIn('.space', ix_part)
+            self.assertNotIn('.p2align 14', ix_part)
             fixups.write_text('# TEXT_END 4000\n# PATCH_OFF c000\n# KEY_PAGE_OFF 8000\n# KEY_PAGE_SIZE 4000\n', encoding='utf-8')
             (root / 'main.patched.bin').write_bytes(bytes(0x10000))
             build_app.py(script, root, asm, 'main')
@@ -471,6 +480,76 @@ class BuildAppUpstreamMirrors(unittest.TestCase):
             self.assertFalse((td / 'shader_map.tsv').exists())
             self.assertIn(root / 'p1', seen['py_args'])
 
+    def test_copy_program_tables_copies_optional_exefs_tsv(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            gd = root / 'profile'; gd.mkdir()
+            patched = root / 'patched'; patched.mkdir()
+            for name in ('main.fixups.tsv', 'main.gates.tsv', 'main.cuts.tsv', 'main.obs.tsv', 'main.exefs.tsv', 'subsdk0.exefs.tsv'):
+                (patched / name).write_text(f'# {name}\n', encoding='utf-8')
+            vnacp = root / 'control.nacp'; vnacp.write_bytes(b'nacp')
+            td = root / 'out'
+            prof = type('Prof', (), {'dir': gd})()
+            with mock.patch.object(build_app, 'py', return_value='ok'):
+                build_app.copy_program_tables('0100', prof, patched, vnacp, 'none', td, {})
+            self.assertEqual((td / 'main.exefs.tsv').read_text(encoding='utf-8'), '# main.exefs.tsv\n')
+            self.assertEqual((td / 'subsdk0.exefs.tsv').read_text(encoding='utf-8'), '# subsdk0.exefs.tsv\n')
+
+    def _run_check_program(self, root, modules_spec, prof_arch=''):
+        gd = root / 'profile'; gd.mkdir(exist_ok=True)
+        (gd / 'game.tsv').write_text('title_id\t0100\n', encoding='utf-8')
+        patched = root / 'patched'; patched.mkdir(exist_ok=True)
+        romfs = root / 'romfs'; romfs.mkdir(exist_ok=True)
+        (romfs / 'marker.bin').write_bytes(b'ok')
+        msl = root / 'msl'; msl.mkdir(exist_ok=True)
+        for name, fixups_bytes, extra_exts in modules_spec:
+            if fixups_bytes is not None:
+                (patched / f'{name}.fixups.tsv').write_bytes(fixups_bytes)
+            for ext in extra_exts:
+                (patched / f'{name}.{ext}').write_bytes(b'x')
+        prof = type('Prof', (), {
+            'dir': gd,
+            'get': lambda self, k, default='': {'romfs_marker': 'marker.bin', 'arch': prof_arch}.get(k, default),
+        })()
+        gm = type('GM', (), {'load': lambda self, gid: prof})()
+        mod_names = ' '.join(name for name, _, _ in modules_spec)
+        with mock.patch.object(build_app, 'py', return_value=mod_names):
+            return build_app.check_program(gm, 'v1', '0100', patched, romfs, msl, 'none')
+
+    def test_check_program_uses_per_module_arm32_headers_and_64bit_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # Mixed modules: space/tab # ARCH 32, hex # ARCH 0x32 with non-UTF-8 comment, and 64-bit fallback (even with prof arch='32')
+            _, mods, gfx, _ = self._run_check_program(
+                root,
+                [
+                    ('main', b'# ARCH 32\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('subsdk0', b'# ARCH\t32 # comment\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('subsdk1', b'# note \xff\xfe\n# ARCH 0x32\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('sdk', b'# ARCH 64\n', ('patched.bin',)),
+                    ('rtld', b'# ARCH 320\n', ('patched.bin',)),
+                ],
+                prof_arch='32',
+            )
+            self.assertEqual(mods, ['main', 'subsdk0', 'subsdk1', 'sdk', 'rtld'])
+            self.assertEqual(gfx, 'none')
+
+    def test_check_program_fails_on_missing_module_files(self):
+        cases = [
+            # Missing <module>.fixups.tsv
+            [('main', b'# TEXT_END 4000\n', ('patched.bin',)), ('sdk', None, ('patched.bin',))],
+            # Missing ARM32 tr.idx when # ARCH 32 is present
+            [('main', b'# ARCH 32\n', ('bin', 'tr.bin'))],
+            # Missing ARM32 bin when # ARCH 0x32 is present
+            [('main', b'# ARCH\t0x32\n', ('tr.bin', 'tr.idx'))],
+            # Missing 64-bit patched.bin when no ARM32 header is present
+            [('main', b'# TEXT_END 4000\n', ())],
+        ]
+        for idx, spec in enumerate(cases):
+            with self.subTest(case=idx), tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(SystemExit):
+                    self._run_check_program(Path(d), spec)
+
     def test_region_skip_accepts_mac_only_kwarg(self):
         import ast
         src = (WIN / 'build_ipa_windows.py').read_text(encoding='utf-8')
@@ -478,6 +557,46 @@ class BuildAppUpstreamMirrors(unittest.TestCase):
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'region_skip')
         arg_names = [a.arg for a in fn.args.args]
         self.assertIn('mac_only', arg_names)
+
+    def test_resolve_pso_gpus_calls_game_py_without_game_arg(self):
+        env = {'DM_PSO_GPUS': 'g18p,g19p'}
+        with mock.patch.object(build_app, 'py', return_value='g18p,g19p') as py_mock:
+            got = build_app.resolve_pso_gpus(env)
+        self.assertEqual(got, 'g18p,g19p')
+        py_mock.assert_called_once_with(build_app.DM / 'games/game.py', 'pso-gpus', env=env)
+        src = (WIN / 'build_app.py').read_text(encoding='utf-8')
+        self.assertNotRegex(src, r'\bpso_mtl4\b')
+        self.assertNotRegex(src, r'\bpso_gpu\b')
+
+    def test_pso_skip_message_matches_upstream(self):
+        self.assertEqual(
+            build_app.pso_skip_message({}, 'none', True),
+            'no pipeline archive (DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({}, 'none', False),
+            'no pipeline archive (DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': ''}, '', True),
+            'no pipeline archive (DM_PSO_GPUS=empty)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': ''}, '', False),
+            'no pipeline archive (DM_PSO_GPUS=empty, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'none'}, 'none', True),
+            'no pipeline archive (DM_PSO_GPUS=none)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'none'}, 'none', False),
+            'no pipeline archive (DM_PSO_GPUS=none, no shader_pairs.tsv)',
+        )
+        self.assertEqual(
+            build_app.pso_skip_message({'DM_PSO_GPUS': 'g18p'}, 'g18p', False),
+            'no pipeline archive (DM_PSO_GPUS=g18p, no shader_pairs.tsv)',
+        )
 
 
 class DerivedProfileSymlink(unittest.TestCase):
@@ -760,8 +879,9 @@ print('signatures ok')
         self.assertIn('UIScrollView *cardScroll = [UIScrollView new]', launcher_m)
         self.assertIn('UITraitHorizontalSizeClass.class', launcher_m)
         self.assertIn('UITraitPreferredContentSizeCategory.class', launcher_m)
-        self.assertIn('@available(iOS 17.0, *)', launcher_m)
-        self.assertIn('traitCollectionDidChange:', launcher_m)
+        self.assertIn('registerForTraitChanges:', launcher_m)
+        self.assertNotIn('@available(iOS 17.0, *)', launcher_m)
+        self.assertNotIn('traitCollectionDidChange:', launcher_m)
         self.assertIn('UIContentSizeCategoryIsAccessibilityCategory(', launcher_m)
         self.assertIn('playPrefW.priority = UILayoutPriorityDefaultHigh', launcher_m)
         # Accessible touch targets (>= 44pt, no zero insets)
@@ -771,6 +891,74 @@ print('signatures ok')
         # Shared accessibility row stacking helper in DmSettingsVC
         self.assertIn('configureRowInContentView:', launcher_m)
         self.assertIn('overrideUserInterfaceStyle = UIUserInterfaceStyleDark', launcher_m)
+
+    def test_launcher_advanced_settings_split(self):
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Requirement 1: DmSetting parses level and exposes basic
+        self.assertIn('s.level = json_str(d, @"level");', launcher_m)
+        self.assertIn('- (BOOL)basic { return [self.level isEqualToString:@"basic"]; }', launcher_m)
+        # Requirement 2: DmLauncherModel filtered queries and advanced changed count
+        for sel in ('basicSettings', 'sectionsForBasic:(BOOL)basic', 'inSection:(NSString *)sec basic:(BOOL)basic', 'advancedSections', 'advancedChangedCount'):
+            self.assertIn(sel, launcher_m)
+        # Requirement 3: UINavigationController wrapping DmSettingsVC with Advanced settings row + badge
+        self.assertIn('UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];', launcher_m)
+        self.assertIn('self.navigationItem.backButtonTitle = @"Back";', launcher_m)
+        self.assertIn('UITableViewCellAccessoryDisclosureIndicator', launcher_m)
+        self.assertIn('cfg.text = @"Advanced settings";', launcher_m)
+        self.assertIn('[self.m advancedChangedCount]', launcher_m)
+        self.assertIn('[self.navigationController pushViewController:adv animated:YES];', launcher_m)
+        # Requirement 4: DmAdvancedSettingsVC renders non-basic sections, LAN peers, and Reset to tested defaults
+        self.assertIn('@interface DmAdvancedSettingsVC : DmSettingsBaseVC <UITextFieldDelegate>', launcher_m)
+        adv_start = launcher_m.index('@implementation DmAdvancedSettingsVC')
+        settings_start = launcher_m.index('@implementation DmSettingsVC')
+        adv_body = launcher_m[adv_start:settings_start]
+        settings_body = launcher_m[settings_start:launcher_m.index('@interface DmLauncherVC')]
+        self.assertIn('kLanPeersRowMarker', adv_body)
+        self.assertIn('Reset to tested defaults', adv_body)
+        self.assertIn('[self.m advancedSections]', adv_body)
+        self.assertNotIn('kLanPeersRowMarker', settings_body)
+        self.assertNotIn('Reset to tested defaults', settings_body)
+        self.assertIn('[self.m basicSettings]', settings_body)
+
+    def test_player_facing_copy_has_no_internal_jargon(self):
+        import re
+        jargon = ('pso_user.tsv', 'DM_USER', 'DM_NICK', 'env.txt', '32 UTF-8 bytes', 'control characters', 'pipelines', 'errno')
+        # Check Objective-C @"..." string literals in win/ios/Launcher.m (excluding file path / env key literals)
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Allowed technical literals: file name lookup @"pso_user.tsv" in dm_prewarm_upload_schedule
+        for m in re.finditer(r'@"((?:[^"\\]|\\.)*)"', launcher_m):
+            lit = m.group(1)
+            if lit == 'pso_user.tsv':
+                continue
+            for term in jargon:
+                self.assertNotIn(term, lit, f'jargon {term!r} in win/ios/Launcher.m literal @"{lit}"')
+        # Check Swift string literals in LauncherUsers.swift, PrewarmUpload.swift, LauncherRow.swift
+        swift_allowed = {
+            'dm/ios/Sources/LauncherUsers.swift': {'DM_USER', 'DM_NICK'},
+            'dm/ios/Sources/PrewarmUpload.swift': {'pso_user.tsv'},
+            'dm/ios/Sources/LauncherRow.swift': {'env.txt', '/dm/env.txt', 'Packed into the app (dm/env.txt)', 'Documents/env.txt'},
+        }
+        for rel, allowed in swift_allowed.items():
+            src = (REPO / rel).read_text(encoding='utf-8')
+            for line in src.splitlines():
+                stripped = line.strip()
+                if stripped.startswith('//'):
+                    continue
+                for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', line):
+                    lit = m.group(1)
+                    if lit in allowed or lit.endswith('/env.txt'):
+                        continue
+                    for term in jargon:
+                        self.assertNotIn(term, lit, f'jargon {term!r} in {rel} literal "{lit}"')
+        # Check front_ios.m save failure alert keeps stderr errno log but omits errno from alert message
+        front_m = (REPO / 'dm/ios/Sources/front_ios.m').read_text(encoding='utf-8')
+        fn_start = front_m.index('void front_save_failed(int err)')
+        fn_body = front_m[fn_start:front_m.index('\n}', fn_start) + 2]
+        self.assertIn('errno=%d', fn_body)
+        for m in re.finditer(r'@"((?:[^"\\]|\\.)*)"', fn_body):
+            self.assertNotIn('errno', m.group(1))
+        # Validation function remains intact
+        self.assertIn('dm_account_nick_valid(', launcher_m)
 
     def test_info_plist_matches_project_yml(self):
         import re, build_app
@@ -1351,6 +1539,93 @@ class Achievements(unittest.TestCase):
             self.assertIn('achievements.tsv', src, rel)
             self.assertIn('achievements_icons', src, rel)
 
+    def test_achievements_ui_accessibility(self):
+        import re
+        ui_m = (REPO / 'dm/ios/Sources/DmAchievementsUI.m').read_text(encoding='utf-8')
+        mac_m = (REPO / 'dm/host/front_mac.m').read_text(encoding='utf-8')
+
+        # Req 1: Modal focus containment, focus notifications, and escape gesture
+        self.assertIn('_detailScrim.accessibilityViewIsModal = YES;', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.detTitleLabel);', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, focusTarget);', ui_m)
+        self.assertIn('- (BOOL)accessibilityPerformEscape', ui_m)
+
+        # Req 2: Grouped card button semantics, headers, and grouped progress summary
+        self.assertIn('cell.isAccessibilityElement = YES;', ui_m)
+        self.assertIn('cell.accessibilityTraits = UIAccessibilityTraitButton;', ui_m)
+        self.assertIn('cell.accessibilityLabel = ', ui_m)
+        self.assertIn('cell.accessibilityHint = ', ui_m)
+        self.assertIn('hdrLbl.accessibilityTraits |= UIAccessibilityTraitHeader;', ui_m)
+        self.assertIn('_detTitleLabel.accessibilityTraits |= UIAccessibilityTraitHeader;', ui_m)
+        self.assertIn('progCard.isAccessibilityElement = YES;', ui_m)
+        self.assertIn('_progCard.accessibilityLabel = ', ui_m)
+
+        # Req 3: Status announcements on iOS and macOS without blocking gameplay input
+        self.assertIn('static void ach_post_a11y_announcement(NSString *message)', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);', ui_m)
+        self.assertGreaterEqual(len(re.findall(r'\bach_post_a11y_announcement\s*\(', ui_m)), 6)  # def + toast + filter + global + item + reset
+        self.assertIn('shadowWrap.userInteractionEnabled = NO;', ui_m)
+        self.assertIn('NSAccessibilityPostNotificationWithUserInfo(', mac_m)
+        self.assertIn('NSAccessibilityAnnouncementRequestedNotification', mac_m)
+        self.assertIn('NSAccessibilityAnnouncementKey', mac_m)
+        self.assertIn('NSAccessibilityPriorityMedium', mac_m)
+
+        # Req 4: Finite shimmer (<5s) and Reduce Motion gating on iOS and macOS
+        self.assertNotIn('HUGE_VALF', ui_m)
+        self.assertIn('UIAccessibilityReduceMotionStatusDidChangeNotification', ui_m)
+        self.assertIn('removeAnimationForKey:@"shimmer"', ui_m)
+        self.assertGreaterEqual(ui_m.count('UIAccessibilityIsReduceMotionEnabled()'), 7)
+        self.assertIn('NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion', mac_m)
+
+        # Req 5: Dynamic Type (UIFontMetrics) and self-sizing / scrollable containers
+        fixed_fonts = re.findall(r'\[UIFont\s+(?:systemFontOfSize|monospacedDigitSystemFontOfSize):[^\]]+\]', ui_m)
+        self.assertEqual(len(fixed_fonts), 2, f'Unexpected unscaled UIFont calls: {fixed_fonts}')
+        self.assertIn('UIFontMetrics metricsForTextStyle:', ui_m)
+        self.assertGreaterEqual(ui_m.count('adjustsFontForContentSizeCategory = YES;'), 18)
+        self.assertIn('UIScrollView *sidebarScroll = [UIScrollView new];', ui_m)
+        self.assertIn('UIScrollView *detScroll = [UIScrollView new];', ui_m)
+        self.assertIn('[progCard.heightAnchor constraintGreaterThanOrEqualToConstant:60.0]', ui_m)
+        self.assertIn('[_tierBadge.heightAnchor constraintGreaterThanOrEqualToConstant:17.0]', ui_m)
+        self.assertIn('[_detTierPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0]', ui_m)
+        self.assertIn('[_detStatusPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0]', ui_m)
+        self.assertIn('[pctLbl.heightAnchor constraintGreaterThanOrEqualToConstant:22.0]', ui_m)
+        self.assertIn('boundingRectWithSize:', ui_m)
+
+        # Req 6: Minimum 44x44pt target sizes on all five interactive buttons
+        for btn in ('resetBtn', '_globalHiddenBtn', '_detRevealBtn', 'detCloseBtn'):
+            self.assertIn(f'[{btn}.widthAnchor constraintGreaterThanOrEqualToConstant:44.0]', ui_m)
+            self.assertIn(f'[{btn}.heightAnchor constraintGreaterThanOrEqualToConstant:44.0]', ui_m)
+        self.assertIn('[closeBtn.widthAnchor constraintEqualToConstant:44.0]', ui_m)
+        self.assertIn('[closeBtn.heightAnchor constraintEqualToConstant:44.0]', ui_m)
+
+        # Req 7: Contrast >= 4.5:1 for tapHint and locked cell.descLabel
+        self.assertNotIn('tapHint.textColor = [UIColor colorWithWhite:0.45', ui_m)
+        self.assertIn('tapHint.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];', ui_m)
+        self.assertNotIn('[UIColor colorWithWhite:0.46 alpha:1.0]', ui_m)
+        self.assertIn('[UIColor colorWithWhite:0.66 alpha:1.0]', ui_m)
+
+    def test_achievements_env_allowlist_parity(self):
+        import re
+        # Env switch registration and player_env.h allowlist parity (survives upstream merges)
+        env_rows = {}
+        for line in (REPO / 'docs/env_switches.tsv').read_text(encoding='utf-8').splitlines()[1:]:
+            cols = line.split('\t')
+            if len(cols) == 3:
+                env_rows[cols[0]] = cols[1]
+        self.assertEqual(env_rows.get('DM_ACHIEVEMENTS'), 'switch')
+        self.assertEqual(env_rows.get('DM_ACHIEVEMENTS_DIR'), 'path')
+
+        player_env_h = (REPO / 'dm/ios/Sources/player_env.h').read_text(encoding='utf-8')
+        m_allowed = re.search(r'allowed\[\]\s*=\s*\{([^}]*)\}', player_env_h, re.S)
+        self.assertIsNotNone(m_allowed, 'allowed[] table missing in dm/ios/Sources/player_env.h')
+        allowed_keys = re.findall(r'"(DM_[A-Z0-9_]+)"', m_allowed.group(1))
+        self.assertEqual(allowed_keys, sorted(allowed_keys), 'player_env.h allowed[] must remain ASCII-sorted')
+        self.assertIn('DM_ACHIEVEMENTS', allowed_keys)
+        self.assertIn('DM_ACHIEVEMENTS_DIR', allowed_keys)
+
+        main_m = (REPO / 'dm/ios/Sources/main.m').read_text(encoding='utf-8')
+        self.assertRegex(main_m, r'setenv\("DM_ACHIEVEMENTS_DIR",[^;]+,\s*0\)')
+
 
 class RomfsOverlayAndIcons(unittest.TestCase):
     def test_exefs_patch_split_dirs_windows_drives(self):
@@ -1394,6 +1669,25 @@ class RomfsOverlayAndIcons(unittest.TestCase):
                 self.assertLess(r, 10)
                 self.assertGreater(g, 245)
                 self.assertLess(b, 10)
+
+
+class SyncHelperPrefixes(unittest.TestCase):
+    def test_prefix_entries_exist_in_repo(self):
+        for name, prefixes in (
+            ('MIRROR_PREFIXES', sync_helper.MIRROR_PREFIXES),
+            ('COMPILE_CHECK_PREFIXES', sync_helper.COMPILE_CHECK_PREFIXES),
+        ):
+            for entry in prefixes:
+                target = REPO / entry
+                if entry.endswith('/'):
+                    self.assertTrue(target.is_dir(), f'{name} directory prefix does not exist: {entry}')
+                else:
+                    self.assertTrue(target.is_file(), f'{name} file entry does not exist: {entry}')
+
+    def test_matches_dmsh_chain_header(self):
+        self.assertTrue(sync_helper._matches('dm/gfx/nvn/dmsh_chain.h', sync_helper.MIRROR_PREFIXES))
+        self.assertFalse(sync_helper._matches('dm/gfx/tools/dmsh_chain.h', sync_helper.MIRROR_PREFIXES))
+        self.assertFalse(sync_helper._matches('dm/gfx/nvn/dmsh_chain.h.bak', sync_helper.MIRROR_PREFIXES))
 
 
 if __name__ == '__main__':

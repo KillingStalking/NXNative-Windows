@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import SwiftUI
 import zlib
 
 private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
@@ -19,7 +18,7 @@ private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
 enum PrewarmUpload {
     static let setting = "prewarm.upload"
     static let label = "Contribute prewarm lists automatically"
-    static let detail = "Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox."
+    static let detail = "Downloads the latest community prewarm list and shares only newly discovered shader entries, along with the game ID and version, to help improve future updates."
     static let filteredHeader = "# prewarm-filtered-v2"
     private static let receipt = "prewarm.uploadedDigest"
     private static let maxBytes = 32 * 1024 * 1024
@@ -378,21 +377,6 @@ enum PrewarmUpload {
     }
 }
 
-struct PrewarmUploadSetting: View {
-    @AppStorage(PrewarmUpload.setting) private var enabled = true
-
-    var body: some View {
-        if PrewarmUpload.available {
-            Toggle(isOn: Binding(get: { enabled }, set: { PrewarmUpload.setEnabled($0) })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(PrewarmUpload.label)
-                    Text(PrewarmUpload.detail).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
-
 @_cdecl("dm_prewarm_upload_schedule")
 public func dmPrewarmUploadSchedule() {
     PrewarmUpload.schedule()
@@ -465,7 +449,7 @@ enum PrewarmManifestUpdate {
     static func installedSummary(file: URL? = destinationFile, defaults: UserDefaults = .standard) -> String? {
         guard let file, FileManager.default.fileExists(atPath: file.path) else { return nil }
         let count = defaults.integer(forKey: rowsKey)
-        if count > 0 { return "Downloaded list active (\(count.formatted()) pipelines)." }
+        if count > 0 { return "Downloaded list active (\(count.formatted()) shader entries)." }
         return "Downloaded prewarm list active."
     }
 
@@ -700,39 +684,5 @@ enum PrewarmManifestUpdate {
             }
             DispatchQueue.main.async { completion(result) }
         }.resume()
-    }
-}
-
-struct PrewarmManifestSetting: View {
-    @State private var updating = false
-    @State private var status = PrewarmManifestUpdate.installedSummary() ?? PrewarmManifestUpdate.defaultDetail
-
-    var body: some View {
-        if PrewarmManifestUpdate.available {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Button(PrewarmManifestUpdate.label) {
-                        updating = true
-                        status = "Checking GitHub…"
-                        PrewarmManifestUpdate.update { result in
-                            updating = false
-                            switch result {
-                            case .updated(let n):
-                                status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
-                            case .upToDate(let n):
-                                status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
-                            case .notFound:
-                                status = "No online prewarm list for this game yet."
-                            case .failed(let message):
-                                status = "Update failed: \(message)"
-                            }
-                        }
-                    }
-                    .disabled(updating)
-                    if updating { ProgressView().controlSize(.small) }
-                }
-                Text(status).font(.caption).foregroundStyle(.secondary)
-            }
-        }
     }
 }

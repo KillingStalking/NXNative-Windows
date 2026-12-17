@@ -91,9 +91,11 @@ Choose **App + RomFS.img** in the **Package** section (or pass `--romfs separate
 
 When the build finishes, the result card shows both paths and an **Open RomFS folder** button that selects the image in Windows Explorer.
 
-1. Sideload the small IPA using an entitlement-preserving signer (**Impactor** or **AltStore Classic 2.2+**) and launch the app once so iOS creates its Documents folder.
-2. Copy the image file into the app's `Documents` folder as `romfs.img` using **Apple Devices → Files** on Windows or the **Files** app (**On My iPhone/iPad → \<game\>**) on your device. `Documents/romfs.img` matching is case-insensitive (`RomFS.img` works as-is); if you built with RomFS mods (`RomFS.mods.img`), rename the copied file to `romfs.img` inside `Documents`.
-3. Close and reopen the app. The app checks `romfs.id` against `Documents/romfs.img` on launch, so you only need to copy `romfs.img` again when the game version or RomFS mods change.
+1. Sideload the small IPA using an entitlement-preserving signer (**Impactor** or **AltStore Classic 2.2+**) and launch the app. The **Game data needed** screen shows the expected game title, version, and `romfs.img` size.
+2. Provide `romfs.img` using either option:
+   - **Import from Files:** Save the image on your device or external storage, tap **Import RomFS image**, and select `RomFS.img` (or `RomFS.mods.img`). The app validates the file, copies it into `Documents/romfs.img` with a progress bar, and launches automatically when the copy completes.
+   - **Copy from Windows via Apple Devices:** Use **Apple Devices → Files** on Windows to copy the image into the app’s `Documents` folder as `romfs.img` (or copy it into **On My iPhone/iPad → \<your app\>** in Files). `Documents/romfs.img` matching is case-insensitive (`RomFS.img` works as-is); if you built with RomFS mods (`RomFS.mods.img`), rename the copied file to `romfs.img` inside `Documents`. Tap **Check again** or switch back to the app—it detects `romfs.img` and launches in the same session without restarting.
+3. The app checks `romfs.id` against `Documents/romfs.img` on launch, so you only need to provide `romfs.img` again when the game version or RomFS mods change.
 
 ## Shader capture
 
