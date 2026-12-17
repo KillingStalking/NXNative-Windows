@@ -3460,6 +3460,178 @@ class Builder(unittest.TestCase):
         win.destroy()
 
 
+    def test_gui_truncate_helpers(self):
+        spec = importlib.util.spec_from_loader('gui_trunc', SourceFileLoader('gui_trunc', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        measure = lambda s: len(s) * 8
+        self.assertEqual(gui.truncate_end('short', 100, measure), 'short')
+        t_end = gui.truncate_end('Rewriting game code · translating shaders', 120, measure)
+        self.assertTrue(t_end.endswith('…'))
+        self.assertLessEqual(measure(t_end), 120)
+        self.assertEqual(gui.truncate_end('abc', 0, measure), '')
+
+        long_path = r'C:\Users\Developer\Documents\SwitchBackups\VeryLongFolderName\AnotherNestedDirectory\MyGame_v1.0.ipa'
+        self.assertEqual(gui.truncate_middle('short.ipa', 200, measure), 'short.ipa')
+        t_mid = gui.truncate_middle(long_path, 200, measure)
+        self.assertIn('…', t_mid)
+        self.assertTrue(t_mid.startswith('C:\\'))
+        self.assertTrue(t_mid.endswith('.ipa'))
+        self.assertLessEqual(measure(t_mid), 200)
+        multi = gui.truncate_middle(long_path + '\n' + long_path + '-data', 200, measure)
+        self.assertEqual(len(multi.splitlines()), 2)
+        for line in multi.splitlines():
+            self.assertLessEqual(measure(line), 200)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_responsive_layout_640x480_and_dpi_scaling(self):
+        gui, app = self._make_gui_app()
+        app.deiconify()
+        app.geometry('640x480')
+        deep = self.root / ('a' * 40) / ('b' * 40) / ('c' * 40) / ('d' * 40)
+        deep.mkdir(parents=True)
+        game_file = deep / 'VeryLongGameTitle [010015100B514000].nsp'
+        game_file.write_bytes(b'game')
+        keys_file = deep / 'prod.keys'
+        keys_file.write_text('key=0\n')
+        mods_dir = deep / 'mods'
+        (mods_dir / 'HDTexturePackAnd60FPSPatch' / 'romfs').mkdir(parents=True)
+        out_path = deep / 'SuperLongOutputPackageName_iOS_Release.ipa'
+        self.assertGreaterEqual(len(str(out_path)), 180)
+
+        app.files = [str(game_file)]
+        app.keys = str(keys_file)
+        app.out = str(out_path)
+        app.mods_var.set(str(mods_dir))
+        app._toggle_adv()
+        app._refresh()
+
+        gui.set_responsive_text(app.res_path, str(out_path))
+        gui.set_responsive_text(app.res_hint, 'Sign and install it with Sideloadly.')
+        app.result.pack(fill='x', pady=(14, 0))
+
+        gui.set_responsive_text(app.cap_path, str(deep / 'SuperLongGameName-capture.ipa'))
+        gui.set_responsive_text(
+            app.cap_hint,
+            f'1) Sideload the capture IPA and run.\n2) Copy "On My iPhone > Game > gl_capture" to {deep}.\n3) Build again.',
+        )
+        app.cap_card.pack(fill='x', pady=(14, 0))
+        app._fit_all()
+        for _ in range(5):
+            app.update()
+            time.sleep(.01)
+
+        # Output row: out_lbl truncated, Change / Reset / Advanced options inside card
+        out_frame = app.out_lbl.master
+        self.assertIn('…', app.out_lbl.cget('text'))
+        for ctrl in (app.out_lbl, app.out_link, app.out_reset, app.adv_link):
+            self.assertGreater(ctrl.winfo_width(), 0)
+            self.assertLessEqual(ctrl.winfo_rootx() + ctrl.winfo_width(), out_frame.winfo_rootx() + out_frame.winfo_width() + 2)
+
+        # prod.keys checkmark visible inside card
+        self.assertIsNotNone(app.key_check)
+        key_body = app.key_check.master
+        self.assertIn('…', app.key_lbl.cget('text'))
+        self.assertLessEqual(app.key_check.winfo_rootx() + app.key_check.winfo_width(), key_body.winfo_rootx() + key_body.winfo_width() + 2)
+
+        # Result & capture cards: Ghost buttons visible inside card bounds
+        for btn in (app.res_btn, app.cap_btn):
+            body = btn.master
+            self.assertGreater(btn.winfo_width(), 0)
+            self.assertLessEqual(btn.winfo_rootx() + btn.winfo_width(), body.winfo_rootx() + body.winfo_width() + 2)
+
+        # Choice tiles wrap within tile body width (not hardcoded 290)
+        for tile in (*app.tiles, *app.iml_tiles):
+            wl = int(tile.sub_lbl.cget('wraplength'))
+            self.assertGreater(wl, 0)
+            self.assertLessEqual(wl, tile.body.winfo_width())
+
+        # mods_lbl has dynamic wraplength within advanced panel
+        mods_wl = int(app.mods_lbl.cget('wraplength'))
+        self.assertGreater(mods_wl, 0)
+        self.assertLessEqual(mods_wl, app.adv.winfo_width())
+
+        # DPI scaling (125% and 150%): Ghost, pill, and BuildButton text never clip or collide
+        for scale in (1.6667, 2.0):
+            app.tk.call('tk', 'scaling', scale)
+            g = gui.Ghost(app.c2.body, 'Show capture IPA in folder', lambda: None)
+            self.assertGreaterEqual(int(g['width']), g._font.measure(g.text) + 20)
+            self.assertGreaterEqual(int(g['height']), g._font.metrics('linespace') + 10)
+            g.destroy()
+
+            app._pill('3 tools missing', gui.BAD)
+            self.assertGreaterEqual(int(app.pill['width']), app._pill_font.measure('3 tools missing') + 30)
+            self.assertGreaterEqual(int(app.pill['height']), app._pill_font.metrics('linespace') + 10)
+
+            app.btn.set('running', 'Rewriting game code  ·  translating very long shader pipeline stage name      2/5', 0.67)
+            app.update()
+            lbl_bbox = app.btn.bbox('label')
+            pct_bbox = app.btn.bbox('pct')
+            self.assertIsNotNone(lbl_bbox)
+            self.assertIsNotNone(pct_bbox)
+            self.assertLess(lbl_bbox[2], pct_bbox[0], f'BuildButton label collided with pct at scale {scale}')
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_secondary_dialogs_scrollbars_empty_state_and_escape(self):
+        gui, app = self._make_gui_app()
+
+        # _cache: scrollbar, empty state when no cache groups exist, and Escape closes dialog
+        with mock.patch.object(gui.library, 'cache_groups', return_value=[]):
+            win = app._cache()
+            deadline = time.monotonic() + 5
+            listbox = next(w for w in win.winfo_children() if w.winfo_class() == 'Listbox')
+            scrollbars = [w for w in win.winfo_children() if w.winfo_class() == 'TScrollbar']
+            self.assertEqual(len(scrollbars), 1)
+            empty_lbls = [w for w in listbox.winfo_children() if w.winfo_class() == 'Label']
+            self.assertEqual(len(empty_lbls), 1)
+            while not empty_lbls[0].winfo_ismapped() and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertTrue(empty_lbls[0].winfo_ismapped())
+            self.assertIn('No cached', empty_lbls[0].cget('text'))
+            self.assertEqual(win.cget('bg'), gui.BG)
+            self.assertEqual(win.minsize(), (480, 320))
+            self.assertTrue(win.bind('<Escape>'))
+            win.focus_force()
+            app.update()
+            win.event_generate('<Escape>')
+            app.update()
+            self.assertFalse(win.winfo_exists())
+
+        # _catalog: themed bg, explicit geometry/minsize, vertical scrollbar, and Escape closes dialog
+        tid = '010015100B514000'
+        sample = self.root / f'Game [{tid}].nsp'
+        sample.write_bytes(b'game')
+        app.files = [str(sample)]
+        cat_path = gui.REPO / 'dm/games' / tid / 'achievements.tsv'
+        if not cat_path.is_file():
+            # Fall back to any bundled catalog if that title ID is absent
+            cat_path = next((gui.REPO / 'dm/games').glob('*/achievements.tsv'))
+            tid = cat_path.parent.name
+            sample = self.root / f'Game [{tid}].nsp'
+            sample.write_bytes(b'game')
+            app.files = [str(sample)]
+        cwin = app._catalog()
+        self.assertIsNotNone(cwin)
+        app.update()
+        self.assertEqual(cwin.cget('bg'), gui.BG)
+        self.assertEqual(cwin.minsize(), (420, 300))
+        self.assertTrue(cwin.bind('<Escape>'))
+        all_desc = []
+        def walk(w):
+            for c in w.winfo_children():
+                all_desc.append(c)
+                walk(c)
+        walk(cwin)
+        self.assertTrue(any(w.winfo_class() == 'Text' for w in all_desc))
+        self.assertTrue(any(w.winfo_class() == 'TScrollbar' for w in all_desc))
+        cwin.focus_force()
+        app.update()
+        cwin.event_generate('<Escape>')
+        app.update()
+        self.assertFalse(cwin.winfo_exists())
+
+
 class PersistentToolchainAndUpdater(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

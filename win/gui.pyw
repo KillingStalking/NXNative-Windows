@@ -638,6 +638,97 @@ def bind_wrap(container, label, pad=0, min_width=120):
     return _update
 
 
+def truncate_end(text, max_px, measure, ellipsis='…'):
+    """Truncate text with a trailing ellipsis so measure(result) <= max_px."""
+    if not text or max_px <= 0:
+        return ''
+    if measure(text) <= max_px:
+        return text
+    if measure(ellipsis) > max_px:
+        return ''
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(text[:mid].rstrip() + ellipsis) <= max_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ellipsis
+
+
+def truncate_middle(text, max_px, measure, ellipsis='…'):
+    """Truncate each line of text with a middle ellipsis so measure(line) <= max_px."""
+    if not text or max_px <= 0:
+        return ''
+    if '\n' in text:
+        return '\n'.join(truncate_middle(line, max_px, measure, ellipsis) for line in text.split('\n'))
+    if measure(text) <= max_px:
+        return text
+    if measure(ellipsis) > max_px:
+        return ''
+    lo, hi = 0, len(text) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        head_n = mid // 2
+        tail_n = mid - head_n
+        candidate = (text[:head_n] if head_n else '') + ellipsis + (text[-tail_n:] if tail_n else '')
+        if measure(candidate) <= max_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo <= 0:
+        return ellipsis
+    head_n = lo // 2
+    tail_n = lo - head_n
+    return (text[:head_n] if head_n else '') + ellipsis + (text[-tail_n:] if tail_n else '')
+
+
+def bind_responsive_text(label, mode='wrap', min_width=120, pad=4, container=None):
+    """Keep a tk.Label inside its container via guarded wraplength or middle-ellipsis truncation."""
+    label._resp_mode = mode
+    label._resp_min = min_width
+    label._resp_pad = pad
+    label._full_text = label.cget('text')
+    label._last_wrap = None
+    if mode == 'middle':
+        label.configure(width=1)
+        label._measure_font = tkfont.Font(root=label, font=label.cget('font'))
+
+    def _apply(width):
+        if not label.winfo_exists() or width <= 1:
+            return
+        if mode == 'wrap':
+            avail = max(min_width, width - pad)
+            if label._last_wrap is None or abs(avail - label._last_wrap) >= 2:
+                label._last_wrap = avail
+                label.configure(wraplength=avail)
+        else:
+            avail = max(0, width - pad)
+            rendered = truncate_middle(label._full_text, avail, label._measure_font.measure)
+            if rendered != label.cget('text'):
+                label.configure(text=rendered)
+
+    label._resp_apply = _apply
+    target = container or label
+    target.bind('<Configure>', lambda e: _apply(e.width) if e.widget is target else None, add='+')
+    return label
+
+
+def set_responsive_text(label, text, **kw):
+    """Update full text on a responsive label and re-render for its current allocated width."""
+    label._full_text = text
+    if kw:
+        label.configure(**kw)
+    if getattr(label, '_resp_mode', None) == 'middle':
+        w = label.winfo_width()
+        if w > 1:
+            label._resp_apply(w)
+        else:
+            label.configure(text=text)
+    else:
+        label.configure(text=text)
+
+
 # ---- widgets ----
 class Surface(tk.Canvas):
     """A rounded card: the canvas draws the card, self.body (a Frame) holds the content and sets the card's height"""
@@ -722,9 +813,13 @@ class Link(tk.Label):
 class Ghost(tk.Canvas):
     """A small rounded outline button"""
     def __init__(self, master, text, command, bg=CARD, height=None):
-        self._font = (FONT, 9, 'bold')
-        tw, lh = measure_text(master, text, self._font)
-        w, h = ghost_size(tw, lh, min_height=32 if height is None else height)
+        self._font = tkfont.Font(root=master, font=(FONT, 9, 'bold'))
+        tw = self._font.measure(text)
+        lh = self._font.metrics('linespace')
+        min_h = 32 if height is None else height
+        w_base, h_base = ghost_size(tw, lh, min_height=min_h)
+        w = max(w_base, tw + max(32, int(round(lh * 1.8))))
+        h = max(h_base, lh + max(12, int(round(lh * 0.75))))
         super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
         self.text, self.command, self.hover, self.focused, self.enabled = text, command, False, False, True
         self.bind('<Enter>', lambda e: self.enabled and self._h(True))
@@ -781,8 +876,9 @@ class Choice(Surface):
         t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
         self._title_lbl = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w', justify='left'); self._title_lbl.pack(fill='x')
         self._sub_lbl = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self._sub_lbl.pack(fill='x')
-        bind_wrap(t, self._title_lbl, min_width=100)
-        bind_wrap(t, self._sub_lbl, min_width=100)
+        self.title_lbl, self.sub_lbl = self._title_lbl, self._sub_lbl
+        bind_responsive_text(self._title_lbl, mode='wrap', min_width=100, pad=2, container=t)
+        bind_responsive_text(self._sub_lbl, mode='wrap', min_width=100, pad=2, container=t)
         self._click_widgets = (self, b, self.mark, t, self._title_lbl, self._sub_lbl)
         for w in self._click_widgets:
             w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.enabled and self.command())
@@ -831,11 +927,13 @@ class BuildButton(tk.Canvas):
     PAD = 5
     H = 62
     def __init__(self, master, command):
-        lh = max(font_linespace(master, (FONT_D, 13, 'bold')),
-                 font_linespace(master, (FONT_D, 12, 'bold')),
-                 font_linespace(master, (FONT, 11, 'bold')))
+        self._dis_font = tkfont.Font(root=master, font=(FONT, 11, 'bold'))
+        self._run_font = tkfont.Font(root=master, font=(FONT, 10, 'bold'))
+        self._pct_font = tkfont.Font(root=master, font=(FONT_D, 12, 'bold'))
+        self._ready_font = tkfont.Font(root=master, font=(FONT_D, 13, 'bold'))
+        lh = max(f.metrics('linespace') for f in (self._dis_font, self._run_font, self._pct_font, self._ready_font))
         self.H = build_button_height(lh, min_height=BuildButton.H)
-        lw, _ = measure_text(master, 'Build IPA', (FONT_D, 13, 'bold'))
+        lw = self._ready_font.measure('Build IPA')
         super().__init__(master, width=max(220, int(math.ceil(lw)) + self.H + 16), height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
         self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
         self._pulse, self._pulse_id = 0.0, None
@@ -905,31 +1003,44 @@ class BuildButton(tk.Canvas):
         inner_w = w - 2 * pad
         h = self.H - 2 * pad
         x0, y0, x1, y1 = pad, pad, w - pad, self.H - pad
+        dis_f = getattr(self, '_dis_font', None)
+        run_f = getattr(self, '_run_font', None)
+        pct_f = getattr(self, '_pct_font', None)
+        ready_f = getattr(self, '_ready_font', None)
         if self.state == 'disabled':
             rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
+            shown = truncate_end(self.label, max(0, inner_w - 48), dis_f.measure) if dis_f else self.label
+            self.create_text(w // 2, self.H // 2, text=shown, fill=FAINT, font=dis_f or (FONT, 11, 'bold'), tags='label')
         elif self.state == 'blocked':
-            rounded(self, 1, 3, w - 1, 3 + h, h // 2, fill=ERR_BG_HI if self.hover else ERR_BG, outline=BAD, width=1.5)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill=TEXT, font=(FONT_D, 11, 'bold'))
+            rounded(self, x0, y0, x1, y1, h // 2, fill=ERR_BG_HI if self.hover else ERR_BG, outline=BAD, width=1.5)
+            shown = truncate_end(self.label, max(0, inner_w - 48), dis_f.measure) if dis_f else self.label
+            self.create_text(w // 2, self.H // 2, text=shown, fill=TEXT, font=dis_f or (FONT_D, 11, 'bold'), tags='label')
         elif self.state == 'indeterminate':
-            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
-            bar_w = max(h, int(w * 0.28))
+            rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
+            bar_w = max(h, int(inner_w * 0.28))
             t = 0.5 - 0.5 * math.cos(self._pulse * 2 * math.pi)
-            x1 = t * max(0, w - bar_w)
-            rounded(self, x1, 3, x1 + bar_w, 3 + h, h // 2, fill=PINK_LO, outline='')
-            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
-            self.create_text(w - 24, self.H // 2, text='…', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
+            bx = x0 + t * max(0, inner_w - bar_w)
+            rounded(self, bx, y0, bx + bar_w, y1, h // 2, fill=PINK_LO, outline='')
+            shown = truncate_end(self.label, max(0, inner_w - 80), run_f.measure) if run_f else self.label
+            self.create_text(x0 + 24, self.H // 2, text=shown, anchor='w', fill='#ffffff', font=run_f or (FONT, 10, 'bold'), tags='label')
+            self.create_text(x1 - 24, self.H // 2, text='…', anchor='e', fill='#ffffff', font=pct_f or (FONT_D, 12, 'bold'), tags='pct')
         elif self.state == 'running':
             rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
             if self.frac > 0: self._pill(w, max(h, inner_w * self.frac), GRAD)
             pct = f'{int(self.frac * 100)}%'
-            pct_w, _ = measure_text(self, '100%', (FONT_D, 12, 'bold'))
-            lbl_max = max(60, inner_w - 56 - int(math.ceil(pct_w)))
-            self.create_text(x0 + 24, self.H // 2, text=self.label, anchor='w', width=lbl_max, fill='#ffffff', font=(FONT, 10, 'bold'))
-            self.create_text(x1 - 24, self.H // 2, text=pct, anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
+            if run_f and pct_f:
+                pct_w = pct_f.measure(pct)
+                avail = max(0, inner_w - 48 - pct_w - 16)
+                shown = truncate_end(self.label, avail, run_f.measure)
+                self.create_text(x0 + 24, self.H // 2, text=shown, anchor='w', fill='#ffffff', font=run_f, tags='label')
+                self.create_text(x1 - 24, self.H // 2, text=pct, anchor='e', fill='#ffffff', font=pct_f, tags='pct')
+            else:
+                self.create_text(x0 + 24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'), tags='label')
+                self.create_text(x1 - 24, self.H // 2, text=pct, anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'), tags='pct')
         else:
             self._pill(w, inner_w, GRAD_HI if self.hover else GRAD)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
+            shown = truncate_end(self.label, max(0, inner_w - 48), ready_f.measure) if ready_f else self.label
+            self.create_text(w // 2, self.H // 2, text=shown, fill='#ffffff', font=ready_f or (FONT_D, 13, 'bold'), tags='label')
         if self.focused:
             rounded(self, 2, 2, w - 2, self.H - 2, (self.H - 4) // 2, fill='', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
 
@@ -1075,7 +1186,8 @@ class App(tk.Tk):
         logo = tk.Canvas(hdr, width=logo_w, height=logo_h, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
         rounded(logo, 1, 1, logo_w - 1, logo_h - 1, min(12, logo_h // 3), fill=PINK_DEEP, outline=PINK, width=1)   # a flat monogram tile
         logo.create_text(logo_w // 2, logo_h // 2, text='NX', fill=PINK, font=logo_font)
-        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right', anchor='n', pady=(4, 0))
+        self._pill_font = tkfont.Font(root=hdr, font=(FONT, 9))
+        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right', anchor='n', pady=(4, 0), padx=(12, 0))
         self._pill_focused, self._pill_state = False, ('Checking tools…', FAINT)
         self.pill.bind('<Button-1>', lambda e: self._open_doctor())
         self.pill.bind('<FocusIn>', lambda e: self._set_pill_focus(True))
@@ -1132,9 +1244,10 @@ class App(tk.Tk):
         # 2. prod.keys
         self.c2 = Surface(wrap); self.c2.pack(fill='x', pady=(0, 12))
         top = tk.Frame(self.c2.body, bg=CARD); top.pack(fill='x')
-        self._step(top, '2', 'prod.keys', 'The keys dumped from your own Switch')
         self.keys_btn = Ghost(top, 'Browse', self._pick_keys); self.keys_btn.pack(side='right')
+        self._step(top, '2', 'prod.keys', 'The keys dumped from your own Switch')
         self.key_row = tk.Frame(self.c2.body, bg=CARD); self.key_row.pack(fill='x', pady=(14, 0))
+        self.key_check = self.key_lbl = None
 
         # 3. package: one IPA, or a small app IPA plus a separate RomFS.img
         self.c3 = Surface(wrap); self.c3.pack(fill='x', pady=(0, 12))
@@ -1155,14 +1268,15 @@ class App(tk.Tk):
                           Choice(tiles2, 'Off', 'Standard memory limit. Use this for signers that refuse or strip extra memory.', lambda: self._set_iml(False))]
         self.iml_tiles[0].grid(row=0, column=0, sticky='nsew', padx=(0, 6)); self.iml_tiles[1].grid(row=0, column=1, sticky='nsew', padx=(6, 0))
         out = tk.Frame(self.c3.body, bg=CARD); out.pack(fill='x', pady=(12, 0))
-        self.adv_link = Link(out, 'Advanced options ▸', self._toggle_adv, color=MUTED); self.adv_link.pack(side='right')
-        self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.out_lbl.pack(side='left')
-        self.out_link = Link(out, 'Change', self._pick_out); self.out_link.pack(side='left', padx=8)
-        self.out_reset = Link(out, 'Reset', self._reset_out, color=MUTED)
-        def _out_pad():
-            extra = self.out_reset.winfo_reqwidth() + 8 if self.out_reset.winfo_ismapped() else 0
-            return self.out_link.winfo_reqwidth() + extra + 28
-        self._sync_out_wrap = bind_wrap(out, self.out_lbl, pad=_out_pad, min_width=120)
+        out.columnconfigure(0, weight=1)
+        self.out_lbl = tk.Label(out, text='', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w')
+        bind_responsive_text(self.out_lbl, mode='middle', min_width=80, pad=6)
+        self.out_lbl.grid(row=0, column=0, sticky='ew', padx=(0, 6))
+        out_acts = tk.Frame(out, bg=CARD)
+        out_acts.grid(row=0, column=1, sticky='e')
+        self.out_link = Link(out_acts, 'Change', self._pick_out); self.out_link.pack(side='left', padx=(0, 4))
+        self.out_reset = Link(out_acts, 'Reset', self._reset_out, color=MUTED)
+        self._sync_out_wrap = lambda: None
 
         # 4. customize & features: app identity, gameplay features, and collapsible developer options
         self.c4 = Surface(wrap); self.c4.pack(fill='x', pady=(0, 16))
@@ -1192,27 +1306,28 @@ class App(tk.Tk):
         tk.Label(rb, text='✓', bg=RES_BG, fg=OK, font=(FONT_D, 18, 'bold')).pack(side='left', anchor='n', padx=(0, 12))
         rbtns = tk.Frame(rb, bg=RES_BG); rbtns.pack(side='right', anchor='n', padx=(10, 0))
         self.res_open_btn = Ghost(rbtns, 'Show in folder', self._open_out, bg=RES_BG); self.res_open_btn.pack(anchor='e')
+        self.res_btn = self.res_open_btn
         self.res_romfs_btn = Ghost(rbtns, 'Open RomFS folder', self._open_romfs, bg=RES_BG)
         rt = tk.Frame(rb, bg=RES_BG); rt.pack(side='left', fill='x', expand=True)
         tk.Label(rt, text='Your IPA is ready', bg=RES_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
+        self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.res_path.pack(fill='x')
         self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x', pady=(4, 0))
         self.res_mods = tk.Label(rt, text='', bg=RES_BG, fg=WARN, font=(FONT, 9), anchor='w', justify='left', wraplength=480)
-        bind_wrap(rt, self.res_path)
-        bind_wrap(rt, self.res_hint)
-        bind_wrap(rt, self.res_mods)
+        bind_responsive_text(self.res_path, mode='middle', min_width=120, pad=6)
+        bind_responsive_text(self.res_hint, mode='wrap', min_width=120, pad=6, container=rt)
+        bind_responsive_text(self.res_mods, mode='wrap', min_width=120, pad=6, container=rt)
 
         # capture IPA result (runtime-compiled shaders)
         self.cap_card = Surface(wrap, fill=CAP_BG, outline=PINK)
         cb = self.cap_card.body; cb.configure(bg=CAP_BG)
         tk.Label(cb, text='◈', bg=CAP_BG, fg=PINK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
-        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG).pack(side='right', padx=(10, 0))
+        self.cap_btn = Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg=CAP_BG); self.cap_btn.pack(side='right', padx=(10, 0))
         ct = tk.Frame(cb, bg=CAP_BG); ct.pack(side='left', fill='x', expand=True)
         tk.Label(ct, text='Capture IPA ready — shader capture needed', bg=CAP_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.cap_path = tk.Label(ct, text='', bg=CAP_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
+        self.cap_path = tk.Label(ct, text='', bg=CAP_BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.cap_path.pack(fill='x')
         self.cap_hint = tk.Label(ct, text='', bg=CAP_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.cap_hint.pack(fill='x')
-        bind_wrap(ct, self.cap_path)
-        bind_wrap(ct, self.cap_hint)
+        bind_responsive_text(self.cap_path, mode='middle', min_width=120, pad=6)
+        bind_responsive_text(self.cap_hint, mode='wrap', min_width=120, pad=6, container=ct)
 
         # inline failure diagnostics & recovery card
         self.err_card = Surface(wrap, fill=ERR_BG, outline=ERR_OUTLINE)
@@ -1271,9 +1386,16 @@ class App(tk.Tk):
     def _pill(self, text, color):
         self._pill_state = (text, color)
         c = self.pill
-        font = (FONT, 9)
-        tw, lh = measure_text(c, text, font)
-        w, h, dot_d, text_x = pill_size(tw, lh)
+        f = self._pill_font
+        tw = f.measure(text)
+        lh = f.metrics('linespace')
+        w_base, h_base, dot_d, text_x = pill_size(tw, lh)
+        dot = max(dot_d, int(round(lh * 0.5)))
+        pad_l = max(14, int(round(lh * 0.85)))
+        gap = max(8, int(round(lh * 0.5)))
+        pad_r = max(16, int(round(lh * 0.95)))
+        w = max(w_base, pad_l + dot + gap + tw + pad_r)
+        h = max(h_base, lh + max(12, int(round(lh * 0.75))))
         if int(float(c['width'])) != w or int(float(c['height'])) != h:
             c.configure(width=w, height=h)
         c.delete('all')
@@ -1281,10 +1403,9 @@ class App(tk.Tk):
             rounded(c, 2, 2, w - 2, h - 2, (h - 4) // 2, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
         else:
             rounded(c, 1, 1, w - 1, h - 1, (h - 2) // 2, fill=CARD, outline=BORDER)
-        cy = h // 2
-        r = dot_d // 2
-        c.create_oval(14, cy - r, 14 + dot_d, cy - r + dot_d, fill=color, outline='')
-        c.create_text(text_x, cy, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=font)
+        cy = h / 2
+        c.create_oval(pad_l, cy - dot / 2, pad_l + dot, cy + dot / 2, fill=color, outline='')
+        c.create_text(max(text_x, pad_l + dot + gap), cy, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=f)
 
     def _set_drop_focus(self, focused):
         self._drop_focused = focused
@@ -1377,7 +1498,7 @@ class App(tk.Tk):
 
         self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
-        bind_wrap(parent, self.mods_lbl)
+        bind_responsive_text(self.mods_lbl, mode='wrap', min_width=160, pad=4, container=parent)
         self.mods_var.trace_add('write', lambda *_args: self._update_mods_summary())
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
@@ -1946,28 +2067,29 @@ class App(tk.Tk):
                 x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=DISABLED_FG if self._is_busy() else FAINT))
                 self._remove_btns.append(x)
                 tk.Label(rb, text=size_txt, bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
-                name = p.name if len(p.name) < 62 else p.name[:58] + '…'
-                name_lbl = tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left')
+                name_lbl = tk.Label(rb, text=p.name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w')
+                bind_responsive_text(name_lbl, mode='middle', min_width=80, pad=4)
                 name_lbl.pack(side='left', padx=12, fill='x', expand=True)
-                bind_wrap(name_lbl, name_lbl, pad=4, min_width=100)
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
         rb = r.body; rb.configure(bg=FIELD)
         needs_keys = library.requires_keys(self.files)
+        self.key_check = self.key_lbl = None
         if self.keys:
             Badge(rb, 'KEY', bg=FIELD, size=32).pack(side='left')
-            tk.Label(rb, text='✓', bg=FIELD, fg=OK, font=(FONT, 11, 'bold')).pack(side='right', padx=4)
-            key_lbl = tk.Label(rb, text=self.keys, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left')
-            key_lbl.pack(side='left', padx=12, fill='x', expand=True)
-            bind_wrap(key_lbl, key_lbl, pad=4, min_width=100)
+            self.key_check = tk.Label(rb, text='✓', bg=FIELD, fg=OK, font=(FONT, 11, 'bold')); self.key_check.pack(side='right', padx=4)
+            self.key_lbl = tk.Label(rb, text=self.keys, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w')
+            bind_responsive_text(self.key_lbl, mode='middle', min_width=80, pad=4)
+            self.key_lbl.pack(side='left', padx=12, fill='x', expand=True)
         elif self.files and not needs_keys:
             Badge(rb, 'KEY', bg=FIELD, size=32, fill=FIELD_HI, fg=OK).pack(side='left')
-            tk.Label(rb, text='Optional for this input (not required)', bg=FIELD, fg=OK, font=(FONT, 10), anchor='w').pack(side='left', padx=12)
+            self.key_lbl = tk.Label(rb, text='Optional for this input (not required)', bg=FIELD, fg=OK, font=(FONT, 10), anchor='w')
+            self.key_lbl.pack(side='left', padx=12)
         else:
             Badge(rb, 'KEY', bg=FIELD, size=32, fill=FIELD_HI, fg=FAINT).pack(side='left')
-            key_lbl = tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w', justify='left')
-            key_lbl.pack(side='left', padx=12, fill='x', expand=True)
-            bind_wrap(key_lbl, key_lbl, pad=4, min_width=100)
+            self.key_lbl = tk.Label(rb, text='No prod.keys selected yet', bg=FIELD, fg=FAINT, font=(FONT, 10), anchor='w', justify='left')
+            self.key_lbl.pack(side='left', padx=12, fill='x', expand=True)
+            bind_wrap(self.key_lbl, self.key_lbl, pad=4, min_width=100)
         for i, tl in enumerate(self.tiles): tl.select(i == int(self.split))
         for i, tl in enumerate(self.iml_tiles): tl.select(i == int(not self.iml))
         if hasattr(self, 'delete_extracted_chk'):
@@ -1978,9 +2100,9 @@ class App(tk.Tk):
             else:
                 self.delete_extracted_chk.configure(state='normal', fg=TEXT)
                 self.delete_extracted_hint.configure(text='Removes <TitleID>_build/extract/ after the IPA finishes (--no-keep-extracted).')
-        if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
-        elif self.split: self.out_lbl.configure(text='IPA beside your game files; RomFS.img in <TitleID>_build'); self.out_reset.pack_forget()
-        else: self.out_lbl.configure(text='The IPA is saved next to your game files'); self.out_reset.pack_forget()
+        if self.out: set_responsive_text(self.out_lbl, f'Saves to  {self.out}'); self.out_reset.pack(side='left')
+        elif self.split: set_responsive_text(self.out_lbl, 'IPA beside your game files; RomFS.img in <TitleID>_build'); self.out_reset.pack_forget()
+        else: set_responsive_text(self.out_lbl, 'The IPA is saved next to your game files'); self.out_reset.pack_forget()
         self._sync_out_wrap()
         self._update_mods_summary()
         self._refresh_compat()
@@ -3029,23 +3151,34 @@ class App(tk.Tk):
         set_tab(tab, focus_target='table')
         return win
 
+    def _dialog(self, title, geometry, minsize=None, on_close=None):
+        """Create a themed, accessible secondary dialog with dark title bar, sizing, and Escape dismissal."""
+        return AccessibleDialog(self, title=title, geometry=geometry, minsize=minsize, bg=BG, on_close=on_close)
+
     def _cache(self):
-        win = AccessibleDialog(self, title='Build cache', geometry='660x440', bg=BG)
+        win = self._dialog('Build cache', '660x440', minsize=(480, 320))
         self._cache_win = win
-        tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(2, weight=1)
+        tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold'), anchor='w').grid(
+            row=0, column=0, columnspan=2, sticky='w', padx=18, pady=(18, 4))
         cache_sub = tk.Label(win, text='Compiler caches, extracted files, converted NSPs, and staged copies. Original games, saves, tools, and IPAs stay in place.',
                              bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left')
-        cache_sub.pack(fill='x', padx=18, pady=6)
-        bind_wrap(win, cache_sub, pad=36)
-        list_f = tk.Frame(win, bg=BG)
-        choices = tk.Listbox(list_f, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
+        cache_sub.grid(row=1, column=0, columnspan=2, sticky='ew', padx=18, pady=6)
+        bind_responsive_text(cache_sub, mode='wrap', min_width=220, pad=36, container=win)
+        choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
                              relief='flat', **focus_style(BORDER))
-        sb = ttk.Scrollbar(list_f, orient='vertical', command=choices.yview, style='Dark.Vertical.TScrollbar')
+        sb = ttk.Scrollbar(win, orient='vertical', command=choices.yview, style='Dark.Vertical.TScrollbar')
         choices.configure(yscrollcommand=sb.set)
-        sb.pack(side='right', fill='y')
-        choices.pack(side='left', fill='both', expand=True)
+        choices.grid(row=2, column=0, sticky='nsew', padx=(18, 0), pady=10)
+        sb.grid(row=2, column=1, sticky='ns', padx=(0, 18), pady=10)
+        empty_lbl = tk.Label(choices, text='No cached compiler files found.\nBuild a game first to populate the cache.',
+                             bg=CARD, fg=MUTED, font=(FONT, 10), justify='center')
+        bind_responsive_text(empty_lbl, mode='wrap', min_width=160, pad=24, container=choices)
         info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left')
+        info.grid(row=3, column=0, columnspan=2, sticky='ew', padx=18)
+        bind_wrap(win, info, pad=36)
         groups = []
         busy = False
         def selected_indices(): return [i for i in choices.curselection() if i < len(groups)]
@@ -3061,10 +3194,15 @@ class App(tk.Tk):
             if busy: return
             total_mb = sum(size_mb for _, size_mb in groups)
             info.configure(text=f'{total_mb:,.1f} MB total    ·    {selected_mb():,.1f} MB selected')
+            if groups:
+                empty_lbl.place_forget()
+            else:
+                empty_lbl.place(relx=0.5, rely=0.5, anchor='center')
         def populate():
             nonlocal busy
             if busy: return
             busy = True
+            empty_lbl.place_forget()
             sync_cache()
             choices.delete(0, 'end'); groups.clear()
             info.configure(text='Scanning build cache…')
@@ -3099,6 +3237,7 @@ class App(tk.Tk):
                 messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
             if files and messagebox.askyesno('Clear cache', f'Remove {selected_mb():,.1f} MB of build artifacts? Original game files and IPAs stay in place, but future builds may take longer.', parent=win):
                 busy = True
+                empty_lbl.place_forget()
                 sync_cache()
                 info.configure(text='Clearing selected cache files…')
                 games = list(self.library.games.values())
@@ -3121,10 +3260,7 @@ class App(tk.Tk):
                 clear_btn.set_enabled(not busy and not self._is_busy())
         win.sync_state = sync_cache
         choices.bind('<<ListboxSelect>>', display)
-        clear_btn.pack(side='bottom', anchor='e', padx=18, pady=12)
-        info.pack(side='bottom', fill='x', padx=18)
-        bind_wrap(win, info, pad=36)
-        list_f.pack(fill='both', expand=True, padx=18, pady=10)
+        clear_btn.grid(row=4, column=0, columnspan=2, sticky='e', padx=18, pady=12)
         sync_cache()
         win.set_initial_focus(choices)
         populate()
@@ -3137,8 +3273,8 @@ class App(tk.Tk):
         path = REPO / 'dm/games' / tid / 'achievements.tsv'
         if not re.fullmatch('[0-9A-Fa-f]{16}', tid) or not path.is_file():
             messagebox.showinfo('Achievements', 'No bundled catalog for this selection. Automatic achievement hooks can still run.'); return
-        win = AccessibleDialog(self, title=game['name'] + ' · Achievements', bg=BG)
-        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True)
+        win = self._dialog(game['name'] + ' · Achievements', '640x480', minsize=(420, 300))
+        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=18)
         box = tk.Text(box_f, bg=CARD, fg=TEXT, font=(FONT, 11), wrap='word', relief='flat', bd=0,
                       padx=18, pady=16, takefocus=1, **focus_style(BORDER))
         sb = ttk.Scrollbar(box_f, orient='vertical', command=box.yview, style='Dark.Vertical.TScrollbar')
@@ -4302,8 +4438,8 @@ class App(tk.Tk):
                 self.out_ipa, split=split, iml=iml,
                 romfs_path=self.out_romfs, romfs_size=self.out_romfs_size,
             )
-            self.res_path.configure(text=path_text)
-            self.res_hint.configure(text=hint_text)
+            set_responsive_text(self.res_path, path_text)
+            set_responsive_text(self.res_hint, hint_text)
             if self.out_romfs:
                 self.res_romfs_btn.pack(anchor='e', pady=(6, 0))
             else:
@@ -4324,11 +4460,11 @@ class App(tk.Tk):
             cap_ipa, dev_dir, dst_dir = self.cap_info
             self._refresh()
             self.status.configure(text=f'Capture IPA ready in {int(took) // 60}:{int(took) % 60:02d} — capture shaders on your iPhone, then press Build IPA again', fg=PINK_HI)
-            self.cap_path.configure(text=cap_ipa)
+            set_responsive_text(self.cap_path, cap_ipa)
             if dev_dir and dst_dir:
-                self.cap_hint.configure(text=f'1) Sideload the capture IPA and run to the title screen (~1 min; blank screen is expected).\n2) Copy "{dev_dir}" to {dst_dir}.\n3) Press Build IPA again.')
+                set_responsive_text(self.cap_hint, f'1) Sideload the capture IPA and run to the title screen (~1 min; blank screen is expected).\n2) Copy "{dev_dir}" to {dst_dir}.\n3) Press Build IPA again.')
             else:
-                self.cap_hint.configure(text='Sideload the capture IPA, copy the captured shader folder beside your game files, then press Build IPA again.')
+                set_responsive_text(self.cap_hint, 'Sideload the capture IPA, copy the captured shader folder beside your game files, then press Build IPA again.')
             self.cap_card.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nCapture IPA ready  →  {cap_ipa}\n', 'pink')
             self.after_idle(self._fit_all)
