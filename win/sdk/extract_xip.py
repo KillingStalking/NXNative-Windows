@@ -165,15 +165,15 @@ def materialize(out, links, on_progress=None):
         for rel, target in todo:
             dst = safe_child(out_root, rel)
             if dst is None:
-                print(f'  link {rel} → {target}: unsafe destination, skipped'); resolved += 1; continue
+                print(f'  link {rel} -> {target}: unsafe destination, skipped'); resolved += 1; continue
             src = safe_link_target(out_root, dst, target)
             if src is None:
-                print(f'  link {rel} → {target}: unsafe target, skipped'); resolved += 1; continue
+                print(f'  link {rel} -> {target}: unsafe target, skipped'); resolved += 1; continue
             if dst.exists() or dst.is_symlink(): resolved += 1; continue
             if not src.exists(): left.append((rel, target)); continue
             if src.is_dir():
                 if dst.is_relative_to(src):
-                    print(f'  link {rel} → {target}: recursive target, skipped'); resolved += 1; continue
+                    print(f'  link {rel} -> {target}: recursive target, skipped'); resolved += 1; continue
                 shutil.copytree(src, dst)
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
@@ -184,7 +184,7 @@ def materialize(out, links, on_progress=None):
                     last = now
                     on_progress(resolved, total)
         if len(left) == len(todo):
-            for rel, target in left: print(f'  link {rel} → {target}: target not in the SDK, skipped')
+            for rel, target in left: print(f'  link {rel} -> {target}: target not in the SDK, skipped')
             if on_progress is not None:
                 on_progress(total, total)
             return
