@@ -119,10 +119,10 @@ def checks():
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26,
         f'{sdk} {ver} {build}' if sdk else 'not found',
-        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"',
+        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from https://developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"',
         manual=True,
         label='iPhoneOS SDK 26+ (from Xcode)',
-        gui_how='Download Xcode 26 or 27 (.xip) from developer.apple.com/download/all/ and click "Extract Xcode.xip…".',
+        gui_how='Download Xcode 26 or 27 (.xip) from https://developer.apple.com/download/all/ and click "Extract Xcode.xip…".',
         action_kind='extract_xip', url='https://developer.apple.com/download/all/')
 
     ios_ok = bool(m_ios and ml_ios and rc_ios == 0)
@@ -138,17 +138,17 @@ def checks():
     else:
         metal_detail = ios_info if ios_info != 'not found' else mac_info
     add('Metal compiler', ios_ok and mac_ok, metal_detail,
-        'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"',
+        'Metal Developer Tools for Windows: https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"',
         manual=True,
         label='Metal Developer Tools for Windows',
-        gui_how='Install Metal Developer Tools for Windows from developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows, then click "Re-check".',
+        gui_how='Install Metal Developer Tools for Windows from https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows, then click "Re-check".',
         action_kind='url', url='https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows')
 
     for tool, how, req, lbl, gui_how, url in (
-        ('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True,
+        ('spirv-cross', 'Vulkan SDK for Windows (https://vulkan.lunarg.com) or https://github.com/KhronosGroup/SPIRV-Cross/releases; or set "spirv_cross_dir"', True,
          'SPIRV-Cross (shader compiler)', 'Click "Install missing" to install the Vulkan SDK, or configure a custom path in win/toolchain.json.',
          'https://vulkan.lunarg.com/sdk/home#windows'),
-        ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True,
+        ('zstd', 'https://github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True,
          'Zstandard (zstd)', 'Click "Install missing" to install Zstandard, or configure a custom path in win/toolchain.json.',
          'https://github.com/facebook/zstd/releases'),
         ('glslang', 'Vulkan SDK for Windows; only OpenGL games need it', False,
