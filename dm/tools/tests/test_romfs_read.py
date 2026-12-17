@@ -1,4 +1,5 @@
 """Direct image extraction, bounded archive reads and the build tools' image inputs."""
+import concurrent.futures
 import hashlib
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -78,6 +80,123 @@ class ReadImage(unittest.TestCase):
             (self.src / 'a').write_bytes(b'replaced')
             romfs_image.pack(self.src, self.image)
             self.assertEqual((self.virtual / 'a').read_bytes(), b'replaced')
+
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
+    def test_threaded_scan_reads_with_zero_open_dup_close(self):
+        many_src = self.root / 'many'
+        many_src.mkdir()
+        expected = {}
+        for i in range(64):
+            name = f'entry_{i:03d}.bin'
+            payload = (f'payload-{i:03d}-'.encode() * 128)[:1024]
+            (many_src / name).write_bytes(payload)
+            expected[name] = payload
+        many_img = self.root / 'many.img'
+        romfs_image.pack(many_src, many_img)
+
+        def read_entry(name):
+            path = many_img / name
+            with romfs.open(path, 'rb') as f:
+                buffered = f.read()
+            with romfs.open(path, 'rb', buffering=0) as raw:
+                buf = bytearray(len(buffered))
+                n = raw.readinto(buf)
+            self.assertEqual(n, len(buffered))
+            self.assertEqual(bytes(buf), buffered)
+            return name, buffered
+
+        with romfs.reuse_descriptors([many_img]):
+            with patch.object(romfs._os, 'open', wraps=romfs._os.open) as open_spy, \
+                 patch.object(romfs._os, 'dup', wraps=romfs._os.dup) as dup_spy, \
+                 patch.object(romfs._os, 'close', wraps=romfs._os.close) as close_spy, \
+                 concurrent.futures.ThreadPoolExecutor(8) as pool:
+                results = dict(pool.map(read_entry, sorted(expected)))
+            self.assertEqual(results, expected)
+            self.assertEqual(open_spy.call_count, 0)
+            self.assertEqual(dup_spy.call_count, 0)
+            self.assertEqual(close_spy.call_count, 0)
+        self.assertNotIn(os.path.abspath(many_img), romfs._descriptor_pool)
+
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
+    def test_lazy_fileno_duplicates_and_isolates_concurrent_mmaps(self):
+        with romfs.reuse_descriptors([self.image]):
+            backing = romfs._descriptor_pool[os.path.abspath(self.image)].fd
+            with patch.object(romfs._os, 'open', wraps=romfs._os.open) as open_spy, \
+                 patch.object(romfs._os, 'dup', wraps=romfs._os.dup) as dup_spy:
+                with romfs.open(self.image / 'a', 'rb') as a, romfs.open(self.image / 'data/archive', 'rb') as b:
+                    self.assertEqual(a.read(3), b'pre')
+                    self.assertEqual(b.read(4), self.data[:4])
+                    self.assertEqual(open_spy.call_count, 0)
+                    self.assertEqual(dup_spy.call_count, 0)
+                    fd_a = a.fileno()
+                    fd_b = b.fileno()
+                    self.assertNotEqual(fd_a, fd_b)
+                    self.assertNotEqual(fd_a, backing)
+                    self.assertNotEqual(fd_b, backing)
+                    self.assertEqual(a.fileno(), fd_a)
+                    self.assertEqual(dup_spy.call_count, 2)
+                    with romfs.mmap.mmap(fd_a, 0, access=romfs.mmap.ACCESS_READ) as ma, \
+                         romfs.mmap.mmap(fd_b, 0, access=romfs.mmap.ACCESS_READ) as mb:
+                        self.assertEqual(ma[:], b'prefix!')
+                        self.assertEqual(mb[:], self.data)
+                        self.assertEqual(ma.find(b'ABC'), -1)
+                with self.assertRaises(OSError): os.fstat(fd_a)
+                with self.assertRaises(OSError): os.fstat(fd_b)
+                self.assertNotIn(fd_a, romfs._fd_ranges)
+                self.assertNotIn(fd_b, romfs._fd_ranges)
+                os.fstat(backing)
+        with self.assertRaises(OSError): os.fstat(backing)
+
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
+    def test_nested_and_overlapping_reuse_scopes_and_open_files_refcount(self):
+        img_key = os.path.abspath(self.image)
+        entered = threading.Event()
+        release_worker = threading.Event()
+        worker_errors = []
+
+        def worker():
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'inner boom'), romfs.reuse_descriptors([self.image]):
+                    entered.set()
+                    release_worker.wait(timeout=5)
+                    self.assertEqual((self.virtual / 'a').read_bytes(), b'prefix!')
+                    raise RuntimeError('inner boom')
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        with romfs.reuse_descriptors([self.image]):
+            backing = romfs._descriptor_pool[img_key].fd
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(entered.wait(timeout=5))
+            with romfs.reuse_descriptors([self.image]):
+                self.assertEqual(romfs._descriptor_pool[img_key].fd, backing)
+                release_worker.set()
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(worker_errors, [])
+                os.fstat(backing)
+            held = romfs.open(self.image / 'a', 'rb')
+        # Outer scope exited, but held file still keeps the backing descriptor alive.
+        try:
+            os.fstat(backing)
+            self.assertEqual(held.read(), b'prefix!')
+        finally:
+            held.close()
+        with self.assertRaises(OSError): os.fstat(backing)
+        self.assertNotIn(img_key, romfs._descriptor_pool)
+
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
+    def test_threaded_replaced_image_reads_new_contents(self):
+        with romfs.reuse_descriptors([self.image]):
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                before = list(pool.map(lambda _: (self.virtual / 'a').read_bytes(), range(8)))
+            self.assertEqual(before, [b'prefix!'] * 8)
+            (self.src / 'a').write_bytes(b'replaced-mt')
+            romfs_image.pack(self.src, self.image)
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                after = list(pool.map(lambda _: (self.virtual / 'a').read_bytes(), range(8)))
+            self.assertEqual(after, [b'replaced-mt'] * 8)
 
     def test_scan_entries_answer_from_the_index_the_scan_found(self):
         for parent in (self.image, self.image / 'data'):

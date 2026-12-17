@@ -78,18 +78,12 @@ Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Wi
 
 ## Large games
 
-Choose **App + data folder** in the **Package** section, then rebuild. You get a small IPA and a separate `<GameName>-data` folder.
+Choose **App + data folder** in the **Package** section, then rebuild. You get a small IPA and a separate `romfs.img` file.
 
-1. Sideload the small IPA and launch the app once. The **Game data needed** screen shows the expected folder.
-2. Use **Apple Devices → Files** on Windows to copy the entire data folder into the app’s Documents. You can also copy the folder into the app’s directory under **On My iPhone/iPad** in Files.
-3. Tap **Check again** after the transfer. When the data is found, close the app and reopen it.
-
-<details>
-<summary>Transfer as a ZIP instead</summary>
-
-Create an uncompressed ZIP of the data folder with 7-Zip’s **Store** setting. Transfer it to your device and tap **Import ZIP…** on the **Game data needed** screen. Allow room for both the ZIP and its extracted contents. After the import finishes, close and reopen the app.
-
-</details>
+1. Sideload the small IPA and launch the app. The **Game data needed** screen shows the expected game title, version, and `romfs.img` size.
+2. Provide `romfs.img` using either option:
+   - **Import from Files:** Save `romfs.img` on your device or external storage, tap **Import RomFS image**, and select `romfs.img`. The app validates the file, copies it with a progress bar, and launches automatically when the copy completes.
+   - **Copy from Windows via Apple Devices:** Use **Apple Devices → Files** on Windows to copy `romfs.img` into the app’s Documents folder (or copy it into **On My iPhone/iPad → \<your app\>** in Files), then tap **Check again** or switch back to the app. It detects `romfs.img` and launches in the same session without restarting the app.
 
 ## Shader capture
 

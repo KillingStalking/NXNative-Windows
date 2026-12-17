@@ -24,8 +24,9 @@
 # Usage: rpf6.py <main NSO> <file.rpf> [--extract <dir>] lists (or extracts) the files.
 import os, struct, sys, re
 from itertools import chain
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PureWindowsPath
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from extract_paths import safe_extract_path as _safe_extract_path
 from romfs import open
 from uepak import aes_decrypt
 
@@ -140,23 +141,10 @@ def _validate_entry_name(archive_path, name):
 
 def extract_path(out, rel_path):
     """Resolve rel_path under out, raising ValueError if it is absolute, has a drive prefix, traverses, or escapes out."""
-    if not isinstance(rel_path, str) or not rel_path or '\0' in rel_path or '\\' in rel_path:
-        raise ValueError(f'unsafe extraction path {rel_path!r}')
-    posix, win = PurePosixPath(rel_path), PureWindowsPath(rel_path)
-    if os.path.isabs(rel_path) or posix.is_absolute() or win.is_absolute() or win.drive or win.root:
-        raise ValueError(f'unsafe extraction path {rel_path!r}: absolute path or drive prefix')
-    parts = rel_path.split('/')
-    if any(part in ('', '.', '..') for part in parts):
-        raise ValueError(f'unsafe extraction path {rel_path!r}: invalid path component')
-    out_root = os.path.realpath(out)
-    dest = os.path.realpath(os.path.join(out_root, *parts))
     try:
-        common = os.path.commonpath([out_root, dest])
+        return str(_safe_extract_path(out, rel_path, allow_backslash=False, reject_empty_or_dot_segments=True))
     except ValueError as exc:
-        raise ValueError(f'unsafe extraction path {rel_path!r}: escapes {out_root}') from exc
-    if common != out_root or dest == out_root:
-        raise ValueError(f'unsafe extraction path {rel_path!r}: escapes {out_root}')
-    return dest
+        raise ValueError(f'unsafe extraction path {rel_path!r}') from exc
 
 class Rpf:
     def __init__(self, path, key):

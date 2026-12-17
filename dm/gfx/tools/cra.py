@@ -11,6 +11,7 @@ whose terms cancel, as CRC is affine, so the state can be taken as 0). The key's
 Most files are NARC containers (the DS's format: BTAF offsets, BTNF names, GMIF data), and each member is packed by the kind in its first byte (undo, as nro0+0x1237c80). Inside: FRES, FSHA, BNTX, VFXB, SARC.
 Usage: cra.py <42> <NRO> [<out folder>] lists the files, or writes them out unpacked (a tool for looking; the shader split takes read() and members())."""
 import os, struct, sys, zlib
+from pathlib import Path, PurePosixPath, PureWindowsPath
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from decomp import lz4_block, zstd_mod
 
@@ -351,15 +352,35 @@ def undo(d, _depth=0):
     return d
 
 
+def safe_extract_path(out_dir: Path, entry_name: str) -> Path:
+    """Resolve an archive entry path inside out_dir, rejecting traversal, absolute/drive paths, NULs, and symlinks escaping out_dir."""
+    if '\0' in entry_name:
+        raise Error(f'unsafe CRA entry path: {entry_name!r}')
+    norm = entry_name.replace('\\', '/')
+    if norm.startswith('/') or PureWindowsPath(entry_name).drive or PureWindowsPath(norm).drive:
+        raise Error(f'unsafe CRA entry path: {entry_name!r}')
+    raw_parts = norm.split('/')
+    parts = PurePosixPath(norm).parts
+    if not parts or any(part in ('', '.', '..') for part in raw_parts) or any(part in ('', '.', '..') for part in parts):
+        raise Error(f'unsafe CRA entry path: {entry_name!r}')
+    root = Path(out_dir).resolve()
+    dst = root.joinpath(*parts).resolve()
+    if dst == root or not dst.is_relative_to(root):
+        raise Error(f'unsafe CRA entry path: {entry_name!r}')
+    return dst
+
+
 def main():
     if len(sys.argv) < 3: sys.exit(__doc__)
     idx = index(open(sys.argv[2], 'rb').read())
+    root = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
     with open(sys.argv[1], 'rb') as f:
         for e in idx.files():
             print(f'{e[0]}\t{e[1]}\t{e[2]}\t{e[3]:#x}')
-            if len(sys.argv) > 3:
-                p = os.path.join(sys.argv[3], e[1]); os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, 'wb') as o: o.write(read(f, e))
+            if root is not None:
+                dst = safe_extract_path(root, e[1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(read(f, e))
 
 
 if __name__ == '__main__': main()

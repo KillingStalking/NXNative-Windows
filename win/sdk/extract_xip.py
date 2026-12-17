@@ -7,41 +7,28 @@
 # Get Xcode from https://developer.apple.com/download/all/ (a free Apple ID); the Xcode and Apple SDKs Agreement applies to what you extract.
 import concurrent.futures as cf, lzma, os, shutil, struct, sys, time, zlib
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'dm/tools'))
+from extract_paths import safe_extract_path as _safe_extract_path, safe_symlink_target as _safe_symlink_target
 
 WANT = '/Platforms/iPhoneOS.platform/Developer/SDKs/'
 
 
-def _is_anchored_or_bad(path_str):
-    if not path_str or '\x00' in path_str or '\\' in path_str or path_str.startswith('/'):
-        return True
-    pp, pw = PurePosixPath(path_str), PureWindowsPath(path_str)
-    return pp.is_absolute() or bool(pp.root) or pw.is_absolute() or bool(pw.drive) or bool(pw.root)
-
-
 def safe_child(out_root, rel):
     """Return resolved Path strictly inside out_root for an archive relative path, or None if unsafe."""
-    if _is_anchored_or_bad(rel):
+    try:
+        return _safe_extract_path(out_root, rel, allow_backslash=False)
+    except ValueError:
         return None
-    pp, pw = PurePosixPath(rel), PureWindowsPath(rel)
-    if not pp.parts or '..' in pp.parts or '..' in pw.parts:
-        return None
-    root = Path(out_root).resolve()
-    candidate = (root / pp).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
-        return None
-    return candidate
 
 
 def safe_link_target(out_root, dst, target):
     """Return resolved symlink target strictly inside out_root, or None if unsafe."""
-    if _is_anchored_or_bad(target):
+    try:
+        return _safe_symlink_target(out_root, dst, target)
+    except ValueError:
         return None
-    root = Path(out_root).resolve()
-    src = (dst.parent / PurePosixPath(target)).resolve()
-    if src == root or not src.is_relative_to(root):
-        return None
-    return src
 
 
 def xar_content(f):
