@@ -42,10 +42,19 @@ Click **Show in folder** when the build finishes. The `.ipa` is usually beside t
 
 ## Install on your device
 
-1. Connect the iPhone or iPad to your PC. Open a sideloading tool such as [Sideloadly](https://sideloadly.io/) or [SideStore](https://sidestore.io/) and select your device.
-2. Open or drag the finished `.ipa` into Sideloadly or SideStore. Enable **Increased Memory Limit** if available and follow its signing and installation prompts.
+1. Connect the iPhone or iPad to your PC and open a sideloading tool that preserves the `com.apple.developer.kernel.increased-memory-limit` entitlement when **Increased Memory Limit** is On — **[Impactor](https://github.com/claration/impactor)** or **[AltStore Classic](https://altstore.io/) 2.2+** are recommended on Windows.
+2. Select your device, load the finished `.ipa`, and follow the signer's installation prompts. Do **not** use Sideloadly when **Increased Memory Limit** is On — Sideloadly strips `increased-memory-limit`, which causes silent ~3.3 GB iOS Jetsam crashes in memory-heavy games.
 3. If prompted on the device, enable **Developer Mode** in **Settings → Privacy & Security** and trust your signing account under **Settings → General → VPN & Device Management**.
-4. Open the installed app and tap **Play**. For a split build, first [transfer the data folder](#large-games).
+4. Open the installed app and tap **Play**. For a split build, first [copy `RomFS.img` to your device](#large-games).
+
+### Sideloader entitlement compatibility
+
+| Sideloader | Preserves `increased-memory-limit` | Notes |
+| --- | --- | --- |
+| [Impactor](https://github.com/claration/impactor) | Yes | Recommended on Windows. Preserves the `increased-memory-limit` entitlement embedded by the builder. |
+| [AltStore Classic](https://altstore.io/) 2.2+ | Yes | Preserves `increased-memory-limit` when signing. |
+| SideStore / SideInstaller | Depends on App ID / version | Verify the capability is enabled for the App ID. |
+| Sideloadly | **No** | Strips `com.apple.developer.kernel.increased-memory-limit`, causing ~3.3 GB Jetsam crashes in memory-heavy games. Only use when **Increased Memory Limit** is Off. |
 
 ## Troubleshooting
 
@@ -55,8 +64,8 @@ Click **Show in folder** when the build finishes. The `.ipa` is usually beside t
 | A tool is still missing | Restart the builder. Open the tool status and click **Install missing** or **Re-check**. For custom paths, copy [toolchain.example.json](toolchain.example.json) to `win\toolchain.json` and edit the relevant paths. |
 | Build stopped | Open **History**, select the failed job and click **Show logs**. Check the first `[RED]` line. Stage logs are in `<TitleID>_build\logs\`. |
 | A game version warning | Compare your installed update with the [games table](../dm/games/README.md#games). Untested builds may miss fixes. |
-| The IPA is too big to install | Rebuild with [App + data folder](#large-games). |
-| The app closes on launch | In **Files → On My iPhone/iPad → the game**, check `log.txt` and `log.prev.txt`. Try a build with mods disabled. |
+| The IPA is too big to install | Rebuild with [App + RomFS.img](#large-games). |
+| The app closes on launch or crashes around ~3.3 GB | In **Files → On My iPhone/iPad → the game**, check `log.txt` and `log.prev.txt`. Make sure you signed with **Impactor** or **AltStore Classic 2.2+** (not Sideloadly, which strips `increased-memory-limit`). Try a build with mods disabled. |
 
 Still stuck? [Report a Windows problem](https://github.com/chillsam0/NXNative-Windows/issues/new/choose) with your version and the relevant error. Remove personal paths. Never upload keys, games, extracted data or IPAs.
 
@@ -78,12 +87,15 @@ Click **Updates** in the navigation bar to open the Updates dialog. It shows you
 
 ## Large games
 
-Choose **App + data folder** in the **Package** section, then rebuild. You get a small IPA and a separate `romfs.img` file.
+Choose **App + RomFS.img** in the **Package** section (or pass `--romfs separate` on the command line), then rebuild. You get a small IPA plus a separate `RomFS.img` (or `RomFS.mods.img` when RomFS mods are enabled) inside `<TitleID>_build\extract\<version>\`.
 
-1. Sideload the small IPA and launch the app. The **Game data needed** screen shows the expected game title, version, and `romfs.img` size.
-2. Provide `romfs.img` using either option:
-   - **Import from Files:** Save `romfs.img` on your device or external storage, tap **Import RomFS image**, and select `romfs.img`. The app validates the file, copies it with a progress bar, and launches automatically when the copy completes.
-   - **Copy from Windows via Apple Devices:** Use **Apple Devices → Files** on Windows to copy `romfs.img` into the app’s Documents folder (or copy it into **On My iPhone/iPad → \<your app\>** in Files), then tap **Check again** or switch back to the app. It detects `romfs.img` and launches in the same session without restarting the app.
+When the build finishes, the result card shows both paths and an **Open RomFS folder** button that selects the image in Windows Explorer.
+
+1. Sideload the small IPA using an entitlement-preserving signer (**Impactor** or **AltStore Classic 2.2+**) and launch the app. The **Game data needed** screen shows the expected game title, version, and `romfs.img` size.
+2. Provide the image as `Documents/romfs.img` using either option:
+   - **Import from Files:** Save `RomFS.img` on your device or external storage, tap **Import RomFS image**, and select it. The app validates the file, copies it with a progress bar, and launches automatically when the copy completes.
+   - **Copy from Windows via Apple Devices:** Copy `RomFS.img` into the app's `Documents` folder using **Apple Devices → Files** on Windows or the **Files** app (**On My iPhone/iPad → \<game\>**) on your device, then tap **Check again** or reopen the app. `Documents/romfs.img` matching is case-insensitive (`RomFS.img` works as-is); if you built with RomFS mods (`RomFS.mods.img`), rename the copied file to `romfs.img` inside `Documents`.
+3. The app checks `romfs.id` against `Documents/romfs.img` on launch, so you only need to copy `romfs.img` again when the game version or RomFS mods change.
 
 ## Shader capture
 
@@ -111,9 +123,9 @@ C:\Games\TotK\
 ```
 
 - **Code patches (`.ips`, `.pchtxt`)** are applied through the nxnative rewriter just like built-in patches. Only patches matching your game build ID are applied; mismatches are skipped with a log message. (For TotK 1.4.3, the `main` build ID is `277178b7dba1b6d4…`.) Patches that conflict with official profile fixes are also skipped.
-- **`romfs` files** override the original game files in the data folder via hard links (no extra disk space).
+- **`romfs` files** are overlaid into `RomFS.mods.img` without modifying the original `RomFS.img`.
 - Match your mods to your exact game version (e.g., 1.4.2 mods will not work on 1.4.3).
-- After adding or removing mods, rebuild and reinstall the IPA. If a mod modifies `romfs`, also re-copy the data folder or ZIP.
+- After adding or removing mods, rebuild and reinstall the IPA. If a mod modifies `romfs` in a split build, also re-copy `RomFS.mods.img` to `Documents/romfs.img` (renamed to `romfs.img`).
 
 </details>
 
@@ -121,9 +133,13 @@ C:\Games\TotK\
 <summary>Large-game example · Tears of the Kingdom</summary>
 
 - **Version:** Use **1.4.3** (update `v720896`). Place the base XCI/NSP and the 1.4.3 update NSP in the same folder. The official profile targets 1.4.3; other versions do not receive the 60 fps and render scale patches.
-- **Split mode is strongly recommended.** Game data is ~17 GB, so a single monolithic IPA takes a very long time to sign and install.
+- **Split mode (`App + RomFS.img` / `--romfs separate`) is strongly recommended.** Game data is ~17 GB, so a single monolithic IPA takes a very long time to sign and install. Copy the resulting `RomFS.img` to `Documents/romfs.img`.
 - **Free space on device:** At least ~25 GB (game data plus shader cache and saves).
+<<<<<<< HEAD
 - **Memory:** TotK uses up to 5 GB of game memory. Enable **Increased Memory Limit** in Sideloadly or SideStore. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
+=======
+- **Memory:** TotK uses up to 5 GB of game memory. Keep **Increased Memory Limit** On in the builder and install with **[Impactor](https://github.com/claration/impactor)** or **AltStore Classic 2.2+** — do **not** use Sideloadly, which strips `com.apple.developer.kernel.increased-memory-limit` and triggers silent ~3.3 GB Jetsam crashes. Upstream tested TotK on iPhone 17 Pro Max and iPad Pro M2; devices with 6 GB RAM or chips without hardware BC textures (A16 and older) may still be terminated by iOS under memory pressure.
+>>>>>>> fork/stitch/fix-romfs-handoff-sideloader-guidance-jm0-f8e5a61d-5ccc-4f77-89ae-20c2e88ea7e2
 - **Slow first launch:** "Preparing shaders" on first launch is normal—wait for it to complete without closing the app.
 - **Experimental on A14–A16.** Rebuild the IPA with the updated builder. The app automatically converts BC color textures to ASTC 4×4 on devices without native BC support. No switch or separate download is needed. Look for `BC texture conversion active` in `Documents/log.txt`. Conversion is lossy and may increase loading time and memory use. A game can still exceed the phone's memory limit.
 - **If it crashes:** Retrieve `log.txt` and `log.prev.txt` from Files → *On My iPhone/iPad* → the TotK app folder.
@@ -154,7 +170,7 @@ py -3.14 win/build_ipa_windows.py "C:\Games\Example" -k "C:\Keys\prod.keys"
 | `--app-name "Name"` | App name shown on the Home Screen |
 | `-l ja` | Game language |
 | `--no-show-fps` | Disable the FPS overlay |
-| `--romfs separate` | Small IPA plus a separate data folder |
+| `--romfs separate` | Small IPA plus a separate `RomFS.img` (copy to `Documents/romfs.img`) |
 
 See the [technical guide](README.md#prerequisites) for individual dependencies and custom tool paths.
 
