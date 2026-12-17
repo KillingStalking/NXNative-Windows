@@ -4,7 +4,7 @@
 # (app name, bundle ID org.nxnativewindows.<title ID>, language, frame-rate counter) and shows its JSON progress events.
 # The pipeline packs every game file in one folder; when the picked files share their folder with other games' files, they are hard-linked (copied on another drive)
 # into a folder of their own first. Start: double-click Build-IPA-GUI.bat in the repository root, or this file (pythonw).
-import copy, json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, traceback
+import copy, json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, traceback, webbrowser
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, font as tkfont
 
@@ -30,7 +30,7 @@ GRAD = ((0xcf, 0x16, 0x66), (0xc7, 0x13, 0x61))       # the Build button: pink w
 GRAD_HI = ((0xd4, 0x18, 0x6a), (0xcc, 0x14, 0x64))
 OK, BAD, WARN = '#46e0a0', '#ff5c7a', '#f4c553'
 RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
-ERR_BG, ERR_OUTLINE = '#1c1015', '#d94866'
+ERR_BG, ERR_BG_HI, ERR_OUTLINE = '#1c1015', '#29161d', '#d94866'
 WARN_BG, WARN_OUTLINE = '#1c170f', '#c9962c'
 CAP_BG, DROP_BG, DROP_OUTLINE, LOG_BG = '#1b111c', '#16161c', '#6c6c80', '#0d0d11'
 DISABLED_FG, DISABLED_BG, DISABLED_OUTLINE = '#666375', '#14141a', '#3c3c4a'
@@ -765,7 +765,7 @@ class BuildButton(tk.Canvas):
         self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
         self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
         self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
-        self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done') and self.command()); self.bind('<Configure>', lambda e: self.draw())
+        self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done', 'blocked') and self.command()); self.bind('<Configure>', lambda e: self.draw())
 
     def _h(self, v): self.hover = v; self.draw()
     def _f(self, v): self.focused = v; self.draw()
@@ -775,7 +775,7 @@ class BuildButton(tk.Canvas):
         if label is not None: self.label = label
         if frac is not None: self.frac = max(0.0, min(1.0, frac))
         if sub is not None: self.sub = sub
-        self.configure(cursor='hand2' if state in ('ready', 'done') else 'arrow'); self.draw()
+        self.configure(cursor='hand2' if state in ('ready', 'done', 'blocked') else 'arrow'); self.draw()
 
     def _pill(self, w, upto, grad):   # fast stadium fill: <= 32 horizontal bands clipped by rounded caps (instead of ~800 per-pixel lines)
         pad = self.PAD
@@ -813,6 +813,9 @@ class BuildButton(tk.Canvas):
         if self.state == 'disabled':
             rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
             self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
+        elif self.state == 'blocked':
+            rounded(self, 1, 3, w - 1, 3 + h, h // 2, fill=ERR_BG_HI if self.hover else ERR_BG, outline=BAD, width=1.5)
+            self.create_text(w // 2, self.H // 2, text=self.label, fill=TEXT, font=(FONT_D, 11, 'bold'))
         elif self.state == 'running':
             rounded(self, x0, y0, x1, y1, h // 2, fill=FIELD, outline=BORDER)
             if self.frac > 0: self._pill(w, max(h, inner_w * self.frac), GRAD)
@@ -872,6 +875,9 @@ class App(tk.Tk):
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
+        self._doctor_canvas = None
+        self._doctor_list = None
+        self._doctor_summary = None
         self.checking = False
         self.update_result = None
         self._updates_win = None
@@ -880,6 +886,8 @@ class App(tk.Tk):
         self._doctor_xip_btn = None
         self._cache_win = None
         self._remove_btns = []
+        self.last_error = None
+        self.current_stage = ''
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._log_buf, self._log_batching = [], False
         self.warn, self.red_errors, self.generic_errors = [], [], []
@@ -1061,6 +1069,7 @@ class App(tk.Tk):
         self.det_link = Link(under, 'Show details', self._toggle_details, bg=BG, color=MUTED); self.det_link.pack(side='right')
         self.cancel = Link(under, 'Cancel', self._cancel, bg=BG, color=BAD)
         self.stop_queue_btn = Link(under, 'Stop queue', lambda: self._cancel(stop_queue=True), bg=BG, color=BAD)
+        self.tools_link = Link(under, 'Check tools', self._open_doctor, bg=BG, color=PINK)
         self.status = tk.Label(under, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w'); self.status.pack(side='left', fill='x', expand=True)
 
         # result
@@ -1089,22 +1098,33 @@ class App(tk.Tk):
         bind_wrap(ct, self.cap_path)
         bind_wrap(ct, self.cap_hint)
 
-        # failure diagnostics card
+        # inline failure diagnostics & recovery card
         self.err_card = Surface(wrap, fill=ERR_BG, outline=ERR_OUTLINE)
         eb = self.err_card.body; eb.configure(bg=ERR_BG)
         etop = tk.Frame(eb, bg=ERR_BG); etop.pack(fill='x')
-        tk.Label(etop, text='!', bg=ERR_BG, fg=BAD, font=(FONT_D, 18, 'bold')).pack(side='left', anchor='n', padx=(0, 12))
+        tk.Label(etop, text='✕', bg=ERR_BG, fg=BAD, font=(FONT_D, 16, 'bold')).pack(side='left', anchor='n', padx=(0, 12))
         et = tk.Frame(etop, bg=ERR_BG); et.pack(side='left', fill='x', expand=True)
-        tk.Label(et, text='Build failed', bg=ERR_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        self.err_msg = tk.Label(et, text='', bg=ERR_BG, fg=BAD, font=(FONT, 9), anchor='w', justify='left', wraplength=600); self.err_msg.pack(fill='x', pady=(2, 0))
-        self.err_logs = tk.Label(et, text='', bg=ERR_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=600); self.err_logs.pack(fill='x', pady=(2, 0))
+        self.err_title = tk.Label(et, text='Build failed', bg=ERR_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w')
+        self.err_title.pack(fill='x')
+        self.err_msg = tk.Label(et, text='', bg=ERR_BG, fg=BAD, font=(FONT, 9), anchor='w', justify='left', wraplength=600)
+        self.err_msg.pack(fill='x', pady=(4, 0))
+        self.err_logs = tk.Label(et, text='', bg=ERR_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=600)
+        self.err_logs.pack(fill='x', pady=(4, 0))
         self.err_hint = tk.Label(et, text='', bg=ERR_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=600)
         et.bind('<Configure>', lambda e: (
-            self.err_msg.configure(wraplength=max(220, e.width)),
-            self.err_logs.configure(wraplength=max(220, e.width)),
-            self.err_hint.configure(wraplength=max(220, e.width)),
+            self.err_msg.configure(wraplength=max(200, e.width)),
+            self.err_logs.configure(wraplength=max(200, e.width)),
+            self.err_hint.configure(wraplength=max(200, e.width)),
         ))
-        self.err_actions = tk.Frame(eb, bg=ERR_BG); self.err_actions.pack(fill='x', pady=(10, 0))
+        self.err_actions = tk.Frame(eb, bg=ERR_BG); self.err_actions.pack(fill='x', pady=(12, 0))
+        self.err_open_logs = Ghost(self.err_actions, 'Open logs', self._open_error_logs, bg=ERR_BG)
+        self.err_open_logs.pack(side='left', padx=(0, 8))
+        self.err_retry = Ghost(self.err_actions, 'Retry build', self._retry_build, bg=ERR_BG)
+        self.err_retry.pack(side='left', padx=(0, 8))
+        self.err_check_tools = Ghost(self.err_actions, 'Check tools', self._open_doctor, bg=ERR_BG)
+        self.err_check_tools.pack(side='left', padx=(0, 8))
+        self.err_copy = Ghost(self.err_actions, 'Copy error', self._copy_error, bg=ERR_BG)
+        self.err_copy.pack(side='left')
 
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
@@ -1460,13 +1480,26 @@ class App(tk.Tk):
 
         if not self.proc and not self.staging:
             if self.maintenance:
+                self.tools_link.pack_forget()
                 self.btn.set('disabled', 'Setup running…')
             elif self.running_queue:
+                self.tools_link.pack_forget()
                 self.btn.set('disabled', 'Queue running…')
-            elif not (keep_done and self.btn.state == 'done'):
-                needs_keys = library.requires_keys(self.files)
-                if self.files and (self.keys or not needs_keys): self.btn.set('ready', 'Build IPA')
-                else: self.btn.set('disabled', 'Add game files and prod.keys to start')
+            else:
+                missing = self._missing_required_tools()
+                if missing:
+                    n = len(missing)
+                    self.btn.set('blocked', f'Fix {n} missing tool{"s" if n != 1 else ""} to build')
+                    if not self.tools_link.winfo_manager():
+                        self.tools_link.pack(side='right', padx=(0, 10))
+                else:
+                    self.tools_link.pack_forget()
+                    if not (keep_done and self.btn.state == 'done'):
+                        needs_keys = library.requires_keys(self.files)
+                        if self.files and (self.keys or not needs_keys): self.btn.set('ready', 'Build IPA')
+                        else: self.btn.set('disabled', 'Add game files and prod.keys to start')
+        else:
+            self.tools_link.pack_forget()
 
         if self.browser and self.browser.winfo_exists() and hasattr(self.browser, 'sync_state'):
             self.browser.sync_state()
@@ -1963,6 +1996,11 @@ class App(tk.Tk):
                 self.keys = str(Path(folder) / 'prod.keys')
             self._after_pick()
 
+    def _hide_cards(self):
+        self.result.pack_forget()
+        self.cap_card.pack_forget()
+        self.err_card.pack_forget()
+
     def _after_pick(self):
         if self.files and (game := self.library.games.get(library.key(self.files))):
             self._apply_options(game['options'])
@@ -1970,7 +2008,7 @@ class App(tk.Tk):
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
                 if k.is_file(): self.keys = str(k); break
-        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget(); self._refresh()
+        self._hide_cards(); self._refresh()
 
     def _remove(self, i):
         if self._is_busy(): return
@@ -1981,7 +2019,7 @@ class App(tk.Tk):
     def _pick_keys(self):
         if self._is_busy(): return
         f = filedialog.askopenfilename(title='Choose prod.keys', initialdir=str(Path(self.keys).parent) if self.keys else self._initial(), filetypes=[('Keys', '*.keys'), ('All files', '*.*')])
-        if f: self.keys = str(Path(f)); self._refresh()
+        if f: self.keys = str(Path(f)); self._hide_cards(); self._refresh()
 
     def _pick_out(self):
         if self._is_busy(): return
@@ -2096,7 +2134,7 @@ class App(tk.Tk):
         if self.files and not self.keys:
             candidate = Path(self.files[0]).parent / 'prod.keys'
             if candidate.is_file(): self.keys = str(candidate)
-        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
+        self._hide_cards()
         self.live.configure(text=game.get('name', ''))
         self._refresh()
 
@@ -2131,7 +2169,10 @@ class App(tk.Tk):
         self._load_game(job, from_queue=True)
         if not self._start(queued=True):
             self.running_queue = False
-            self.live.configure(text='Queue paused. Check the first game and resume.')
+            if self._missing_required_tools():
+                self.live.configure(text='Queue paused. Install missing tools and resume.')
+            else:
+                self.live.configure(text='Queue paused. Check the first game and resume.')
             self._queue_label()
             self._sync_controls()
 
@@ -3002,6 +3043,13 @@ class App(tk.Tk):
         threading.Thread(target=task, daemon=True).start()
 
     # ---- toolchain ----
+    def _missing_required_tools(self):
+        return [r for r in self.doctor_results if r.get('required', True) and not r.get('ok')]
+
+    def _open_url(self, url):
+        if url:
+            webbrowser.open(url)
+
     def _doctor(self):
         result = None
         try:
@@ -3050,19 +3098,29 @@ class App(tk.Tk):
     def _open_doctor(self):
         if self._doctor_win and self._doctor_win.winfo_exists():
             self._doctor_win.lift(); self._render_doctor_dialog(); self._sync_controls()
-            if self._doctor_box and self._doctor_box.winfo_exists():
-                self._doctor_win.set_initial_focus(self._doctor_box)
+            if self._doctor_canvas and self._doctor_canvas.winfo_exists():
+                self._doctor_win.set_initial_focus(self._doctor_canvas)
             return self._doctor_win
+        def _clear_doctor():
+            self._doctor_win = None
+            self._doctor_box = None
+            self._doctor_canvas = None
+            self._doctor_list = None
+            self._doctor_summary = None
         win = AccessibleDialog(
-            self, title='NXNative Toolchain Check', geometry='820x540', minsize=(700, 380), bg=BG,
-            on_close=lambda: (setattr(self, '_doctor_win', None), setattr(self, '_doctor_box', None)),
+            self, title='NXNative Toolchain Check', geometry='840x560', minsize=(700, 400), bg=BG,
+            on_close=_clear_doctor,
         )
         self._doctor_win = win
         top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
-        doc_title = tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold'), anchor='w', justify='left')
-        doc_title.pack(side='left', fill='x', expand=True, padx=(0, 12))
-        bind_wrap(doc_title, doc_title, pad=4, min_width=140)
+        title_box = tk.Frame(top, bg=BG); title_box.pack(side='left', fill='x', expand=True, padx=(0, 12))
+        doc_title = tk.Label(title_box, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold'), anchor='w', justify='left')
+        doc_title.pack(fill='x')
+        bind_wrap(title_box, doc_title, pad=4, min_width=140)
+        self._doctor_summary = tk.Label(title_box, text='Checking toolchain…', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left')
+        self._doctor_summary.pack(fill='x', pady=(2, 0))
+        bind_wrap(title_box, self._doctor_summary, pad=4, min_width=140)
         self._doctor_install_btn = None
         if os.name == 'nt':
             self._doctor_install_btn = Ghost(btns, 'Install missing', self._setup, bg=BG)
@@ -3071,43 +3129,164 @@ class App(tk.Tk):
         self._doctor_xip_btn.pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG).pack(side='left')
 
-        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
-        txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
-                      padx=12, pady=10, bd=0, takefocus=1, **focus_style(BORDER))
-        sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
-        sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
-        for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT), ('manual', PINK_HI)):
-            txt.tag_configure(tag, foreground=col)
-        self._doctor_box = txt
+        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 12))
+        canvas = tk.Canvas(box_f, bg=BG, highlightthickness=0, bd=0, takefocus=1)
+        sb = ttk.Scrollbar(box_f, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+        rows_frame = tk.Frame(canvas, bg=BG)
+        canvas_win = canvas.create_window((0, 0), window=rows_frame, anchor='nw')
+
+        def _sync_doctor_scroll(e=None):
+            if not canvas.winfo_exists(): return
+            canvas.update_idletasks()
+            bbox = canvas.bbox('all')
+            if bbox: canvas.configure(scrollregion=bbox)
+
+        def _on_doctor_cfg(e):
+            canvas.itemconfigure(canvas_win, width=max(1, e.width))
+            _sync_doctor_scroll()
+
+        def _on_doctor_wheel(e):
+            if not canvas.winfo_exists() or canvas.yview() == (0.0, 1.0): return
+            delta = -1 * int(e.delta / 120) if e.delta else 0
+            if delta: canvas.yview_scroll(delta, 'units')
+
+        canvas.bind('<Configure>', _on_doctor_cfg)
+        rows_frame.bind('<Configure>', _sync_doctor_scroll)
+        win.bind('<MouseWheel>', _on_doctor_wheel)
+        win.bind('<Button-4>', lambda e: canvas.winfo_exists() and canvas.yview() != (0.0, 1.0) and canvas.yview_scroll(-1, 'units'))
+        win.bind('<Button-5>', lambda e: canvas.winfo_exists() and canvas.yview() != (0.0, 1.0) and canvas.yview_scroll(1, 'units'))
+        self._doctor_canvas = canvas
+        self._doctor_list = rows_frame
         self._render_doctor_dialog()
         self._sync_controls()
-        win.set_initial_focus(txt)
+        win.set_initial_focus(canvas)
         return win
 
     def _render_doctor_dialog(self):
-        if not self._doctor_box or not self._doctor_box.winfo_exists(): return
-        t = self._doctor_box
-        t.configure(state='normal'); t.delete('1.0', 'end')
+        if getattr(self, '_doctor_box', None) and self._doctor_box.winfo_exists():
+            t = self._doctor_box
+            t.configure(state='normal'); t.delete('1.0', 'end')
+            if not self.doctor_results:
+                t.insert('end', 'Checking toolchain…\n', 'dim')
+            else:
+                for r in self.doctor_results:
+                    ok = r.get('ok')
+                    req = r.get('required', True)
+                    manual = r.get('manual', False)
+                    if ok: mark, tag = '[ok ]', 'ok'
+                    elif req and manual: mark, tag = '[APPLE]', 'manual'
+                    elif req: mark, tag = '[MISS]', 'bad'
+                    else: mark, tag = '[opt ]', 'opt'
+                    t.insert('end', f'{mark} ', tag)
+                    t.insert('end', r.get('label') or r.get('name', ''), 'head')
+                    if not ok and req and manual: t.insert('end', ' (manual Apple download)', 'manual')
+                    if r.get('detail'): t.insert('end', f': {r["detail"]}', 'dim')
+                    t.insert('end', '\n')
+                    guidance = r.get('gui_how') or r.get('how', '')
+                    if not ok and guidance:
+                        t.insert('end', f'       → {guidance}\n', 'dim')
+            t.configure(state='disabled')
+        if not getattr(self, '_doctor_list', None) or not self._doctor_list.winfo_exists(): return
+        container = self._doctor_list
+        for wdg in container.winfo_children(): wdg.destroy()
         if not self.doctor_results:
-            t.insert('end', 'Checking toolchain…\n', 'dim')
-        else:
-            for r in self.doctor_results:
-                ok = r.get('ok')
-                req = r.get('required', True)
-                manual = r.get('manual', False)
-                if ok: mark, tag = '[ok ]', 'ok'
-                elif req and manual: mark, tag = '[APPLE]', 'manual'
-                elif req: mark, tag = '[MISS]', 'bad'
-                else: mark, tag = '[opt ]', 'opt'
-                t.insert('end', f'{mark} ', tag)
-                t.insert('end', r.get('label') or r.get('name', ''), 'head')
-                if not ok and req and manual: t.insert('end', ' (manual Apple download)', 'manual')
-                if r.get('detail'): t.insert('end', f': {r["detail"]}', 'dim')
-                t.insert('end', '\n')
-                guidance = r.get('gui_how') or r.get('how', '')
-                if not ok and guidance:
-                    t.insert('end', f'       → {guidance}\n', 'dim')
-        t.configure(state='disabled')
+            if self._doctor_summary and self._doctor_summary.winfo_exists():
+                self._doctor_summary.configure(text='Checking toolchain…', fg=MUTED)
+            tk.Label(container, text='Checking toolchain…', bg=BG, fg=MUTED, font=(FONT, 10), anchor='w').pack(fill='x', pady=8)
+            return
+
+        missing_req = [r for r in self.doctor_results if r.get('required', True) and not r.get('ok')]
+        missing_opt = [r for r in self.doctor_results if not r.get('required', True) and not r.get('ok')]
+        if self._doctor_summary and self._doctor_summary.winfo_exists():
+            if missing_req:
+                n = len(missing_req)
+                self._doctor_summary.configure(text=f'{n} required tool{"s" if n != 1 else ""} missing — install them before building.', fg=BAD)
+            elif missing_opt:
+                n = len(missing_opt)
+                self._doctor_summary.configure(text=f'All required tools ready · {n} optional tool{"s" if n != 1 else ""} not installed.', fg=OK)
+            else:
+                self._doctor_summary.configure(text='All required and optional tools are ready.', fg=OK)
+
+        ordered = sorted(self.doctor_results, key=lambda r: (bool(r.get('ok')), not r.get('required', True)))
+        for r in ordered:
+            ok = bool(r.get('ok'))
+            req = r.get('required', True)
+            manual = bool(r.get('manual', False))
+            row_bg = CARD if ok else (ERR_BG if req else FIELD)
+            row_outline = BORDER if ok else (ERR_OUTLINE if req else BORDER)
+            card = Surface(container, pad=12, radius=12, fill=row_bg, outline=row_outline, bg=BG)
+            card.pack(fill='x', pady=(0, 8))
+            rb = card.body; rb.configure(bg=row_bg)
+
+            if ok:
+                Badge(rb, '✓', bg=row_bg, size=34, fill=RES_BG, fg=OK).pack(side='left', anchor='n')
+                status_text, status_color = 'Ready', OK
+            elif req and manual:
+                Badge(rb, '!', bg=row_bg, size=34, fill=PINK_DEEP, fg=PINK_HI).pack(side='left', anchor='n')
+                status_text, status_color = 'Required — manual Apple download', PINK_HI
+            elif req:
+                Badge(rb, '!', bg=row_bg, size=34, fill=PINK_DEEP, fg=BAD).pack(side='left', anchor='n')
+                status_text, status_color = 'Required — missing', BAD
+            else:
+                Badge(rb, 'OPT', bg=row_bg, size=34, fill=FIELD_HI, fg=MUTED).pack(side='left', anchor='n')
+                status_text, status_color = 'Optional — not installed', MUTED
+
+            act = tk.Frame(rb, bg=row_bg)
+            has_actions = False
+            if not ok:
+                kind = r.get('action_kind', '')
+                url = r.get('url', '')
+                if kind == 'extract_xip':
+                    Ghost(act, 'Extract Xcode.xip…', self._extract_xip, bg=row_bg, height=30).pack(side='top', anchor='e')
+                    if url:
+                        Link(act, 'Download', lambda u=url: self._open_url(u), bg=row_bg, color=PINK).pack(side='top', anchor='e', pady=(4, 0))
+                    has_actions = True
+                elif kind == 'setup':
+                    if os.name == 'nt':
+                        Ghost(act, 'Install', self._setup, bg=row_bg, height=30).pack(side='top', anchor='e')
+                        if url:
+                            Link(act, 'Download', lambda u=url: self._open_url(u), bg=row_bg, color=MUTED).pack(side='top', anchor='e', pady=(4, 0))
+                        has_actions = True
+                    elif url:
+                        Ghost(act, 'Download', lambda u=url: self._open_url(u), bg=row_bg, height=30).pack(side='top', anchor='e')
+                        has_actions = True
+                elif url:
+                    Ghost(act, 'Download', lambda u=url: self._open_url(u), bg=row_bg, height=30).pack(side='top', anchor='e')
+                    has_actions = True
+            if has_actions:
+                act.pack(side='right', anchor='n', padx=(12, 0))
+
+            info = tk.Frame(rb, bg=row_bg)
+            info.pack(side='left', fill='x', expand=True, padx=(12, 0))
+            head = tk.Frame(info, bg=row_bg); head.pack(fill='x')
+            tk.Label(head, text=r.get('label') or r.get('name', ''), bg=row_bg, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(side='left')
+            tk.Label(head, text=status_text, bg=row_bg, fg=status_color, font=(FONT, 9, 'bold'), anchor='w').pack(side='left', padx=(10, 0))
+
+            wrap_labels = []
+            if r.get('detail'):
+                dl = tk.Label(info, text=r['detail'], bg=row_bg, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=480)
+                dl.pack(fill='x', pady=(2, 0))
+                wrap_labels.append(dl)
+            guidance = r.get('gui_how') or r.get('how', '')
+            if not ok and guidance:
+                hl = tk.Label(info, text=guidance, bg=row_bg, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480)
+                hl.pack(fill='x', pady=(3, 0))
+                wrap_labels.append(hl)
+            if wrap_labels:
+                info.bind('<Configure>', lambda e, ls=wrap_labels: [lbl.configure(wraplength=max(180, e.width)) for lbl in ls])
+
+        def _fit_doctor():
+            if not container.winfo_exists(): return
+            Surface.fit_all(container)
+            if self._doctor_canvas and self._doctor_canvas.winfo_exists():
+                self._doctor_canvas.update_idletasks()
+                bbox = self._doctor_canvas.bbox('all')
+                if bbox: self._doctor_canvas.configure(scrollregion=bbox)
+
+        self.after_idle(_fit_doctor)
 
     def _extract_xip(self):
         if self._is_busy():
@@ -3147,6 +3326,12 @@ class App(tk.Tk):
 
     def _start(self, queued=False):
         if self.maintenance or self.proc or self.staging or self.cleaning or (self.running_queue and not queued): return
+        missing = self._missing_required_tools()
+        if missing:
+            n = len(missing)
+            self.status.configure(text=f'{n} required tool{"s" if n != 1 else ""} missing — install them before building.', fg=BAD)
+            self._open_doctor()
+            return False
         is_folder_input = len(self.files) == 1 and Path(self.files[0]).is_dir()
         if not self.files:
             messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
@@ -3221,8 +3406,9 @@ class App(tk.Tk):
         if (is_nup or is_folder_input) and len(self.files) == 1:
             return self._launch_build(snap, Path(snap['files'][0]), None)
         self.staging, self.cancelled, self.stop_queue_on_cancel = True, False, False
-        self.current, self.stages, self.queued_job = game, [], queued
-        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
+        self.current, self.stages, self.queued_job, self.current_stage = game, [], queued, ''
+        self._hide_cards()
+        self.tools_link.pack_forget()
         self._clear_log()
         self._queue_label()
         self.btn.set('running', 'Staging game files…', 0.0)
@@ -3278,8 +3464,9 @@ class App(tk.Tk):
             self.proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
         except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return False
-        self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget()
-        self.current, self.stages, self.queued_job, self.cancelled, self.stop_queue_on_cancel = snap['game'], [], snap['queued'], False, False
+        self._hide_cards()
+        self.tools_link.pack_forget()
+        self.current, self.stages, self.queued_job, self.cancelled, self.stop_queue_on_cancel, self.current_stage = snap['game'], [], snap['queued'], False, False, ''
         self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
         self._show_cancel_controls(snap['queued'])
@@ -3451,8 +3638,8 @@ class App(tk.Tk):
                 self.out_romfs, self.out_romfs_size, _ = info
         elif e == 'stage':
             k, self.n = ev.get('k', 0), max(ev.get('n', 1), 1); self.k = k
-            self.active_stage = ev.get('name', '')
-            self.btn.set('running', self._stage_text(k, ev.get('name', ''), ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
+            self.active_stage = self.current_stage = ev.get('name', '')
+            self.btn.set('running', self._stage_text(k, self.current_stage, ev.get('step', '')), (k - 1) / self.n); self.status.configure(text='')
         elif e == 'step':
             self.btn.set('running', self._stage_text(ev.get('k', 1), ev.get('name', ''), ev.get('step', '')))
         elif e == 'progress':
@@ -3502,9 +3689,11 @@ class App(tk.Tk):
         cur_files = (self.current.get('files') if self.current else None) or self.files
         game_dir = self.build_folder or (str(Path(cur_files[0]).parent) if cur_files else '')
         root_err = select_root_error(self.red_errors, self.generic_errors)
+        raw_stage = next((s.get('name', '') for s in reversed(self.stages) if not s.get('ok', True)), '') or self.active_stage or self.current_stage
+        fallback_err = f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'
+        full_error = root_err or (self.warn[-1] if self.warn else fallback_err)
         if status == 'Failed':
-            fallback_err = f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'
-            self.current['error'] = (root_err or fallback_err)[:500]
+            self.current['error'] = full_error[:500]
         remove_from_queue = not (self.cancelled and self.stop_queue_on_cancel)
         try:
             self.library.finish(self.current, status, took, self.stages, output, self.queued_job,
@@ -3513,7 +3702,7 @@ class App(tk.Tk):
             self.running_queue = False
             messagebox.showerror('Build history', str(exc))
         self.live.configure(text=f'{self.current["name"]}   ·   {status}   ·   {duration(took)}')
-        self.current, self.queued_job = None, False
+        self.current, self.queued_job, self.current_stage = None, False, ''
         self.stop_queue_on_cancel = False
         self._queue_label()
         if self.running_queue: self.after_idle(self._next)
@@ -3552,12 +3741,17 @@ class App(tk.Tk):
             self._write(f'\nCapture IPA ready  →  {cap_ipa}\n', 'pink')
             self.after_idle(self._fit_all)
             self.cancelled = False
+        elif status == 'Cancelled':
+            self._refresh()
+            self.status.configure(text='Build cancelled.', fg=BAD)
+            self.cancelled = False
         else:
             self._refresh()
             logs_dir = resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid)
             if not logs_dir and cur_files:
                 logs_dir = resolve_logs_dir(build_dir=build_dir, game_dir=str(Path(cur_files[0]).parent), title_id=tid)
-            self.status.configure(text=('Build stopped: ' + root_err[:140] + ('…' if len(root_err) > 140 else '')) if root_err else ('Build stopped. See details.' if rc else 'Finished, but the log named no IPA.'), fg=BAD)
+            failed_stage = STAGE_NAMES.get(raw_stage, raw_stage) if raw_stage else ''
+            self.status.configure(text=('Build stopped: ' + root_err[:140] + ('…' if len(root_err) > 140 else '')) if root_err else (f'Build failed during {failed_stage}.' if failed_stage else ('Build stopped. See details.' if rc else 'Finished, but the log named no IPA.')), fg=BAD)
             if status == 'Failed':
                 if rc:
                     if logs_dir:
@@ -3565,30 +3759,32 @@ class App(tk.Tk):
                     else:
                         self._write(f'\nThe build stopped (exit code {rc}) before stage logs were created.\n', 'red')
                     if not self.details: self._toggle_details()
-                failed_stage = next((s['name'] for s in reversed(self.stages) if not s.get('ok', True)), '') or self.active_stage
                 recent = self.log.get('1.0', 'end-1c').splitlines()[-40:]
-                self._show_error_card(
-                    root_err or (f'Builder exit {rc}. Check the stage logs.' if rc else 'Finished, but the log named no IPA.'),
-                    logs_dir, rc, failed_stage, recent,
-                )
+                self._show_error_card(full_error, logs_dir, rc, raw_stage, recent, build_dir=build_dir)
             self.cancelled = False
 
     def _doctor_done(self, results):
         self.doctor_results = results
         self._render_doctor_dialog()
-        bad = [r for r in results if r.get('required', True) and not r.get('ok')]
-        if not bad: self._pill('All tools ready', OK); return
+        bad = self._missing_required_tools()
+        if not bad:
+            self._pill('All tools ready', OK)
+            if hasattr(self, '_refresh'): self._refresh()
+            return
         is_cfg_err = len(bad) == 1 and bad[0].get('name') == 'toolchain.json'
         auto_bad = [r for r in bad if not r.get('manual', False)]
         manual_bad = [r for r in bad if r.get('manual', False)]
         if is_cfg_err:
             self._pill('Toolchain config error', BAD)
+            if hasattr(self, '_refresh'): self._refresh()
             self._write('Toolchain configuration error (click the status pill for details):\n', 'red')
         elif auto_bad:
             self._pill(f'{len(bad)} tool{"s" if len(bad) != 1 else ""} missing', BAD)
+            if hasattr(self, '_refresh'): self._refresh()
             self._write('Missing tools (click the status pill for setup options):\n', 'red')
         else:
             self._pill(f'{len(manual_bad)} Apple download{"s" if len(manual_bad) != 1 else ""}', PINK_HI)
+            if hasattr(self, '_refresh'): self._refresh()
         for r in auto_bad:
             label = r.get('label') or r.get('name', '')
             guidance = r.get('gui_how') or r.get('how', '')
@@ -3606,6 +3802,32 @@ class App(tk.Tk):
                 guidance = r.get('gui_how') or r.get('how', '')
                 self._write(f'  • {label}' + (f' — {guidance}' if guidance else '') + '\n', 'pink')
         if not self.details: self._toggle_details()
+
+    def _open_error_logs(self):
+        err = self.last_error or {}
+        logs = err.get('logs')
+        build = err.get('build')
+        if logs and Path(logs).is_dir():
+            self._reveal_in_folder(Path(logs))
+        elif build and Path(build).is_dir():
+            self._reveal_in_folder(Path(build))
+        else:
+            messagebox.showinfo('Logs', 'No stage logs folder is available for this build.')
+
+    def _retry_build(self):
+        self._start()
+
+    def _copy_error(self):
+        err = self.last_error or {}
+        lines = []
+        if err.get('stage'): lines.append(f'Stage: {err["stage"]}')
+        if err.get('message'): lines.append(f'Error: {err["message"]}')
+        if err.get('logs'): lines.append(f'Logs: {err["logs"]}')
+        text = '\n'.join(lines) or 'Build failed.'
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+        self.status.configure(text='Error details copied to clipboard.', fg=OK)
 
     def _reveal_in_folder(self, path):
         if not (path and Path(path).exists()): return
@@ -3628,12 +3850,16 @@ class App(tk.Tk):
         else:
             self._reveal_in_folder(p)
 
-    def _show_error_card(self, root_err, logs_dir, exit_code, stage, recent_lines):
+    def _show_error_card(self, root_err, logs_dir, exit_code, stage, recent_lines, build_dir=''):
+        failed_stage = STAGE_NAMES.get(stage, stage) if stage else ''
+        logs_str = str(logs_dir) if logs_dir else ''
         self.err_logs_dir = logs_dir
         self._last_failure = dict(root_error=root_err, exit_code=exit_code, stage=stage,
-                                  recent_lines=list(recent_lines), logs_dir=str(logs_dir) if logs_dir else '')
+                                  recent_lines=list(recent_lines), logs_dir=logs_str)
+        self.last_error = {'stage': failed_stage, 'message': root_err, 'build': build_dir, 'logs': logs_str, 'rc': exit_code}
+        self.err_title.configure(text=f'Build failed during {failed_stage}' if failed_stage else 'Build failed')
         self.err_msg.configure(text=root_err)
-        self.err_logs.configure(text=f'Logs folder: {logs_dir}' if logs_dir else 'Logs folder: not created yet')
+        self.err_logs.configure(text=f'Logs: {logs_dir}' if logs_dir else 'No stage logs folder was created for this run.')
         hint = match_error_hint(root_err)
         if hint:
             self.err_hint.configure(text=hint['hint'])
@@ -3642,10 +3868,15 @@ class App(tk.Tk):
             self.err_hint.pack_forget()
         for wdg in self.err_actions.winfo_children():
             wdg.destroy()
-        if logs_dir:
-            Ghost(self.err_actions, 'Open logs folder', self._open_err_logs, bg=ERR_BG).pack(side='left', padx=(0, 8))
+        self.err_open_logs = Ghost(self.err_actions, 'Open logs', self._open_error_logs, bg=ERR_BG)
+        self.err_open_logs.pack(side='left', padx=(0, 8))
+        self.err_retry = Ghost(self.err_actions, 'Retry build', self._retry_build, bg=ERR_BG)
+        self.err_retry.pack(side='left', padx=(0, 8))
+        self.err_check_tools = Ghost(self.err_actions, 'Check tools', self._open_doctor, bg=ERR_BG)
+        self.err_check_tools.pack(side='left', padx=(0, 8))
+        self.err_copy = Ghost(self.err_actions, 'Copy error', self._copy_error, bg=ERR_BG)
+        self.err_copy.pack(side='left', padx=(0, 8))
         Ghost(self.err_actions, 'Copy diagnostics', self._copy_diagnostics, bg=ERR_BG).pack(side='left', padx=(0, 8))
-        Ghost(self.err_actions, 'Retry', self._start, bg=ERR_BG).pack(side='left', padx=(0, 8))
         if hint:
             Ghost(self.err_actions, hint['label'], lambda a=hint['action']: self._run_error_hint(a), bg=ERR_BG).pack(side='left')
         self.err_card.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)

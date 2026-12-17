@@ -1495,6 +1495,27 @@ class DoctorAndGui(unittest.TestCase):
         self.assertNotIn('extract_xip.py', log3)
         self.assertNotIn('python win\\doctor.py', log3)
 
+    def test_doctor_structured_action_fields_and_json_compat(self):
+        import doctor, json
+        rows = doctor.checks()
+        by_name = {r['name']: r for r in rows}
+        for r in rows:
+            for key in ('name', 'ok', 'detail', 'how', 'required'):
+                self.assertIn(key, r)
+        self.assertEqual(by_name['iPhoneOS SDK 26+'].get('action_kind'), 'extract_xip')
+        self.assertTrue(by_name['iPhoneOS SDK 26+'].get('url', '').startswith('https://'))
+        self.assertEqual(by_name['Metal compiler (iphoneos)'].get('action_kind'), 'url')
+        self.assertTrue(by_name['Metal compiler (iphoneos)'].get('url', '').startswith('https://'))
+        self.assertEqual(by_name['.NET SDK 10'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['LLVM clang (20+)'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['spirv-cross'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['python module lz4.block'].get('action_kind'), 'setup')
+        proc = subprocess.run([sys.executable, str(WIN / 'doctor.py'), '--json'], capture_output=True, text=True)
+        self.assertIn(proc.returncode, (0, 1))
+        parsed = json.loads(proc.stdout)
+        self.assertIsInstance(parsed, list)
+        self.assertEqual(len(parsed), len(rows))
+
     def test_gui_build_cli_args(self):
         import importlib.util, json
         from importlib.machinery import SourceFileLoader
@@ -1761,6 +1782,7 @@ class DoctorAndGui(unittest.TestCase):
             ('TEXT on FIELD_HI', gui.TEXT, gui.FIELD_HI),
             ('TEXT on RES_BG', gui.TEXT, gui.RES_BG),
             ('TEXT on ERR_BG', gui.TEXT, gui.ERR_BG),
+            ('TEXT on ERR_BG_HI', gui.TEXT, gui.ERR_BG_HI),
             ('TEXT on CAP_BG', gui.TEXT, gui.CAP_BG),
             ('TEXT on DROP_BG', gui.TEXT, gui.DROP_BG),
             ('MUTED on BG', gui.MUTED, gui.BG),
@@ -1777,6 +1799,7 @@ class DoctorAndGui(unittest.TestCase):
             ('BAD on CARD', gui.BAD, gui.CARD),
             ('BAD on FIELD', gui.BAD, gui.FIELD),
             ('BAD on ERR_BG', gui.BAD, gui.ERR_BG),
+            ('BAD on PINK_DEEP', gui.BAD, gui.PINK_DEEP),
             ('BAD on LOG_BG', gui.BAD, gui.LOG_BG),
             ('PINK on BG', gui.PINK, gui.BG),
             ('PINK on CARD', gui.PINK, gui.CARD),

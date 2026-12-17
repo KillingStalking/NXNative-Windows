@@ -15,8 +15,8 @@ def run(cmd):
 
 def checks():
     out = []
-    def add(name, ok, detail, how='', required=True, manual=False, label=None, gui_how=None):
-        out.append({
+    def add(name, ok, detail, how='', required=True, manual=False, label=None, gui_how=None, action_kind='', url=''):
+        item = {
             'name': name,
             'label': name if label is None else label,
             'ok': bool(ok),
@@ -25,7 +25,10 @@ def checks():
             'gui_how': how if gui_how is None else gui_how,
             'required': required,
             'manual': bool(manual),
-        })
+        }
+        if action_kind: item['action_kind'] = action_kind
+        if url: item['url'] = url
+        out.append(item)
 
     if tc.WINDOWS:
         add('Windows', True, sys.platform, label='Windows', gui_how='')
@@ -37,7 +40,8 @@ def checks():
     add('Python 3.12+', sys.version_info >= (3, 12), sys.version.split()[0],
         'https://www.python.org/downloads/',
         label='Python 3.12 or later',
-        gui_how='Install Python 3.12 or later from python.org/downloads.')
+        gui_how='Install Python 3.12 or later from python.org/downloads.',
+        action_kind='url', url='https://www.python.org/downloads/')
     for m, pip, req, note, lbl in (
         ('lz4.block', 'lz4', True, '', 'Python package: lz4'),
         ('capstone', 'capstone', True, '', 'Python package: capstone'),
@@ -51,12 +55,13 @@ def checks():
         how = f'python -m pip install {pip}' + (f' ({note})' if note else '')
         gui_how = (f'Optional ({note}). Click "Install missing" to install it automatically.'
                    if note else 'Click "Install missing" to install this Python package automatically.')
-        add(f'python module {m}', ok, '', how, required=req, label=lbl, gui_how=gui_how)
+        add(f'python module {m}', ok, '', how, required=req, label=lbl, gui_how=gui_how, action_kind='setup')
     zs = any(_spec_ok(m) for m in ('compression.zstd', 'backports.zstd'))
     add('python zstd (compression.zstd / backports.zstd)', zs, '',
         'python -m pip install backports.zstd (Python before 3.14)',
         label='Python Zstandard support',
-        gui_how='Click "Install missing" to install Zstandard support for Python.')
+        gui_how='Click "Install missing" to install Zstandard support for Python.',
+        action_kind='setup')
 
     dn = tc.dotnet()
     clang = tc.llvm_tool('clang')
@@ -81,29 +86,34 @@ def checks():
         txt_dn.splitlines()[-1] if txt_dn else '',
         'https://dotnet.microsoft.com/download/dotnet/10.0 (SDK, x64)',
         label='.NET 10 SDK',
-        gui_how='Click "Install missing" to install the .NET 10 SDK automatically.')
+        gui_how='Click "Install missing" to install the .NET 10 SDK automatically.',
+        action_kind='setup', url='https://dotnet.microsoft.com/download/dotnet/10.0')
     xl = tc.xlate_exe()
     add('shader translator (dmsh_xlate)', xl.exists(), str(xl),
         'dotnet build dm/gfx/tools/dmsh_xlate -c Release -p:PublishAot=false -o win/build/tools/dmsh_xlate',
         label='Shader translator (dmsh_xlate)',
-        gui_how='Built automatically on your first IPA build once the .NET 10 SDK is installed.')
+        gui_how='Built automatically on your first IPA build once the .NET 10 SDK is installed.',
+        action_kind='setup')
     nx = tc.nx_extract_exe()
     add('package extractor (nx_extract)', nx.exists(), str(nx),
         'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract',
         label='Package extractor (nx_extract)',
-        gui_how='Built automatically on your first IPA build once the .NET 10 SDK is installed.')
+        gui_how='Built automatically on your first IPA build once the .NET 10 SDK is installed.',
+        action_kind='setup')
 
     version = re.search(r'clang version (\d+)', txt_cl)
     add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20,
         (txt_cl.splitlines() or [''])[0],
         'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json',
         label='LLVM Clang 20+',
-        gui_how='Click "Install missing" to install LLVM, or configure a custom LLVM path in win/toolchain.json.')
+        gui_how='Click "Install missing" to install LLVM, or configure a custom LLVM path in win/toolchain.json.',
+        action_kind='setup', url='https://github.com/llvm/llvm-project/releases')
     lld = tc.llvm_tool('ld64.lld')
     add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''),
         'ships with LLVM for Windows (bin/ld64.lld.exe)',
         label='LLVM Mach-O linker (ld64.lld)',
-        gui_how='Included with LLVM. Click "Install missing" to install LLVM.')
+        gui_how='Included with LLVM. Click "Install missing" to install LLVM.',
+        action_kind='setup', url='https://github.com/llvm/llvm-project/releases')
 
     sdk = tc.ios_sdk()
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
@@ -112,7 +122,8 @@ def checks():
         'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"',
         manual=True,
         label='iPhoneOS SDK 26+ (from Xcode)',
-        gui_how='Download Xcode 26 or 27 (.xip) from developer.apple.com/download/all/ and click "Extract Xcode.xip…".')
+        gui_how='Download Xcode 26 or 27 (.xip) from developer.apple.com/download/all/ and click "Extract Xcode.xip…".',
+        action_kind='extract_xip', url='https://developer.apple.com/download/all/')
 
     ios_ok = bool(m_ios and ml_ios and rc_ios == 0)
     mac_ok = bool(m_mac and ml_mac and rc_mac == 0)
@@ -130,20 +141,25 @@ def checks():
         'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"',
         manual=True,
         label='Metal Developer Tools for Windows',
-        gui_how='Install Metal Developer Tools for Windows from developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows, then click "Re-check".')
+        gui_how='Install Metal Developer Tools for Windows from developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows, then click "Re-check".',
+        action_kind='url', url='https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows')
 
-    for tool, how, req, lbl, gui_how in (
+    for tool, how, req, lbl, gui_how, url in (
         ('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True,
-         'SPIRV-Cross (shader compiler)', 'Click "Install missing" to install the Vulkan SDK, or configure a custom path in win/toolchain.json.'),
+         'SPIRV-Cross (shader compiler)', 'Click "Install missing" to install the Vulkan SDK, or configure a custom path in win/toolchain.json.',
+         'https://vulkan.lunarg.com/sdk/home#windows'),
         ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True,
-         'Zstandard (zstd)', 'Click "Install missing" to install Zstandard, or configure a custom path in win/toolchain.json.'),
+         'Zstandard (zstd)', 'Click "Install missing" to install Zstandard, or configure a custom path in win/toolchain.json.',
+         'https://github.com/facebook/zstd/releases'),
         ('glslang', 'Vulkan SDK for Windows; only OpenGL games need it', False,
-         'glslang (optional, OpenGL games)', 'Optional (only OpenGL games need it). Click "Install missing" to install the Vulkan SDK.'),
+         'glslang (optional, OpenGL games)', 'Optional (only OpenGL games need it). Click "Install missing" to install the Vulkan SDK.',
+         'https://vulkan.lunarg.com/sdk/home#windows'),
         ('glslangValidator', 'Vulkan SDK for Windows; only OpenGL games need it', False,
-         'glslangValidator (optional, OpenGL games)', 'Optional (only OpenGL games need it). Click "Install missing" to install the Vulkan SDK.'),
+         'glslangValidator (optional, OpenGL games)', 'Optional (only OpenGL games need it). Click "Install missing" to install the Vulkan SDK.',
+         'https://vulkan.lunarg.com/sdk/home#windows'),
     ):
         p = tc.tool_on_path(tool)
-        add(tool, p, str(p or 'not found'), how, required=req, label=lbl, gui_how=gui_how)
+        add(tool, p, str(p or 'not found'), how, required=req, label=lbl, gui_how=gui_how, action_kind='setup', url=url)
     f = tc.std_font()
     add('standard font (STD_FONT)', f, str(f or ''),
         'any TTF with broad Unicode coverage; set STD_FONT or "std_font"',
