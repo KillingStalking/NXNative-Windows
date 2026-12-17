@@ -28,6 +28,31 @@ class Toolchain(unittest.TestCase):
                 else: os.environ['NXW_METAL_TOOLS'] = old
             self.assertEqual(got, root / 'metal/32023/bin/metal.exe')
 
+    def test_cfg_raises_typed_error_on_invalid_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"ios_sdk": "C:\\Users\\me\\iPhoneOS.sdk"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                with self.assertRaises(toolchain.ToolchainConfigError) as ctx:
+                    toolchain._cfg()
+                self.assertIsInstance(ctx.exception, ValueError)
+                msg = str(ctx.exception)
+                self.assertIn(str(cfg), msg)
+                self.assertIn('line 1', msg)
+                self.assertIn('column', msg)
+                self.assertIn('backslash', msg.lower())
+
+                cfg.write_text('["not", "an", "object"]\n', encoding='utf-8')
+                toolchain._CFG_CACHE = (None, None, None, {})
+                with self.assertRaises(toolchain.ToolchainConfigError):
+                    toolchain._cfg()
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
 
 class Xcrun(unittest.TestCase):
     def test_ios_min_becomes_target(self):
@@ -378,7 +403,10 @@ class ProbeMetalTT(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, '', '')
         build_app.subprocess.run = fake_run
         try:
-            self.assertIn("iOS 27.0", build_app.probe_metal_tt('g18p', '27.0'))
+            err = build_app.probe_metal_tt('g18p', '27.0')
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertIn("iOS 27.0", err)
             self.assertIsNone(build_app.probe_metal_tt('g18p', '26.0'))
         finally:
             build_app.tc.metal_tool = orig_tool
@@ -788,6 +816,225 @@ class Mods(unittest.TestCase):
             idx2 = romfs_image.read_index(dst_img)
             self.assertEqual(_read_entry(dst_img, idx2, 'Extra/new.txt'), b'updated-new-file!')
 
+    def test_discover_and_build_id_preview(self):
+        import mods
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mroot = root / 'mods'
+            match_bid = 'aabbccdd11223344aabbccdd11223344'
+            other_bid = 'deadbeef00000000deadbeef00000000'
+            (mroot / '60fps/exefs').mkdir(parents=True)
+            (mroot / '60fps/exefs/60fps.pchtxt').write_text(f'@nsobid-{match_bid.upper()}\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            (mroot / 'old_patch/exefs').mkdir(parents=True)
+            (mroot / 'old_patch/exefs' / f'{other_bid}.ips').write_bytes(b'PATCHEOF')
+            (mroot / 'hd_textures/romfs/data').mkdir(parents=True)
+            (mroot / 'hd_textures/romfs/data/tex.bin').write_bytes(b'tex')
+            atmo = mroot / 'atmosphere/contents/010015100B514000'
+            (atmo / 'exefs').mkdir(parents=True)
+            (atmo / 'exefs' / f'{match_bid}.ips').write_bytes(b'PATCHEOF')
+            (atmo / 'romfs/data').mkdir(parents=True)
+            (atmo / 'romfs/data/ui.bin').write_bytes(b'ui')
+
+            # Without extracted ExeFS -> code patches are unverified, RomFS-only is none
+            unverified = {e['id']: e for e in mods.discover(mroot)}
+            self.assertEqual(set(unverified), {'60fps', 'old_patch', 'hd_textures', 'atmosphere/contents/010015100B514000'})
+            self.assertEqual(unverified['60fps']['content_type'], 'code')
+            self.assertEqual(unverified['60fps']['patch_count'], 1)
+            self.assertEqual(unverified['60fps']['build_status'], 'unverified')
+            self.assertEqual(unverified['old_patch']['build_status'], 'unverified')
+            self.assertEqual(unverified['hd_textures']['content_type'], 'romfs')
+            self.assertEqual(unverified['hd_textures']['build_status'], 'none')
+            self.assertEqual(unverified['atmosphere/contents/010015100B514000']['content_type'], 'both')
+            self.assertEqual(unverified['atmosphere/contents/010015100B514000']['name'], '010015100B514000 (Atmosphere)')
+
+            # With synthetic 0x50-byte NSO0 header in build_dir/extract/v65536/ExeFS/main (no decompression)
+            build_dir = root / '010015100B514000_build'
+            exefs = build_dir / 'extract/v65536/ExeFS'
+            exefs.mkdir(parents=True)
+            hdr = bytearray(0x50)
+            hdr[0:4] = b'NSO0'
+            hdr[0x40:0x50] = bytes.fromhex(match_bid)
+            (exefs / 'main').write_bytes(bytes(hdr))
+
+            checked = {e['id']: e for e in mods.discover(mroot, build_dir=build_dir, version='v65536')}
+            self.assertEqual(checked['60fps']['build_status'], 'matched')
+            self.assertEqual(checked['60fps']['matched_modules'], ['main'])
+            self.assertEqual(checked['old_patch']['build_status'], 'mismatched')
+            self.assertEqual(checked['hd_textures']['build_status'], 'none')
+            self.assertEqual(checked['atmosphere/contents/010015100B514000']['build_status'], 'matched')
+
+    def test_filtered_find_load_order_and_stamp_invalidation(self):
+        import mods
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import romfs_image
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mroot = root / 'mods'
+            (mroot / '01_alpha/exefs').mkdir(parents=True)
+            (mroot / '01_alpha/exefs/1111.ips').write_bytes(b'PATCHEOF')
+            (mroot / '01_alpha/romfs/data').mkdir(parents=True)
+            (mroot / '01_alpha/romfs/data/a.bin').write_bytes(b'alpha')
+            (mroot / '02_beta/exefs').mkdir(parents=True)
+            (mroot / '02_beta/exefs/2222.ips').write_bytes(b'PATCHEOF')
+            (mroot / '02_beta/romfs/data').mkdir(parents=True)
+            (mroot / '02_beta/romfs/data/a.bin').write_bytes(b'beta')
+
+            # Default None returns all in sorted order
+            p_all, r_all = mods.find(mroot, selected=None)
+            self.assertEqual([p.name for p in p_all], ['1111.ips', '2222.ips'])
+            self.assertEqual([r.parent.name for r in r_all], ['01_alpha', '02_beta'])
+
+            # Empty list disables all
+            self.assertEqual(mods.find(mroot, selected=[]), ([], []))
+
+            # Reversed selection puts 01_alpha last so 01_alpha wins RomFS conflicts
+            p_rev, r_rev = mods.find(mroot, selected=['02_beta', '01_alpha'])
+            self.assertEqual([p.name for p in p_rev], ['2222.ips', '1111.ips'])
+            self.assertEqual([r.parent.name for r in r_rev], ['02_beta', '01_alpha'])
+
+            base_dir = root / 'base'; (base_dir / 'data').mkdir(parents=True)
+            (base_dir / 'data/a.bin').write_bytes(b'stock')
+            out_dir = root / 'merged'
+            logs = []
+            mods.overlay_romfs(base_dir, r_all, out_dir, log=logs.append)
+            self.assertEqual((out_dir / 'data/a.bin').read_bytes(), b'beta')
+
+            # Reordering invalidates stamp and makes alpha win
+            logs.clear()
+            mods.overlay_romfs(base_dir, r_rev, out_dir, log=logs.append)
+            self.assertFalse(any('reusing' in m for m in logs))
+            self.assertEqual((out_dir / 'data/a.bin').read_bytes(), b'alpha')
+
+            # Same for RomFS.img overlay
+            src_img = root / 'RomFS.img'
+            romfs_image.pack(base_dir, src_img)
+            dst_img = root / 'RomFS.mods.img'
+            mods.overlay_romfs_image(src_img, r_all, dst_img, log=lambda _: None)
+            logs.clear()
+            mods.overlay_romfs_image(src_img, r_rev, dst_img, log=logs.append)
+            self.assertFalse(any('reusing' in m for m in logs))
+            idx = romfs_image.read_index(dst_img)
+            _, off, sz = idx['data/a.bin']
+            with open(dst_img, 'rb') as f:
+                f.seek(off)
+                self.assertEqual(f.read(sz), b'alpha')
+
+    def _make_nso(self, path, bid_hex, text_bytes=None):
+        """Write a minimal uncompressed page-aligned NSO0 binary with the given 16-byte build ID."""
+        seg0 = text_bytes if text_bytes is not None else (b'\x00' * 0x1000)
+        seg1 = b'\x00' * 0x1000
+        seg2 = b'\x00' * 0x1000
+        hdr = bytearray(0x100)
+        hdr[0:4] = b'NSO0'
+        struct.pack_into('<I', hdr, 0x0c, 0)   # uncompressed
+        fo0 = 0x100
+        fo1 = fo0 + len(seg0)
+        fo2 = fo1 + len(seg1)
+        struct.pack_into('<III', hdr, 0x10, fo0, 0x0000, len(seg0))
+        struct.pack_into('<III', hdr, 0x20, fo1, len(seg0), len(seg1))
+        struct.pack_into('<III', hdr, 0x30, fo2, len(seg0) + len(seg1), len(seg2))
+        hdr[0x40:0x50] = bytes.fromhex(bid_hex.ljust(32, '0')[:32])
+        Path(path).write_bytes(bytes(hdr) + seg0 + seg1 + seg2)
+
+    def test_inspect_prebuild_issues_and_valid_mods(self):
+        import mods
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # Clean valid mods: zero issues
+            clean = root / 'clean_mods'
+            (clean / '60fps/exefs').mkdir(parents=True)
+            (clean / '60fps/exefs/aabbccdd.ips').write_bytes(b'PATCH' + b'\x00\x01\x00' + b'\x00\x04' + b'\x1f\x20\x03\xd5' + b'EOF')
+            (clean / '60fps/exefs/patch.pchtxt').write_text('@nsobid-AABBCCDD\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            (clean / 'tex/romfs/data').mkdir(parents=True)
+            (clean / 'tex/romfs/data/not_a_code_mod.ips').write_bytes(b'raw romfs data')
+            info_ok = mods.inspect(clean)
+            self.assertEqual(info_ok['issues'], [])
+            self.assertEqual(info_ok['misplaced_ips'], [])
+            self.assertEqual(len(info_ok['patches']), 2)
+            self.assertEqual(len(info_ok['romfs']), 1)
+
+            # Problematic mods: misplaced .ips, invalid IPS header, inactive .pchtxt, malformed line
+            bad = root / 'bad_mods'
+            (bad / 'wrong_dir').mkdir(parents=True)
+            (bad / 'wrong_dir/11223344.ips').write_bytes(b'PATCHEOF')
+            (bad / 'broken_ips/exefs').mkdir(parents=True)
+            (bad / 'broken_ips/exefs/11223344.ips').write_bytes(b'NOT_AN_IPS')
+            (bad / 'inactive/exefs').mkdir(parents=True)
+            (bad / 'inactive/exefs/60fps.pchtxt').write_text('@nsobid-11223344\n00000100 1F2003D5\n', encoding='utf-8')
+            (bad / 'malformed/exefs').mkdir(parents=True)
+            (bad / 'malformed/exefs/bad.pchtxt').write_text('@nsobid-11223344\n@enabled\n00000100 NOTHEX\n', encoding='utf-8')
+            info_bad = mods.inspect(bad)
+            codes = {it['code'] for it in info_bad['issues']}
+            self.assertEqual(codes, {'misplaced_ips', 'invalid_ips', 'inactive_pchtxt', 'malformed_pchtxt'})
+            self.assertEqual(len(info_bad['misplaced_ips']), 1)
+            misplaced_msg = next(it['message'] for it in info_bad['issues'] if it['code'] == 'misplaced_ips')
+            self.assertIn('exefs/', misplaced_msg)
+
+    def test_cuts_for_diagnostics_and_red_warnings(self):
+        import mods
+        bid = 'aabbccdd11223344556677889900aabb'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exe_dir = root / 'ExeFS'; exe_dir.mkdir()
+            self._make_nso(exe_dir / 'main', bid)
+
+            # 1) Valid .ips and .pchtxt apply cleanly with zero [RED] warnings
+            ok_dir = root / 'ok_mods'
+            (ok_dir / 'good/exefs').mkdir(parents=True)
+            ips_data = b'PATCH' + b'\x00\x01\x04' + b'\x00\x04' + b'\x1f\x20\x03\xd5' + b'EOF'
+            p_ips = ok_dir / 'good/exefs' / f'{bid}.ips'
+            p_ips.write_bytes(ips_data)
+            p_pch = ok_dir / 'good/exefs/extra.pchtxt'
+            p_pch.write_text(f'@nsobid-{bid}\n@enabled\n00000108 C0035FD6\n', encoding='utf-8')
+            logs = []
+            cuts, diags = mods.cuts_for([p_ips, p_pch], exe_dir, ['main'], registered={}, log=logs.append, mods_dir=ok_dir)
+            self.assertEqual(len(cuts.get(bid, [])), 2)
+            self.assertTrue(all(x['status'] == 'applied' and x['applied'] == 1 and x['skipped'] == 0 for x in diags))
+            self.assertFalse(any('[RED]' in m for m in logs))
+
+            # 2) Mismatch, overlap, OOB, invalid IPS, inactive pchtxt, malformed pchtxt all emit [RED] + structured diagnostics
+            bad_dir = root / 'bad_mods'
+            (bad_dir / 'm/exefs').mkdir(parents=True)
+            p_mismatch = bad_dir / 'm/exefs/deadbeef11223344.ips'
+            p_mismatch.write_bytes(ips_data)
+            p_invalid = bad_dir / 'm/exefs/bad.ips'
+            p_invalid.write_bytes(b'NOPE!')
+            p_inactive = bad_dir / 'm/exefs/inactive.pchtxt'
+            p_inactive.write_text(f'@nsobid-{bid}\n00000104 1F2003D5\n', encoding='utf-8')
+            p_partial = bad_dir / 'm/exefs/partial.pchtxt'
+            p_partial.write_text(
+                f'@nsobid-{bid}\n@enabled\n'
+                '00000104 1F2003D5\n'      # overlaps registered cut at offset 0x4
+                '00009000 1F2003D5\n'      # out of bounds
+                '00000108 GGGG\n'          # malformed line
+                '0000010C C0035FD6\n',     # valid!
+                encoding='utf-8',
+            )
+            registered = {bid: [[0x4, '00000000', '1f2003d5', 'profile cut']]}
+            logs.clear()
+            cuts2, diags2 = mods.cuts_for(
+                [p_mismatch, p_invalid, p_inactive, p_partial],
+                exe_dir, ['main'], registered=registered, log=logs.append, mods_dir=bad_dir,
+            )
+            self.assertEqual(len(cuts2.get(bid, [])), 1)
+            self.assertEqual(cuts2[bid][0][0], 0x0c)
+            by_file = {Path(d_item['file']).name: d_item for d_item in diags2}
+            self.assertEqual(by_file['deadbeef11223344.ips']['status'], 'skipped')
+            self.assertEqual(by_file['deadbeef11223344.ips']['reasons'][0]['code'], 'build_id_mismatch')
+            self.assertEqual(by_file['bad.ips']['status'], 'skipped')
+            self.assertEqual(by_file['bad.ips']['reasons'][0]['code'], 'invalid_ips')
+            self.assertEqual(by_file['inactive.pchtxt']['status'], 'skipped')
+            self.assertEqual(by_file['inactive.pchtxt']['reasons'][0]['code'], 'inactive_pchtxt')
+            self.assertEqual(by_file['partial.pchtxt']['status'], 'partial')
+            self.assertEqual(by_file['partial.pchtxt']['applied'], 1)
+            partial_codes = {r['code'] for r in by_file['partial.pchtxt']['reasons']}
+            self.assertEqual(partial_codes, {'profile_overlap', 'out_of_bounds', 'malformed_pchtxt'})
+            self.assertTrue(any('[RED]' in m and 'not a module of this game version' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'overlaps a cut' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'missing @enabled' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'malformed patch line' in m for m in logs))
+            self.assertTrue(any('[RED]' in m and 'outside main' in m for m in logs))
+
 
 class UpstreamParity(unittest.TestCase):
     def _shim_env(self):
@@ -991,6 +1238,8 @@ print('signatures ok')
             try:
                 found = biw._discover_mods_dir(['-k', 'prod.keys', str(nsp)])
                 self.assertEqual(found, (root / 'mods').resolve())
+                found_br = biw._discover_mods_dir(['--build-root', str(root / 'builds'), '-k', 'prod.keys', str(nsp)])
+                self.assertEqual(found_br, (root / 'mods').resolve())
             finally:
                 if prev is not None: os.environ['NXW_MODS_DIR'] = prev
 
@@ -1017,6 +1266,143 @@ print('packed_romfs mods ok')
             r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertIn('packed_romfs mods ok', r.stdout)
+
+    def test_mods_selection_forwarding_and_order_in_builder(self):
+        import build_ipa_windows as biw
+        self.assertIsNone(biw._parse_mods_selection(''))
+        self.assertEqual(biw._parse_mods_selection('["b", "a"]'), ['b', 'a'])
+        self.assertEqual(biw._parse_mods_selection('[]'), [])
+        errs = []
+        self.assertIsNone(biw._parse_mods_selection('{bad', log=errs.append))
+        self.assertTrue(errs)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'mods/01_first/romfs').mkdir(parents=True)
+            (root / 'mods/01_first/romfs/hello.txt').write_bytes(b'first')
+            (root / 'mods/02_second/romfs').mkdir(parents=True)
+            (root / 'mods/02_second/romfs/hello.txt').write_bytes(b'second')
+            # Verify _prepare_mod_cuts respects selected_mods by filtering patch files before cuts_for
+            (root / 'mods/01_first/exefs').mkdir(parents=True)
+            (root / 'mods/01_first/exefs/aabb.ips').write_bytes(b'PATCHEOF')
+            (root / 'mods/02_second/exefs').mkdir(parents=True)
+            (root / 'mods/02_second/exefs/ccdd.ips').write_bytes(b'PATCHEOF')
+            seen_patches = []
+            import mods as mods_mod
+            orig_cuts = mods_mod.cuts_for
+            try:
+                def fake_cuts(pfs, *a, **kw):
+                    seen_patches.extend(p.name for p in pfs)
+                    return {}
+                mods_mod.cuts_for = fake_cuts
+                biw._prepare_mod_cuts(root / 'mods', root, ['main'], [], root / 'cuts.json', log=lambda _: None, selected_mods=['02_second'])
+                self.assertEqual(seen_patches, ['ccdd.ips'])
+                seen_patches.clear()
+                self.assertEqual(biw._prepare_mod_cuts(root / 'mods', root, ['main'], [], root / 'cuts.json', log=lambda _: None, selected_mods=[]), (None, None))
+                self.assertEqual(seen_patches, [])
+            finally:
+                mods_mod.cuts_for = orig_cuts
+            code = f"""
+import importlib.util, sys
+from pathlib import Path
+sys.path.insert(0, {str(WIN)!r})
+sys.path.insert(0, {str(REPO / 'dm/tools')!r})
+import build_ipa_windows as biw, romfs_image
+root = Path({str(root)!r})
+base_dir = root / 'base'; base_dir.mkdir()
+(base_dir / 'hello.txt').write_bytes(b'stock')
+game_dir = root / 'v0'; game_dir.mkdir()
+romfs_image.pack(base_dir, game_dir / 'RomFS.img')
+spec = importlib.util.spec_from_file_location('_up_mods_sel', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+up.say = lambda *_a, **_kw: None
+biw.install_hooks(up, repo=Path({str(REPO)!r}), mods_dir=root / 'mods', selected_mods=['02_second', '01_first'])
+out_rfs = up.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000, trinity_overlay=None)
+assert (out_rfs / 'hello.txt').read_bytes() == b'first'
+spec2 = importlib.util.spec_from_file_location('_up_mods_empty', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up2 = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(up2)
+up2.say = lambda *_a, **_kw: None
+biw.install_hooks(up2, repo=Path({str(REPO)!r}), mods_dir=root / 'mods', selected_mods=[])
+out_none = up2.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000, trinity_overlay=None)
+assert (out_none / 'hello.txt').read_bytes() == b'stock'
+print('selected_mods hooks ok')
+"""
+            r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn('selected_mods hooks ok', r.stdout)
+
+    def test_rewrite_emits_mods_event_for_arm32_and_aarch64(self):
+        import build_ipa_windows as biw
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exe_dir = root / 'ExeFS'; exe_dir.mkdir()
+            out_dir = root / 'patched'; out_dir.mkdir()
+            (exe_dir / 'main.npdm').write_bytes(b'META')
+            bid = '11223344556677889900aabbccddeeff'
+            # Minimal uncompressed NSO0
+            seg0 = b'\x00' * 0x100
+            hdr = bytearray(0x100)
+            hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', hdr, 0x10, 0x100, 0, len(seg0))
+            struct.pack_into('<III', hdr, 0x20, 0x200, len(seg0), 0)
+            struct.pack_into('<III', hdr, 0x30, 0x200, len(seg0), 0)
+            hdr[0x40:0x50] = bytes.fromhex(bid)
+            (exe_dir / 'main').write_bytes(bytes(hdr) + seg0)
+
+            mods_dir = root / 'mods'
+            (mods_dir / 'misplaced_mod').mkdir(parents=True)
+            (mods_dir / 'misplaced_mod' / f'{bid}.ips').write_bytes(b'PATCHEOF')
+            (mods_dir / 'fps_mod/exefs').mkdir(parents=True)
+            (mods_dir / 'fps_mod/exefs/wrong.pchtxt').write_text('@nsobid-deadbeef\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+
+            def make_fake_up(is_aarch64):
+                events, says = [], []
+                class FakeProg:
+                    def event(self, ev, **fields): events.append({'ev': ev, **fields})
+                class FakePg:
+                    def aarch64(self, p): return is_aarch64
+                class FakeUp:
+                    BuildError = RuntimeError
+                    TOOL_PATHS = []
+                    PROG = FakeProg()
+                    pg = FakePg()
+                    UE_DECODE_SECS = 1
+                    def patch_files(self, repo, exe, m, gid=None): return []
+                    def rewrite(self, py, repo, exe, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()): return 'rewritten'
+                    def packed_romfs(self, repo, game, app, *, trinity_overlay=None, source=None): return source
+                    def say(self, msg): says.append(msg)
+                return FakeUp(), events, says
+
+            class FakeGame:
+                def modules_in(self, exe): return ['main']
+
+            # 1) ARM32 target emits [RED] warnings + mods event with arm32_unsupported
+            up32, ev32, say32 = make_fake_up(False)
+            biw.install_hooks(up32, repo=REPO, mods_dir=mods_dir)
+            self.assertEqual(up32.rewrite(sys.executable, REPO, exe_dir, out_dir, {}, root / 'logs', FakeGame()), 'rewritten')
+            self.assertEqual(len(ev32), 1)
+            self.assertEqual(ev32[0]['ev'], 'mods')
+            self.assertEqual(ev32[0]['applied_patches'], 0)
+            self.assertEqual(ev32[0]['skipped_files'], 2)
+            all_codes32 = {r['code'] for it in ev32[0]['items'] for r in it['reasons']}
+            self.assertIn('arm32_unsupported', all_codes32)
+            self.assertIn('misplaced_ips', all_codes32)
+            self.assertTrue(any('[RED]' in m and 'ARM32' in m for m in say32))
+
+            # 2) AArch64 target emits [RED] warnings + mods event for misplaced IPS and build-ID mismatch
+            up64, ev64, say64 = make_fake_up(True)
+            biw.install_hooks(up64, repo=REPO, mods_dir=mods_dir)
+            self.assertEqual(up64.rewrite(sys.executable, REPO, exe_dir, out_dir, {}, root / 'logs', FakeGame()), 'rewritten')
+            self.assertEqual(len(ev64), 1)
+            self.assertEqual(ev64[0]['ev'], 'mods')
+            self.assertEqual(ev64[0]['applied_patches'], 0)
+            self.assertEqual(ev64[0]['skipped_files'], 2)
+            all_codes64 = {r['code'] for it in ev64[0]['items'] for r in it['reasons']}
+            self.assertEqual(all_codes64, {'misplaced_ips', 'build_id_mismatch'})
+            self.assertTrue(any('[RED]' in m and 'exefs/' in m for m in say64))
+            self.assertTrue(any('[RED]' in m and 'not a module of this game version' in m for m in say64))
 
 
 class SharedObjCache(unittest.TestCase):
@@ -1047,23 +1433,303 @@ class DoctorAndGui(unittest.TestCase):
         self.assertEqual(len(uni), 1)
         self.assertFalse(uni[0]['required'])
 
+    def test_doctor_manual_metadata_and_standalone_exit(self):
+        import io, doctor
+        rows = doctor.checks()
+        for r in rows:
+            self.assertIn('manual', r)
+            self.assertIsInstance(r['manual'], bool)
+        manual_names = {r['name'] for r in rows if r['manual']}
+        self.assertEqual(manual_names, {'iPhoneOS SDK 26+', 'Metal compiler'})
+        for r in rows:
+            if r['manual']:
+                self.assertTrue(r['required'], f"{r['name']} must remain required=True")
+
+        only_apple_missing = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14.0', 'how': '', 'required': True, 'manual': False},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'extract xip', 'required': True, 'manual': True},
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(doctor, 'checks', return_value=only_apple_missing), \
+             mock.patch.object(sys, 'argv', ['doctor.py']), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = doctor.main()
+        self.assertEqual(rc, 1)
+        self.assertIn('[MISSING] iPhoneOS SDK 26+', buf.getvalue())
+
+        all_ok = [dict(r, ok=True) for r in only_apple_missing]
+        buf = io.StringIO()
+        with mock.patch.object(doctor, 'checks', return_value=all_ok), \
+             mock.patch.object(sys, 'argv', ['doctor.py']), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = doctor.main()
+        self.assertEqual(rc, 0)
+
+    def test_doctor_unified_metal_check_and_missing_count(self):
+        import doctor
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            xl = root / 'dmsh_xlate'; xl.write_bytes(b'')
+            nx = root / 'nx_extract'; nx.write_bytes(b'')
+            font = root / 'font.ttf'; font.write_bytes(b'')
+            fake_tool = root / 'tool'; fake_tool.write_bytes(b'')
+            ios_m = root / 'ios_metal.exe'; ios_m.write_bytes(b'')
+            ios_ml = root / 'ios_metallib.exe'; ios_ml.write_bytes(b'')
+            mac_m = root / 'mac_metal.exe'; mac_m.write_bytes(b'')
+            mac_ml = root / 'mac_metallib.exe'; mac_ml.write_bytes(b'')
+
+            def fake_run(cmd):
+                if '--list-sdks' in cmd: return 0, '10.0.100 [C:\\dotnet\\sdk]'
+                if str(cmd[0]).endswith('clang') or 'clang' in str(cmd[0]): return 0, 'clang version 20.1.0'
+                return 0, 'Apple metal version 32023.850'
+
+            base_patches = [
+                mock.patch.object(doctor.tc, 'WINDOWS', True),
+                mock.patch.object(doctor, '_spec_ok', return_value=True),
+                mock.patch.object(doctor.tc, 'dotnet', return_value=fake_tool),
+                mock.patch.object(doctor.tc, 'llvm_tool', side_effect=lambda n: root / n),
+                mock.patch.object(doctor.tc, 'xlate_exe', return_value=xl),
+                mock.patch.object(doctor.tc, 'nx_extract_exe', return_value=nx),
+                mock.patch.object(doctor.tc, 'tool_on_path', return_value=fake_tool),
+                mock.patch.object(doctor.tc, 'std_font', return_value=font),
+                mock.patch.object(doctor.tc, 'ios_sdk', return_value=None),
+                mock.patch.object(doctor, 'run', side_effect=fake_run),
+            ]
+            with mock.patch.object(doctor.tc, 'metal_tool', return_value=None):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            metal_rows = [r for r in rows if 'Metal compiler' in r['name']]
+            self.assertEqual(len(metal_rows), 1)
+            self.assertEqual(metal_rows[0]['name'], 'Metal compiler')
+            self.assertTrue(metal_rows[0]['required'])
+            self.assertFalse(metal_rows[0]['ok'])
+            bad = [r for r in rows if r['required'] and not r['ok']]
+            self.assertEqual([r['name'] for r in bad], ['iPhoneOS SDK 26+', 'Metal compiler'])
+
+            # Partial failure: only iphoneos present -> macosx missing in detail
+            def only_ios(sdk, name):
+                if sdk == 'iphoneos': return ios_m if name == 'metal' else ios_ml
+                return None
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=only_ios):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertFalse(m_row['ok'])
+            self.assertIn('macosx', m_row['detail'])
+
+            # Partial failure: only macosx present -> iphoneos missing in detail
+            def only_mac(sdk, name):
+                if sdk == 'macosx': return mac_m if name == 'metal' else mac_ml
+                return None
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=only_mac):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertFalse(m_row['ok'])
+            self.assertIn('iphoneos', m_row['detail'])
+
+            # Both present -> passes
+            def both_metal(sdk, name):
+                if sdk == 'iphoneos': return ios_m if name == 'metal' else ios_ml
+                return mac_m if name == 'metal' else mac_ml
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=both_metal):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertTrue(m_row['ok'])
+
+    def test_doctor_gui_guidance_is_plain_language(self):
+        import doctor
+        rows = doctor.checks()
+        by_name = {r['name']: r for r in rows}
+        for r in rows:
+            self.assertIn('label', r)
+            self.assertIn('gui_how', r)
+            gui_how = r['gui_how']
+            for forbidden in ('pip install', 'dotnet build', 'extract_xip.py', 'ios_sdk', 'metal_tools', 'spirv_cross_dir', 'zstd_dir', 'STD_FONT'):
+                self.assertNotIn(forbidden, gui_how, f'{r["name"]} leaked CLI/config token {forbidden!r} in gui_how: {gui_how!r}')
+        self.assertIn('Install missing', by_name['python module lz4.block']['gui_how'])
+        self.assertIn('Install missing', by_name['.NET SDK 10']['gui_how'])
+        self.assertIn('Extract Xcode.xip…', by_name['iPhoneOS SDK 26+']['gui_how'])
+        self.assertIn('automatically', by_name['shader translator (dmsh_xlate)']['gui_how'])
+        self.assertIn('automatically', by_name['package extractor (nx_extract)']['gui_how'])
+
+    def test_doctor_cli_handles_toolchain_config_error(self):
+        import io, json, doctor
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"metal_tools": "C:\\Program Files\\Metal"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, 'argv', ['doctor.py', '--json']), \
+                     mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+                    rc = doctor.main()
+                self.assertEqual(rc, 1)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual(len(parsed), 1)
+                self.assertFalse(parsed[0]['ok'])
+                self.assertTrue(parsed[0]['required'])
+                self.assertIn('line 1', parsed[0]['detail'])
+                self.assertIn('backslash', parsed[0]['detail'].lower())
+
+                out2, err2 = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, 'argv', ['doctor.py']), \
+                     mock.patch.object(sys, 'stdout', out2), mock.patch.object(sys, 'stderr', err2):
+                    rc2 = doctor.main()
+                self.assertEqual(rc2, 1)
+                self.assertIn('[RED]', err2.getvalue())
+                self.assertIn('line 1', err2.getvalue())
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
+    def test_gui_doctor_handles_config_error_and_base_exception_without_hanging(self):
+        import importlib.util, queue
+        from importlib.machinery import SourceFileLoader
+        import doctor
+        loader = SourceFileLoader('_nxw_gui_doc_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_doc_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        class FakeText:
+            def __init__(self): self.chunks = []
+            def winfo_exists(self): return True
+            def configure(self, **_kw): pass
+            def delete(self, *_a): self.chunks.clear()
+            def insert(self, _idx, text, _tag=None): self.chunks.append(text)
+            def text(self): return ''.join(self.chunks)
+
+        class FakeApp:
+            def __init__(self):
+                self.q = queue.Queue()
+                self.doctor_results = None
+                self._doctor_box = FakeText()
+                self.details = False
+                self.pills = []
+                self.logs = []
+            def _pill(self, text, color): self.pills.append((text, color))
+            def _write(self, text, tag=None): self.logs.append(text)
+            def _toggle_details(self): self.details = not self.details
+            _doctor = gui.App._doctor
+            _doctor_done = gui.App._doctor_done
+            _render_doctor_dialog = gui.App._render_doctor_dialog
+
+        # 1. Invalid win/toolchain.json posts actionable error instead of hanging
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"ios_sdk": "C:\\Users\\bad\\iPhoneOS.sdk"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                app = FakeApp()
+                app._doctor()
+                kind, rows = app.q.get(timeout=2)
+                self.assertEqual(kind, 'doctor')
+                app._doctor_done(rows)
+                self.assertEqual(app.pills[-1][0], 'Toolchain config error')
+                dialog_text = app._doctor_box.text()
+                self.assertIn('win/toolchain.json', dialog_text)
+                self.assertIn('line 1', dialog_text)
+                self.assertIn('column', dialog_text)
+                self.assertIn('backslash', dialog_text.lower())
+                log_text = ''.join(app.logs)
+                self.assertNotIn('python win\\doctor.py', log_text)
+                self.assertIn('line 1', log_text)
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
+        # 2. Even a SystemExit inside doctor.checks() still posts a doctor result
+        app2 = FakeApp()
+        with mock.patch.object(doctor, 'checks', side_effect=SystemExit('unexpected exit')):
+            app2._doctor()
+        kind2, rows2 = app2.q.get(timeout=2)
+        self.assertEqual(kind2, 'doctor')
+        self.assertEqual(len(rows2), 1)
+        self.assertFalse(rows2[0]['ok'])
+        self.assertIn('unexpected exit', rows2[0]['detail'])
+
+        # 3. Missing Apple tools render label and gui_how cleanly
+        app3 = FakeApp()
+        app3._doctor_done([
+            {'name': 'iPhoneOS SDK 26+', 'label': 'iPhoneOS SDK 26+ (from Xcode)', 'ok': False,
+             'detail': 'not found', 'how': 'python win/sdk/extract_xip.py <Xcode.xip>',
+             'gui_how': 'Download Xcode 26 or 27 (.xip) and click "Extract Xcode.xip…".', 'required': True},
+            {'name': 'Metal compiler', 'label': 'Metal Developer Tools for Windows', 'ok': False,
+             'detail': 'not found', 'how': 'raw cli',
+             'gui_how': 'Install Metal Developer Tools for Windows, then click "Re-check".', 'required': True},
+        ])
+        self.assertEqual(app3.pills[-1][0], '2 tools missing')
+        dialog3 = app3._doctor_box.text()
+        log3 = ''.join(app3.logs)
+        self.assertIn('iPhoneOS SDK 26+ (from Xcode)', dialog3)
+        self.assertIn('Extract Xcode.xip…', dialog3)
+        self.assertNotIn('extract_xip.py', dialog3)
+        self.assertNotIn('extract_xip.py', log3)
+        self.assertNotIn('python win\\doctor.py', log3)
+
+    def test_doctor_structured_action_fields_and_json_compat(self):
+        import doctor, json
+        rows = doctor.checks()
+        by_name = {r['name']: r for r in rows}
+        for r in rows:
+            for key in ('name', 'ok', 'detail', 'how', 'required'):
+                self.assertIn(key, r)
+        self.assertEqual(by_name['iPhoneOS SDK 26+'].get('action_kind'), 'extract_xip')
+        self.assertTrue(by_name['iPhoneOS SDK 26+'].get('url', '').startswith('https://'))
+        self.assertEqual(by_name['Metal compiler'].get('action_kind'), 'url')
+        self.assertTrue(by_name['Metal compiler'].get('url', '').startswith('https://'))
+        self.assertEqual(by_name['.NET SDK 10'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['LLVM clang (20+)'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['spirv-cross'].get('action_kind'), 'setup')
+        self.assertEqual(by_name['python module lz4.block'].get('action_kind'), 'setup')
+        proc = subprocess.run([sys.executable, str(WIN / 'doctor.py'), '--json'], capture_output=True, text=True)
+        self.assertIn(proc.returncode, (0, 1))
+        parsed = json.loads(proc.stdout)
+        self.assertIsInstance(parsed, list)
+        self.assertEqual(len(parsed), len(rows))
+
     def test_gui_build_cli_args(self):
-        import importlib.util
+        import importlib.util, json
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
         cmd = gui.build_cli_args(
             'D:/Games/Test', keys='D:/keys/prod.keys', out='D:/out.ipa', split=True, iml=False,
             app_name='My Game', lang='ja', bundle_id='org.me.game', show_fps=False,
             icon='D:/icon.png', mods_dir='D:/Games/Test/mods', pso_ios_min='26.0', clean_obj=True,
+            build_root='D:/NXBuilds', shader_files=True, aoc_dir='D:/DLC', program='1', package='v327680',
         )
         for tok in ('-k', 'D:/keys/prod.keys', '-o', 'D:/out.ipa', '--romfs', 'separate',
-                    '--no-entitlements', '--app-name', 'My Game', '-l', 'ja', '--bundle-id', 'org.me.game',
-                    '--no-show-fps', '--icon', 'D:/icon.png', '--mods', 'D:/Games/Test/mods',
-                    '--pso-ios-min', '26.0', '--clean-obj'):
+                    '--shader-files', '--no-entitlements', '--app-name', 'My Game', '-l', 'ja',
+                    '--bundle-id', 'org.me.game', '--no-show-fps', '--icon', 'D:/icon.png',
+                    '--mods', 'D:/Games/Test/mods', '--pso-ios-min', '26.0', '--build-root', 'D:/NXBuilds',
+                    '--aoc-dir', 'D:/DLC', '--program', '1', '-p', 'v327680', '--clean-obj'):
             self.assertIn(tok, cmd)
+        self.assertNotIn('--mods-list', cmd)
+        cmd_sel = gui.build_cli_args('D:/Games/Test', mods_dir='D:/Games/Test/mods', mods_selected=['b', 'a'])
+        idx = cmd_sel.index('--mods-list')
+        self.assertEqual(json.loads(cmd_sel[idx + 1]), ['b', 'a'])
         cap = gui.parse_capture_ipa(
             '[RED] this game compiles shaders only at run time; capture them on your iPhone: '
             '1) Sideload C:\\Users\\Sam\\Documents\\Well Dweller\\WellDweller-capture.ipa and run until the title screen, wait a minute. '
@@ -1076,11 +1742,191 @@ class DoctorAndGui(unittest.TestCase):
         ))
         self.assertIsNone(gui.parse_capture_ipa('[RED] unrelated failure'))
 
+    def test_gui_log_pump_batching_and_cap(self):
+        import importlib.util, queue
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_pump_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_pump_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        self.assertEqual(gui.MAX_LOG_LINES, 2000)
+        self.assertEqual(gui.PUMP_MAX_ITEMS, 500)
+
+        class FakeText:
+            def __init__(self):
+                self.state = 'disabled'
+                self.text = ''
+                self.configure_states = []
+                self.insert_calls = []
+                self.delete_calls = []
+                self.see_calls = []
+
+            def configure(self, **kw):
+                if 'state' in kw:
+                    self.state = kw['state']
+                    self.configure_states.append(self.state)
+
+            def insert(self, index, text, tag=None):
+                assert self.state == 'normal', 'insert called while disabled'
+                assert index == 'end'
+                self.text += text
+                self.insert_calls.append((text, tag))
+
+            def index(self, spec_str):
+                assert spec_str == 'end-1c'
+                parts = self.text.split('\n')
+                return f'{len(parts)}.{len(parts[-1])}'
+
+            def delete(self, start, end):
+                assert self.state == 'normal', 'delete called while disabled'
+                self.delete_calls.append((start, end))
+                if start == '1.0' and end == 'end':
+                    self.text = ''
+                elif start == '1.0' and end.endswith('.0'):
+                    drop = int(end.split('.')[0]) - 1
+                    self.text = '\n'.join(self.text.split('\n')[drop:])
+                else:
+                    raise AssertionError(f'unexpected delete({start!r}, {end!r})')
+
+            def see(self, index):
+                assert self.state == 'normal', 'see called while disabled'
+                self.see_calls.append(index)
+
+            def reset_counts(self):
+                self.configure_states.clear()
+                self.insert_calls.clear()
+                self.delete_calls.clear()
+                self.see_calls.clear()
+
+            def line_count(self):
+                parts = self.text.split('\n')
+                return len(parts) - (1 if parts[-1] == '' else 0)
+
+        class FakeBtn:
+            def set(self, *a, **kw): pass
+
+        def make_app():
+            app = gui.App.__new__(gui.App)
+            app.log = FakeText()
+            app.q = queue.Queue()
+            app.proc = object()
+            app.cap_info = None
+            app.warn = []
+            app.stages = []
+            app.n = 1
+            app.btn = FakeBtn()
+            app._log_buf = []
+            app._log_batching = False
+            app._after_calls = []
+            app.after = lambda ms, fn: app._after_calls.append((ms, fn))
+            return app
+
+        # 1. 1,000-line burst: bounded by PUMP_MAX_ITEMS, 1 see('end') and 1 normal/disabled pair per tick
+        app = make_app()
+        for i in range(1000):
+            app.q.put(('line', f'line {i}'))
+        app._pump()
+        self.assertEqual(app.q.qsize(), 500)
+        self.assertEqual(app.log.line_count(), 500)
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+        self.assertEqual(len(app.log.insert_calls), 1)
+        self.assertEqual(app._after_calls[-1][0], 16)
+
+        app.log.reset_counts()
+        app._pump()
+        self.assertEqual(app.q.qsize(), 0)
+        self.assertEqual(app.log.line_count(), 1000)
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+        self.assertEqual(len(app.log.insert_calls), 1)
+        self.assertEqual(app._after_calls[-1][0], 16)
+
+        # Empty tick does not touch self.log and reschedules at 80 ms
+        app.log.reset_counts()
+        app._pump()
+        self.assertEqual(app.log.see_calls, [])
+        self.assertEqual(app.log.configure_states, [])
+        self.assertEqual(app.log.insert_calls, [])
+        self.assertEqual(app._after_calls[-1][0], 80)
+
+        # 2. Tag boundaries preserved (adjacent equal tags coalesced, distinct tags kept separate)
+        app = make_app()
+        app.q.put(('line', 'plain 1'))
+        app.q.put(('line', 'plain 2'))
+        app.q.put(('line', '[RED] err 1'))
+        app.q.put(('line', 'Error: err 2'))
+        app.q.put(('ev', {'ev': 'stage_end', 'name': 'rewrite', 'elapsed': 3, 'summary': 'ok', 'ok': True, 'k': 1}))
+        app._pump()
+        self.assertEqual(app.log.insert_calls, [
+            ('plain 1\nplain 2\n', None),
+            ('[RED] err 1\nError: err 2\n', 'red'),
+            ('✓  rewrite', 'ok'),
+            ('   3 s · ok\n', 'dim'),
+        ])
+        self.assertEqual(app.log.see_calls, ['end'])
+        self.assertEqual(app.log.configure_states, ['normal', 'disabled'])
+
+        # 3. Line cap trims oldest lines to MAX_LOG_LINES while preserving self.warn and self.cap_info
+        app = make_app()
+        cap_line = (
+            '[RED] this game compiles shaders only at run time; capture them on your iPhone: '
+            '1) Sideload C:\\Games\\Demo\\Demo-capture.ipa and run until the title screen, wait a minute. '
+            '2) Copy "On My iPhone > Demo (capture) > gl_capture" to C:\\Games\\Demo. 3) Run the build again.'
+        )
+        app.q.put(('line', cap_line))
+        app.q.put(('line', 'Error: early warning'))
+        for i in range(2300):
+            app.q.put(('line', f'build line {i}'))
+        while not app.q.empty():
+            app._pump()
+        self.assertEqual(app.log.line_count(), gui.MAX_LOG_LINES)
+        kept = app.log.text.splitlines()
+        self.assertEqual(kept[0], 'build line 300')
+        self.assertEqual(kept[-1], 'build line 2299')
+        self.assertEqual(app.cap_info, (
+            r'C:\Games\Demo\Demo-capture.ipa',
+            'On My iPhone > Demo (capture) > gl_capture',
+            r'C:\Games\Demo',
+        ))
+        self.assertIn(cap_line, app.warn)
+        self.assertIn('Error: early warning', app.warn)
+
+        # 4. _clear_log clears buffered writes and _write outside _pump flushes immediately
+        app = make_app()
+        app._write('immediate\n', 'dim')
+        self.assertEqual(app.log.text, 'immediate\n')
+        self.assertEqual(app.log.state, 'disabled')
+        self.assertEqual(app.log.see_calls, ['end'])
+
+        app.log.reset_counts()
+        app._log_batching = True
+        app._write('buffered before clear\n', None)
+        self.assertEqual(app.log.insert_calls, [])
+        app._clear_log()
+        app._log_batching = False
+        app._flush_log()
+        self.assertEqual(app.log.text, '')
+        self.assertEqual(app.log.insert_calls, [])
+        self.assertEqual(app.log.state, 'disabled')
+
+        # 5. Exception during _pump still flushes buffered output and disables self.log
+        app = make_app()
+        app.q.put(('line', 'before boom'))
+        app.q.put(('ev', None))   # triggers AttributeError in _event
+        with self.assertRaises(AttributeError):
+            app._pump()
+        self.assertFalse(app._log_batching)
+        self.assertEqual(app.log.state, 'disabled')
+        self.assertEqual(app.log.text, 'before boom\n')
+
     def test_gui_palette_wcag_aa_contrast(self):
         import importlib.util
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_palette_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_palette_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -1106,6 +1952,7 @@ class DoctorAndGui(unittest.TestCase):
             ('FAINT on FIELD_HI', gui.FAINT, gui.FIELD_HI),
             ('FAINT on FIELD', gui.FAINT, gui.FIELD),
             ('FAINT on RES_BG', gui.FAINT, gui.RES_BG),
+            ('FAINT on ERR_BG', gui.FAINT, gui.ERR_BG),
             ('FAINT on DROP_BG', gui.FAINT, gui.DROP_BG),
             ('FAINT on CAP_BG', gui.FAINT, gui.CAP_BG),
             ('FAINT on CARD', gui.FAINT, gui.CARD),
@@ -1126,20 +1973,30 @@ class DoctorAndGui(unittest.TestCase):
             ('TEXT on FIELD', gui.TEXT, gui.FIELD),
             ('TEXT on FIELD_HI', gui.TEXT, gui.FIELD_HI),
             ('TEXT on RES_BG', gui.TEXT, gui.RES_BG),
+            ('TEXT on ERR_BG', gui.TEXT, gui.ERR_BG),
+            ('TEXT on ERR_BG_HI', gui.TEXT, gui.ERR_BG_HI),
             ('TEXT on CAP_BG', gui.TEXT, gui.CAP_BG),
             ('TEXT on DROP_BG', gui.TEXT, gui.DROP_BG),
             ('MUTED on BG', gui.MUTED, gui.BG),
             ('MUTED on CARD', gui.MUTED, gui.CARD),
             ('MUTED on FIELD', gui.MUTED, gui.FIELD),
             ('MUTED on RES_BG', gui.MUTED, gui.RES_BG),
+            ('MUTED on ERR_BG', gui.MUTED, gui.ERR_BG),
             ('MUTED on CAP_BG', gui.MUTED, gui.CAP_BG),
             ('OK on CARD', gui.OK, gui.CARD),
             ('OK on FIELD', gui.OK, gui.FIELD),
             ('OK on RES_BG', gui.OK, gui.RES_BG),
             ('OK on LOG_BG', gui.OK, gui.LOG_BG),
+            ('WARN on BG', gui.WARN, gui.BG),
+            ('WARN on CARD', gui.WARN, gui.CARD),
+            ('WARN on FIELD', gui.WARN, gui.FIELD),
+            ('WARN on RES_BG', gui.WARN, gui.RES_BG),
+            ('WARN on LOG_BG', gui.WARN, gui.LOG_BG),
             ('BAD on BG', gui.BAD, gui.BG),
             ('BAD on CARD', gui.BAD, gui.CARD),
             ('BAD on FIELD', gui.BAD, gui.FIELD),
+            ('BAD on ERR_BG', gui.BAD, gui.ERR_BG),
+            ('BAD on PINK_DEEP', gui.BAD, gui.PINK_DEEP),
             ('BAD on LOG_BG', gui.BAD, gui.LOG_BG),
             ('PINK on BG', gui.PINK, gui.BG),
             ('PINK on CARD', gui.PINK, gui.CARD),
@@ -1149,6 +2006,19 @@ class DoctorAndGui(unittest.TestCase):
             ('PINK_HI on CARD', gui.PINK_HI, gui.CARD),
             ('PINK_HI on PINK_DEEP', gui.PINK_HI, gui.PINK_DEEP),
             ('PINK_HI on LOG_BG', gui.PINK_HI, gui.LOG_BG),
+            # Pre-build compatibility warning banner & freshness badges
+            ('WARN on WARN_BG', gui.WARN, gui.WARN_BG),
+            ('WARN on BG', gui.WARN, gui.BG),
+            ('WARN on CARD', gui.WARN, gui.CARD),
+            ('TEXT on WARN_BG', gui.TEXT, gui.WARN_BG),
+            ('MUTED on WARN_BG', gui.MUTED, gui.WARN_BG),
+            ('FAINT on WARN_BG', gui.FAINT, gui.WARN_BG),
+            ('PINK on WARN_BG', gui.PINK, gui.WARN_BG),
+            ('PINK_HI on WARN_BG', gui.PINK_HI, gui.WARN_BG),
+            ('TEXT on WARN_LO', gui.TEXT, gui.WARN_LO),
+            ('TEXT on WARN_ACT', gui.TEXT, gui.WARN_ACT),
+            ('INFO on CARD', gui.INFO, gui.CARD),
+            ('INFO on BG', gui.INFO, gui.BG),
         ]
         for name, fg, bg in text_pairs:
             ratio = contrast(fg, bg)
@@ -1158,20 +2028,418 @@ class DoctorAndGui(unittest.TestCase):
             ('BORDER on FIELD', gui.BORDER, gui.FIELD),
             ('BORDER on CARD', gui.BORDER, gui.CARD),
             ('BORDER on BG', gui.BORDER, gui.BG),
+            ('FOCUS_COLOR on BG', gui.FOCUS_COLOR, gui.BG),
+            ('GRAD[0] on BG', gui.GRAD[0], gui.BG),
+            ('GRAD[1] on BG', gui.GRAD[1], gui.BG),
+            ('GRAD_HI[0] on BG', gui.GRAD_HI[0], gui.BG),
+            ('GRAD_HI[1] on BG', gui.GRAD_HI[1], gui.BG),
             ('SCROLL_THUMB on BG', gui.SCROLL_THUMB, gui.BG),
             ('SCROLL_ARROW on SCROLL_THUMB', gui.SCROLL_ARROW, gui.SCROLL_THUMB),
             ('DROP_OUTLINE on CARD', gui.DROP_OUTLINE, gui.CARD),
             ('RES_OUTLINE on BG', gui.RES_OUTLINE, gui.BG),
+            ('ERR_OUTLINE on BG', gui.ERR_OUTLINE, gui.BG),
             ('Choice radio ring (FAINT) on FIELD', gui.FAINT, gui.FIELD),
             ('GRAD[0] on FIELD', gui.GRAD[0], gui.FIELD),
             ('GRAD[1] on FIELD', gui.GRAD[1], gui.FIELD),
+            ('WARN_OUTLINE on BG', gui.WARN_OUTLINE, gui.BG),
+            ('WARN_OUTLINE on WARN_BG', gui.WARN_OUTLINE, gui.WARN_BG),
         ]
         for name, fg, bg in nontext_pairs:
             ratio = contrast(fg, bg)
             self.assertGreaterEqual(ratio, 3.0, f'{name} contrast {ratio:.2f}:1 < 3.0:1')
 
+    def test_build_button_focus_ring_inset_geometry(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_btn_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_btn_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        pad = gui.BuildButton.PAD
+        height = gui.BuildButton.H
+        self.assertEqual(height - 2 * pad, 52, 'BuildButton pill height should remain 52px')
+        self.assertGreaterEqual(pad - gui.FOCUS_THICKNESS, 2, 'BuildButton pill inset must exceed FOCUS_THICKNESS by at least 2px')
+
+        class FakeBuildButton:
+            PAD = gui.BuildButton.PAD
+            H = gui.BuildButton.H
+            _pill = gui.BuildButton._pill
+            draw = gui.BuildButton.draw
+
+            def __init__(self, width, state='ready', hover=False, focused=True, frac=0.5):
+                self._w = width
+                self.state = state
+                self.hover = hover
+                self.focused = focused
+                self.frac = frac
+                self.label = 'Build IPA'
+                self.shapes = []
+
+            def delete(self, _tag):
+                self.shapes.clear()
+
+            def winfo_width(self):
+                return self._w
+
+            def create_polygon(self, pts, **kw):
+                xs, ys = pts[0::2], pts[1::2]
+                self.shapes.append(('polygon', (min(xs), min(ys), max(xs), max(ys)), kw))
+
+            def create_oval(self, x0, y0, x1, y1, **kw):
+                self.shapes.append(('oval', (x0, y0, x1, y1), kw))
+
+            def create_rectangle(self, x0, y0, x1, y1, **kw):
+                self.shapes.append(('rect', (x0, y0, x1, y1), kw))
+
+            def create_text(self, *_args, **_kw):
+                pass
+
+        # Narrow widths must return safely without drawing inverted coordinates
+        for narrow in (0, 9, 2 * pad + 3):
+            btn = FakeBuildButton(narrow, state='ready', focused=True)
+            btn.draw()
+            self.assertEqual(btn.shapes, [], f'narrow width {narrow} should skip drawing')
+
+        w = 400
+        for state, hover, frac in (
+            ('ready', False, 0.0),
+            ('ready', True, 0.0),
+            ('done', False, 1.0),
+            ('disabled', False, 0.0),
+            ('running', False, 0.45),
+        ):
+            btn = FakeBuildButton(w, state=state, hover=hover, focused=True, frac=frac)
+            btn.draw()
+            ring_shapes = [
+                (kind, bbox, kw) for kind, bbox, kw in btn.shapes
+                if kw.get('outline') == gui.FOCUS_COLOR and kw.get('width') == gui.FOCUS_THICKNESS
+            ]
+            self.assertEqual(len(ring_shapes), 1, f'{state} should draw one focus ring')
+            _, (rx0, ry0, rx1, ry1), _ = ring_shapes[0]
+            half_ring = gui.FOCUS_THICKNESS / 2.0
+            inner_left = rx0 + half_ring
+            inner_top = ry0 + half_ring
+            inner_right = rx1 - half_ring
+            inner_bottom = ry1 - half_ring
+
+            pill_shapes = [
+                (kind, bbox, kw) for kind, bbox, kw in btn.shapes
+                if not (kw.get('outline') == gui.FOCUS_COLOR and kw.get('width') == gui.FOCUS_THICKNESS)
+            ]
+            self.assertTrue(pill_shapes, f'{state} should draw pill/track geometry')
+            for kind, (x0, y0, x1, y1), _ in pill_shapes:
+                self.assertLessEqual(x0, x1, f'{state} {kind} has inverted x coords')
+                self.assertLessEqual(y0, y1, f'{state} {kind} has inverted y coords')
+                self.assertGreaterEqual(x0 - inner_left, 2.0, f'{state} {kind} left gap < 2px')
+                self.assertGreaterEqual(y0 - inner_top, 2.0, f'{state} {kind} top gap < 2px')
+                self.assertGreaterEqual(inner_right - x1, 2.0, f'{state} {kind} right gap < 2px')
+                self.assertGreaterEqual(inner_bottom - y1, 2.0, f'{state} {kind} bottom gap < 2px')
+
+    def _load_gui_mod(self, name='_nxw_gui_helpers_mod'):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader(name, loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+        return gui
+
+    def test_gui_select_root_error(self):
+        gui = self._load_gui_mod('_nxw_gui_select_err')
+        # Prefers the first [RED] line over later [RED] lines and over generic Error lines
+        self.assertEqual(
+            gui.select_root_error(
+                ['[RED] prod.keys has no master_key_12', '[RED] trailing wrapper summary'],
+                ['RuntimeError: stage failed', 'BuildError: exited 1'],
+            ),
+            'prod.keys has no master_key_12',
+        )
+        # Falls back to the first generic Error line when there are no [RED] lines
+        self.assertEqual(
+            gui.select_root_error([], ['  ', 'BuildError: NSZ / XCZ files need the nsz tool', 'Error: exit 1']),
+            'BuildError: NSZ / XCZ files need the nsz tool',
+        )
+        # Returns fallback when both lists are empty
+        self.assertEqual(gui.select_root_error([], [], fallback='Builder exit 1'), 'Builder exit 1')
+        self.assertEqual(gui.select_root_error([], []), '')
+
+    def test_gui_resolve_logs_dir(self):
+        gui = self._load_gui_mod('_nxw_gui_resolve_logs')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game_dir = root / 'GameFolder'
+            game_dir.mkdir()
+            tid = '010015100B514000'
+            build_dir = root / 'CustomWork'
+            build_dir.mkdir()
+
+            # Neither logs dir exists yet -> falls back to existing parent build_dir
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), build_dir)
+
+            # Fallback to <game_dir>/<title_id>_build/logs when build_dir has no logs/
+            tid_logs = game_dir / f'{tid}_build' / 'logs'
+            tid_logs.mkdir(parents=True)
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), tid_logs)
+
+            # Prefers <build_dir>/logs when it exists
+            bd_logs = build_dir / 'logs'
+            bd_logs.mkdir()
+            self.assertEqual(gui.resolve_logs_dir(build_dir=build_dir, game_dir=game_dir, title_id=tid), bd_logs)
+
+            # Fails before creating build_dir or logs -> falls back to game_dir
+            self.assertEqual(
+                gui.resolve_logs_dir(build_dir=root / 'missing_build', game_dir=game_dir, title_id='0100000000000000'),
+                game_dir,
+            )
+
+            # Nothing exists on disk -> None
+            self.assertIsNone(
+                gui.resolve_logs_dir(build_dir=root / 'nope', game_dir=root / 'also_nope', title_id=tid)
+            )
+
+    def test_gui_match_error_hint(self):
+        gui = self._load_gui_mod('_nxw_gui_match_hint')
+        h_nsz = gui.match_error_hint(
+            'NSZ / XCZ files need the nsz tool in the current Python (python.exe: pip install nsz)'
+        )
+        self.assertIsNotNone(h_nsz)
+        self.assertEqual(h_nsz['action'], 'install_nsz')
+
+        h_keys = gui.match_error_hint(
+            'game.nsp: prod.keys has no master_key_12 (master key 12): the keys are older than the game'
+        )
+        self.assertIsNotNone(h_keys)
+        self.assertEqual(h_keys['action'], 'pick_keys')
+
+        h_doc = gui.match_error_hint(
+            'missing on this PC: Metal compiler (iphoneos) (python win/doctor.py lists them)'
+        )
+        self.assertIsNotNone(h_doc)
+        self.assertEqual(h_doc['action'], 'open_doctor')
+
+        self.assertIsNone(gui.match_error_hint('unexpected shader opcode 0x99'))
+        self.assertIsNone(gui.match_error_hint(''))
+
+    def test_gui_format_diagnostics(self):
+        gui = self._load_gui_mod('_nxw_gui_format_diag')
+        doc = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14.0', 'required': True},
+            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'detail': 'not found', 'required': True},
+            {'name': 'unicorn', 'ok': False, 'detail': '', 'required': False},
+        ]
+        txt = gui.format_diagnostics(
+            root_error=r'Failed reading C:\Users\Alice\Games\Title\game.nsp',
+            exit_code=1,
+            stage='extract',
+            doctor_results=doc,
+            recent_lines=[
+                'Game input  /home/alice/Games/Title',
+                r'[RED] Failed reading C:\Users\Alice\Games\Title\game.nsp',
+            ],
+            logs_dir=r'C:\Users\Alice\Games\Title\010015100B514000_build\logs',
+            home=r'C:\Users\Alice',
+        )
+        self.assertIn('Exit code: 1', txt)
+        self.assertIn('Failing stage: extract', txt)
+        self.assertIn('Toolchain:', txt)
+        self.assertIn('[ok] Python 3.12+: 3.14.0', txt)
+        self.assertIn('[MISSING] Metal compiler (iphoneos): not found', txt)
+        self.assertIn('[missing (optional)] unicorn', txt)
+        self.assertIn('Recent log lines:', txt)
+        # Home paths redacted (both Windows and POSIX)
+        self.assertNotIn('Alice', txt)
+        self.assertNotIn('/home/alice', txt)
+        self.assertIn('<HOME>', txt)
+        self.assertIn('/home/<USER>', txt)
+
+        # Empty doctor_results omits the Toolchain section instead of blocking
+        txt_no_doc = gui.format_diagnostics(
+            root_error='Builder exit 2',
+            exit_code=2,
+            stage='rewrite',
+            doctor_results=[],
+            recent_lines=['line 1'],
+            home='/home/alice',
+        )
+        self.assertNotIn('Toolchain:', txt_no_doc)
+        self.assertIn('Error: Builder exit 2', txt_no_doc)
+
+    def test_gui_font_metric_sizing_formulas(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_sizing_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_sizing_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        # Base 100% metrics typical of Segoe UI Variable at 96 DPI; scaled to 150% and 200%.
+        scales = (1.0, 1.5, 2.0)
+
+        # Ghost: width accommodates text + pill caps, height grows with line height
+        ghost_dims = [gui.ghost_size(48 * s, 16 * s) for s in scales]
+        self.assertEqual(ghost_dims[0][1], 32)
+        self.assertGreater(ghost_dims[1][1], ghost_dims[0][1])
+        self.assertGreater(ghost_dims[2][1], ghost_dims[1][1])
+        for s, (w, h) in zip(scales, ghost_dims):
+            self.assertGreaterEqual(w - h, int(48 * s))
+            self.assertGreaterEqual(h, int(16 * s) + 14)
+
+        # Badge & logo box_size: respects minimum box at 100%, expands cleanly at 150%/200%
+        badge_dims = [gui.box_size(26 * s, 14 * s, min_w=32, min_h=32) for s in scales]
+        self.assertEqual(badge_dims[0][1], 32)
+        self.assertGreater(badge_dims[2][0], badge_dims[1][0])
+        self.assertGreater(badge_dims[2][1], badge_dims[0][1])
+        for s, (w, h) in zip(scales, badge_dims):
+            self.assertGreaterEqual(w, int(26 * s) + 12)
+            self.assertGreaterEqual(h, int(14 * s) + 10)
+
+        logo_dims = [gui.box_size(28 * s, 26 * s, min_w=46, min_h=46, pad_x=16, pad_y=16, square=True) for s in scales]
+        self.assertEqual(logo_dims[0], (46, 46))
+        for s, (w, h) in zip(scales, logo_dims):
+            self.assertEqual(w, h)
+            self.assertGreaterEqual(w, int(28 * s) + 16)
+            self.assertGreaterEqual(h, int(26 * s) + 16)
+        self.assertGreater(logo_dims[2][0], logo_dims[1][0])
+
+        # BuildButton height: preserves 58px at 100% and grows at 150%/200%
+        btn_heights = [gui.build_button_height(23 * s) for s in scales]
+        self.assertEqual(btn_heights[0], 58)
+        self.assertGreater(btn_heights[1], btn_heights[0])
+        self.assertGreater(btn_heights[2], btn_heights[1])
+        for s, h in zip(scales, btn_heights):
+            self.assertGreaterEqual(h, int(23 * s) + 24)
+
+        # Status pill: resizes width and height to fit dot + measured text
+        pill_dims = [gui.pill_size(110 * s, 15 * s) for s in scales]
+        self.assertEqual(pill_dims[0][1], 30)
+        for s, (w, h, dot_d, text_x) in zip(scales, pill_dims):
+            self.assertGreaterEqual(dot_d, 8)
+            self.assertGreater(text_x, 14 + dot_d)
+            self.assertGreaterEqual(w, text_x + int(110 * s) + 14)
+            self.assertGreaterEqual(h, int(15 * s) + 10)
+        self.assertGreater(pill_dims[2][0], pill_dims[1][0])
+        self.assertGreater(pill_dims[2][1], pill_dims[1][1])
+
+        # Drop zone: computes non-overlapping vertical offsets and grows when text wraps
+        drop_100 = gui.drop_metrics(600, 30, 320, 18, 340, 15)
+        drop_150 = gui.drop_metrics(600, 45, 480, 27, 510, 22.5)
+        drop_200 = gui.drop_metrics(600, 60, 640, 36, 680, 30)
+        for dm in (drop_100, drop_150, drop_200):
+            self.assertGreater(dm['title_y'], dm['circle_y2'])
+            self.assertGreater(dm['sub_y'], dm['title_y'])
+            self.assertGreater(dm['height'], dm['sub_y'])
+        self.assertGreater(drop_150['height'], drop_100['height'])
+        self.assertGreater(drop_200['height'], drop_150['height'])
+        # Narrow container forces wrapping and increases height
+        drop_narrow = gui.drop_metrics(300, 30, 320, 18, 340, 15)
+        self.assertGreater(drop_narrow['height'], drop_100['height'])
+
+        # Games.Treeview rowheight: preserves 39px at 100% and grows at 150%/200%
+        row_heights = [gui.treeview_rowheight(18 * s) for s in scales]
+        self.assertEqual(row_heights[0], 39)
+        self.assertGreater(row_heights[1], row_heights[0])
+        self.assertGreater(row_heights[2], row_heights[1])
+        for s, rh in zip(scales, row_heights):
+            self.assertGreaterEqual(rh, int(18 * s) + 16)
+
+    def test_gui_mod_formatting_and_live_validation(self):
+        import importlib.util, time, tkinter as tk
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_mods_test', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_mods_test', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        # Pure formatting checks
+        txt, col = gui.format_prebuild_mods_status(True, '/no/such/dir', None, None)
+        self.assertEqual(col, gui.WARN)
+        self.assertIn('not found', txt)
+
+        txt, col = gui.format_prebuild_mods_status(
+            True, '/m', Path('/m'),
+            {'patches': [Path('/m/a/exefs/x.pchtxt')], 'romfs': [], 'names': ['a'], 'misplaced_ips': [], 'issues': []},
+        )
+        self.assertNotEqual(col, gui.OK)
+        self.assertIn('verified during build', txt)
+
+        txt, col = gui.format_prebuild_mods_status(
+            True, '/m', Path('/m'),
+            {'patches': [], 'romfs': [], 'names': [], 'misplaced_ips': [Path('/m/a/x.ips')],
+             'issues': [{'file': 'a/x.ips', 'mod': 'a', 'code': 'misplaced_ips', 'message': 'IPS file is outside an exefs/ subfolder; move it into exefs/ so it can load.'}]},
+        )
+        self.assertEqual(col, gui.WARN)
+        self.assertIn('exefs/', txt)
+
+        post_skip = gui.format_postbuild_mods_summary({
+            'applied_files': 0, 'skipped_files': 1, 'partial_files': 0,
+            'applied_patches': 0, 'skipped_patches': 1, 'romfs_dirs': 0,
+            'items': [{'file': '60fps/patch.pchtxt', 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                       'reasons': [{'code': 'build_id_mismatch', 'message': 'wrong game version', 'count': 1}]}],
+        })
+        self.assertIsNotNone(post_skip)
+        self.assertEqual(post_skip[1], gui.WARN)
+        self.assertIn('0 code patch(es) applied', post_skip[0])
+        self.assertIn('1 mod file(s) skipped', post_skip[0])
+        self.assertIn('wrong game version', post_skip[0])
+
+        # Live Tkinter App test when a display (or xvfb-run) is available
+        try:
+            probe = tk.Tk(); probe.destroy()
+        except tk.TclError:
+            return
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bad_mods = root / 'bad_mods'
+            (bad_mods / 'my_mod').mkdir(parents=True)
+            (bad_mods / 'my_mod/aabbccdd.ips').write_bytes(b'PATCHEOF')
+            good_mods = root / 'good_mods'
+            (good_mods / 'my_mod/exefs').mkdir(parents=True)
+            (good_mods / 'my_mod/exefs/aabbccdd.pchtxt').write_text('@nsobid-AABBCCDD\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            fake_ipa = root / 'Game.ipa'; fake_ipa.write_bytes(b'PK')
+
+            with mock.patch.object(gui, 'load_settings', return_value={}), \
+                    mock.patch.object(gui, 'save_settings'), \
+                    mock.patch.object(gui.App, '_doctor', lambda self: None), \
+                    mock.patch.object(gui.App, '_updates', lambda self, silent=False: None):
+                app = gui.App()
+                try:
+                    # Editing mods_var directly (without clicking Browse/Auto/Advanced) updates mods_lbl immediately
+                    app.mods_var.set(str(bad_mods))
+                    self.assertEqual(app.mods_lbl.cget('fg'), gui.WARN)
+                    self.assertIn('exefs/', app.mods_lbl.cget('text'))
+
+                    app.mods_var.set(str(good_mods))
+                    self.assertNotEqual(app.mods_lbl.cget('fg'), gui.OK)
+                    self.assertIn('verified during build', app.mods_lbl.cget('text'))
+
+                    # Simulate completed build with skipped mods while details stays collapsed
+                    if app.details:
+                        app._toggle_details()
+                    self.assertFalse(app.details)
+                    app.current = {'name': 'Test Game', 'files': []}
+                    app.started = time.time() - 5
+                    app.warn = ['mod 60fps/patch.pchtxt: wrong game version']
+                    app.out_ipa = str(fake_ipa)
+                    app._event({
+                        'ev': 'mods',
+                        'applied_files': 0, 'skipped_files': 1, 'partial_files': 0,
+                        'applied_patches': 0, 'skipped_patches': 1, 'romfs_dirs': 0,
+                        'items': [{'file': '60fps/patch.pchtxt', 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                                   'reasons': [{'code': 'build_id_mismatch', 'message': 'wrong game version', 'count': 1}]}],
+                    })
+                    with mock.patch.object(app.library, 'finish'):
+                        app._done(0)
+                    self.assertFalse(app.details)
+                    self.assertEqual(app.res_mods.winfo_manager(), 'pack')
+                    self.assertIn('1 mod file(s) skipped', app.res_mods.cget('text'))
+                    self.assertIn('wrong game version', app.res_mods.cget('text'))
+                finally:
+                    app.destroy()
+
     def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
-        import love_shaders, zbic
+        import love_shaders, zbic  # pyright: ignore[reportMissingImports]  # optional zbic package (installed in win-tests.yml)
         # Build a minimal valid ZBIC-compressed NSO0 (flag bit 7 + segment 0/1/2 compressed bits)
         seg0 = b'\x1f\x20\x03\xd5' * (0x1000 // 4)
         seg1 = b'not-a-love-game\0' + b'\0' * (0x1000 - 16)
@@ -1196,6 +2464,290 @@ class DoctorAndGui(unittest.TestCase):
             self.assertEqual(len(img), 0x3000)
             self.assertIn(b'not-a-love-game', img)
             self.assertFalse(love_shaders.is_love(p))
+
+
+class GuiAccessibility(unittest.TestCase):
+    @staticmethod
+    def _load_gui():
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_a11y_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_a11y_mod', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def _make_app(self, gui, tmpdir):
+        import tkinter as tk
+        try:
+            probe = tk.Tk()
+            probe.destroy()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk display unavailable: {exc}')
+        state_dir = Path(tmpdir) / 'state'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        patches = [
+            mock.patch.object(gui, 'STATE', state_dir),
+            mock.patch.object(gui, 'SETTINGS', state_dir / 'settings.json'),
+            mock.patch.object(gui, 'load_settings', return_value={'check_updates': False}),
+            mock.patch.object(gui, 'save_settings', lambda d: None),
+            mock.patch.object(gui.App, '_doctor', lambda self: None),
+            mock.patch.object(gui.App, '_updates', lambda self, automatic=False: None),
+            mock.patch.object(gui.App, '_pump', lambda self: None),
+            mock.patch.object(gui.App, '_tick', lambda self: None),
+            mock.patch.object(gui, 'dark_title_bar', lambda w: None),
+            mock.patch.object(gui, 'enable_file_drop', lambda w, cb: None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        app = gui.App()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.geometry('640x480')
+        app.update_idletasks()
+        app.update()
+        app._fit_all()
+        app.update_idletasks()
+        app.update()
+        return app
+
+    @staticmethod
+    def _focus_chain(root, limit=200):
+        chain = []
+        w = root
+        for _ in range(limit):
+            nxt = w.tk_focusNext()
+            if nxt is None or nxt in chain:
+                break
+            chain.append(nxt)
+            w = nxt
+        return chain
+
+    def test_scroll_into_view_fraction_math(self):
+        gui = self._load_gui()
+        fn = gui.scroll_into_view_fraction
+        # Content fits entirely in viewport -> no scroll
+        self.assertIsNone(fn(100, 140, 400, 0.0, 1.0))
+        self.assertIsNone(fn(100, 140, 0, 0.0, 0.5))
+        # Already visible inside [0, 400] of 1000 -> no scroll
+        self.assertIsNone(fn(100, 150, 1000, 0.0, 0.4, pad=16))
+        # Below viewport [0, 400] of 1000 -> scrolls down with padding
+        frac = fn(500, 550, 1000, 0.0, 0.4, pad=16)
+        self.assertIsNotNone(frac)
+        self.assertAlmostEqual(frac, (550 + 16 - 400) / 1000, places=6)
+        # Above viewport [400, 800] of 1000 -> scrolls up with padding
+        frac_up = fn(200, 240, 1000, 0.4, 0.8, pad=16)
+        self.assertIsNotNone(frac_up)
+        self.assertAlmostEqual(frac_up, (200 - 16) / 1000, places=6)
+        # Widget taller than viewport -> aligns top of widget with viewport top
+        frac_tall = fn(500, 980, 1000, 0.0, 0.4, pad=16)
+        self.assertIsNotNone(frac_tall)
+        self.assertAlmostEqual(frac_tall, (500 - 16) / 1000, places=6)
+        # Clamped at top boundary -> already at 0.0 returns None
+        self.assertIsNone(fn(4, 34, 1000, 0.0, 0.4, pad=16))
+        # Clamped at bottom boundary -> already at 0.6 returns None
+        self.assertIsNone(fn(960, 995, 1000, 0.6, 1.0, pad=16))
+
+    def test_dialogs_use_accessible_dialog_helper(self):
+        src = (WIN / 'gui.pyw').read_text(encoding='utf-8')
+        self.assertIn('class AccessibleDialog(tk.Toplevel):', src)
+        self.assertNotIn('tk.Toplevel(self)', src)
+
+    def test_accessible_dialog_lifecycle_and_destroyed_opener(self):
+        import tkinter as tk
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            opener = tk.Button(app, text='Open')
+            opener.pack()
+            app.update()
+            opener.focus_force()
+            app.update()
+            dlg = gui.AccessibleDialog(app, title='Test Dialog', geometry='300x200')
+            entry = tk.Entry(dlg)
+            entry.pack()
+            dlg.set_initial_focus(entry)
+            app.update_idletasks()
+            app.update()
+            self.assertEqual(str(dlg.transient()), str(app))
+            self.assertIs(dlg.focus_get() or dlg.focus_lastfor(), entry)
+            # Escape closes and restores focus to opener
+            dlg.event_generate('<Escape>')
+            app.update_idletasks()
+            app.update()
+            self.assertFalse(dlg.winfo_exists())
+            self.assertIs(app.focus_get() or app.focus_lastfor(), opener)
+            # Destroyed opener does not raise on close
+            temp_opener = tk.Button(app, text='Temp')
+            temp_opener.pack()
+            app.update()
+            temp_opener.focus_force()
+            app.update()
+            dlg2 = gui.AccessibleDialog(app, title='Test Dialog 2', geometry='300x200')
+            temp_opener.destroy()
+            dlg2.close()
+            self.assertFalse(dlg2.winfo_exists())
+
+    def test_creation_order_nav_actions_browse_and_doctor(self):
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            chain = self._focus_chain(app, limit=300)
+            link_texts = [w.cget('text') for w in chain if isinstance(w, gui.Link)]
+            # nav visual left-to-right order: Library, Queue, History, Updates, Cache
+            nav_expected = ['Library', 'Queue  0', 'History', 'Updates', 'Cache']
+            nav_indices = [link_texts.index(t) for t in nav_expected]
+            self.assertEqual(nav_indices, sorted(nav_indices), f'nav order wrong: {link_texts}')
+            # Card 1 actions visual left-to-right order: New game, Add to queue, Save to library
+            act_expected = ['New game', 'Add to queue', 'Save to library']
+            act_indices = [link_texts.index(t) for t in act_expected]
+            self.assertEqual(act_indices, sorted(act_indices), f'actions order wrong: {link_texts}')
+
+            # _browse: table precedes footer action buttons
+            sample_nsp = Path(d) / 'Sample [0100000000000000].nsp'
+            sample_nsp.write_bytes(b'nsp')
+            app.library.remember(gui.library.selection([sample_nsp], {}))
+            win = app._browse('Library')
+            app.update_idletasks(); app.update()
+            b_chain = self._focus_chain(win, limit=100)
+            table_idx = b_chain.index(win.table)
+            footer_btns = [w for w in win.footer.winfo_children() if w in b_chain]
+            self.assertTrue(footer_btns)
+            self.assertTrue(all(table_idx < b_chain.index(b) for b in footer_btns))
+            win.close()
+
+            # _open_doctor: top actions and tool paths precede structured check canvas
+            doc = app._open_doctor()
+            app.update_idletasks(); app.update()
+            d_chain = self._focus_chain(doc, limit=100)
+            self.assertIn(app._doctor_canvas, d_chain)
+            doc.close()
+
+    def test_canvas_autoscroll_and_keyboard_scroll(self):
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            app._canvas.yview_moveto(0.0)
+            app.update()
+            # Ensure canvas overflows at 640x480
+            self.assertLess(app._canvas.yview()[1], 1.0)
+
+            # Focusing below-the-fold controls auto-scrolls them into the visible viewport
+            for widget in (app.tiles[0], app.btn, app.det_link, app.log):
+                widget.focus_force()
+                app.update_idletasks()
+                app.update()
+                bbox = app._canvas.bbox('all')
+                content_h = bbox[3] - bbox[1]
+                top_f, bot_f = app._canvas.yview()
+                v_top, v_bot = top_f * content_h, bot_f * content_h
+                w_top = widget.winfo_rooty() - app._inner.winfo_rooty()
+                w_bot = w_top + widget.winfo_height()
+                self.assertGreaterEqual(w_top, v_top - 2, f'{widget} top clipped above viewport')
+                self.assertLessEqual(w_bot, v_bot + 2, f'{widget} bottom clipped below viewport')
+
+            # Keyboard Page Up / Page Down and Up / Down scroll self._canvas
+            app._canvas.yview_moveto(0.0)
+            app.update()
+            app.pill.focus_force()
+            app.update()
+            app.pill.event_generate('<Next>')
+            app.update()
+            after_next = app._canvas.yview()[0]
+            self.assertGreater(after_next, 0.0)
+            app.pill.event_generate('<Prior>')
+            app.update()
+            self.assertLess(app._canvas.yview()[0], after_next)
+            app.pill.event_generate('<Down>')
+            app.update()
+            after_down = app._canvas.yview()[0]
+            self.assertGreater(after_down, 0.0)
+            app.pill.event_generate('<Up>')
+            app.update()
+            self.assertLess(app._canvas.yview()[0], after_down)
+
+            # Arrow keys inside tk.Text (self.log) do not scroll outer canvas
+            app.log.focus_force()
+            app.update()
+            pos_before = app._canvas.yview()[0]
+            app.log.event_generate('<Up>')
+            app.log.event_generate('<Down>')
+            app.update()
+            self.assertAlmostEqual(app._canvas.yview()[0], pos_before, places=4)
+
+    def test_browse_in_place_tabs_and_dialog_scrollbars(self):
+        import tkinter as tk
+        from tkinter import ttk
+        gui = self._load_gui()
+        with tempfile.TemporaryDirectory() as d:
+            app = self._make_app(gui, d)
+            app.queue_link.focus_force()
+            app.update()
+            win = app._browse('Library')
+            app.update_idletasks(); app.update()
+            self.assertIsInstance(win, gui.AccessibleDialog)
+            self.assertIs(win.focus_get(), win.table)
+
+            # Switching tabs via tab link reuses the same Toplevel and keeps focus on the tab link
+            win.set_tab('Queue', focus_target='tab')
+            app.update_idletasks(); app.update()
+            self.assertIs(app.browser, win)
+            self.assertEqual(win.current_tab, 'Queue')
+            self.assertIs(win.focus_get(), win.tabs['Queue'][0])
+
+            # Switching via _browse('History') reuses the same Toplevel and focuses table
+            win2 = app._browse('History')
+            app.update_idletasks(); app.update()
+            self.assertIs(win2, win)
+            self.assertEqual(win.current_tab, 'History')
+            self.assertEqual(tuple(win.table['columns'])[-1], 'Built')
+            self.assertIs(win.focus_get(), win.table)
+
+            win.event_generate('<Escape>')
+            app.update_idletasks(); app.update()
+            self.assertFalse(win.winfo_exists())
+            self.assertIs(app.focus_get() or app.focus_lastfor(), app.queue_link)
+
+            # _cache has vertical scrollbar and Escape dismissal
+            with mock.patch.object(gui.library, 'cache_groups', return_value=[]):
+                cwin = app._cache()
+                app.update_idletasks(); app.update()
+                self.assertIsInstance(cwin, gui.AccessibleDialog)
+                def _walk(w):
+                    for child in w.winfo_children():
+                        yield child
+                        yield from _walk(child)
+                sbs = [w for w in _walk(cwin) if isinstance(w, ttk.Scrollbar)]
+                lbs = [w for w in _walk(cwin) if isinstance(w, tk.Listbox)]
+                self.assertEqual(len(sbs), 1)
+                self.assertEqual(len(lbs), 1)
+                self.assertIs(cwin.focus_get() or cwin.focus_lastfor(), lbs[0])
+                lbs[0].focus_force(); app.update()
+                cwin.event_generate('<Escape>')
+                app.update_idletasks(); app.update()
+                self.assertFalse(cwin.winfo_exists())
+
+            # _catalog has vertical scrollbar, focus_style(BORDER), and Escape dismissal
+            catalogs = sorted((REPO / 'dm/games').glob('*/achievements.tsv'))
+            self.assertTrue(catalogs)
+            tid = catalogs[0].parent.name
+            fake_nsp = Path(d) / f'TestGame [{tid}].nsp'
+            fake_nsp.write_bytes(b'')
+            app.files = [str(fake_nsp)]
+            cat_win = app._catalog()
+            app.update_idletasks(); app.update()
+            self.assertIsInstance(cat_win, gui.AccessibleDialog)
+            c_sbs = [w for f in cat_win.winfo_children() for w in f.winfo_children() if isinstance(w, ttk.Scrollbar)]
+            c_txts = [w for f in cat_win.winfo_children() for w in f.winfo_children() if isinstance(w, tk.Text)]
+            self.assertEqual(len(c_sbs), 1)
+            self.assertEqual(len(c_txts), 1)
+            self.assertEqual(int(c_txts[0].cget('highlightthickness')), gui.FOCUS_THICKNESS)
+            self.assertEqual(c_txts[0].cget('highlightcolor'), gui.FOCUS_COLOR)
+            self.assertIs(cat_win.focus_get() or cat_win.focus_lastfor(), c_txts[0])
+            c_txts[0].focus_force(); app.update()
+            cat_win.event_generate('<Escape>')
+            app.update_idletasks(); app.update()
+            self.assertFalse(cat_win.winfo_exists())
 
 
 class SdkAutoCuts(unittest.TestCase):
@@ -1346,6 +2898,7 @@ class WinSpawnShaderPool(unittest.TestCase):
         if 'fcntl' not in sys.modules:
             import importlib.util as _iu
             _sp = _iu.spec_from_file_location('_nxw_shim_test', WIN / 'pyshim/sitecustomize.py')
+            assert _sp is not None and _sp.loader is not None
             _sp.loader.exec_module(_iu.module_from_spec(_sp))
         sys.path.insert(0, str(REPO / 'dm/tools'))
         import shader_cache
@@ -1520,6 +3073,7 @@ class Achievements(unittest.TestCase):
         patch_py = (REPO / 'dm/tools/patch_nso.py').read_text(encoding='utf-8')
         m_c = re.search(r'OBS_ACHIEVEMENT\s*=\s*(\d+)', dm_h)
         self.assertIsNotNone(m_c, 'OBS_ACHIEVEMENT missing in dm/host/dm.h')
+        assert m_c is not None
         self.assertIn('OBS_ACHIEVEMENT', patch_py)
         self.assertIn(f', {m_c.group(1)}', patch_py)
 
@@ -1649,7 +3203,7 @@ class RomfsOverlayAndIcons(unittest.TestCase):
 
     def test_make_icons_center_crops_non_square(self):
         try:
-            from PIL import Image
+            from PIL import Image  # pyright: ignore[reportMissingImports]  # optional Pillow package
         except ImportError:
             self.skipTest('Pillow not installed')
         with tempfile.TemporaryDirectory() as d:
