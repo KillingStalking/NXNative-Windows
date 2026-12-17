@@ -7,8 +7,7 @@ paths retain their normal behavior, including writes to generated outputs.
 from __future__ import annotations
 
 import builtins
-from contextlib import contextmanager, ExitStack
-from contextvars import ContextVar
+from contextlib import contextmanager
 import errno
 import fnmatch
 import functools
@@ -19,6 +18,7 @@ from pathlib import Path as _Path
 import stat as _stat
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -98,26 +98,88 @@ def is_image(path):
 def _identity(st: _os.stat_result): return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-_scan_descriptors: ContextVar[dict[str, tuple[tuple[int, int, int, int], int]] | None] = ContextVar('_scan_descriptors', default=None)
+class _PooledDescriptor:
+    __slots__ = ('path', 'identity', 'fd', 'refs')
+
+    def __init__(self, path: str, identity: tuple[int, int, int, int], fd: int, refs: int):
+        self.path = path
+        self.identity = identity
+        self.fd = fd
+        self.refs = refs
+
+
+_pool_lock = threading.Lock()
+_descriptor_pool: dict[str, _PooledDescriptor] = {}
+
+
+def _acquire_scope_descriptor(path: str) -> _PooledDescriptor | None:
+    try:
+        st = _os.stat(path)
+    except OSError:
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    ident = _identity(st)
+    with _pool_lock:
+        existing = _descriptor_pool.get(path)
+        if existing is not None and existing.identity == ident:
+            existing.refs += 1
+            return existing
+    try:
+        fd = _os.open(path, _os.O_RDONLY | getattr(_os, 'O_BINARY', 0))
+    except OSError:
+        return None
+    try:
+        if _os.pread(fd, len(MAGIC), 0) != MAGIC:
+            _os.close(fd)
+            return None
+        fd_ident = _identity(_os.fstat(fd))
+    except BaseException:
+        _os.close(fd)
+        raise
+    duplicate_fd: int | None = None
+    with _pool_lock:
+        existing = _descriptor_pool.get(path)
+        if existing is not None and existing.identity == fd_ident:
+            existing.refs += 1
+            duplicate_fd = fd
+            entry = existing
+        else:
+            entry = _PooledDescriptor(path, fd_ident, fd, 1)
+            _descriptor_pool[path] = entry
+    if duplicate_fd is not None:
+        _os.close(duplicate_fd)
+    return entry
+
+
+def _release_pooled(entry: _PooledDescriptor) -> None:
+    fd_to_close: int | None = None
+    with _pool_lock:
+        entry.refs -= 1
+        if entry.refs == 0:
+            if _descriptor_pool.get(entry.path) is entry:
+                del _descriptor_pool[entry.path]
+            fd_to_close = entry.fd
+    if fd_to_close is not None:
+        _os.close(fd_to_close)
 
 
 @contextmanager
 def reuse_descriptors(roots):
-    """Keep one backing descriptor per RomFS image for a scan. Each reader still owns a duplicate for pread and bounded mmap."""
+    """Keep one shared, reference-counted backing descriptor per RomFS image for a scan. Readers borrow it for direct pread and duplicate lazily on fileno()."""
     if not hasattr(_os, 'pread'):
         yield
         return
-    with ExitStack() as stack:
-        descriptors = {}
-        for path in dict.fromkeys(map(_os.path.abspath, roots)):
-            if not is_image(path): continue
-            fd = stack.enter_context(builtins.open(path, 'rb')).fileno()
-            descriptors[path] = (_identity(_os.fstat(fd)), fd)
-        token = _scan_descriptors.set(descriptors)
-        try:
-            yield
-        finally:
-            _scan_descriptors.reset(token)
+    acquired: list[_PooledDescriptor] = []
+    try:
+        for path in dict.fromkeys(_os.path.abspath(_os.fsdecode(root)) for root in roots):
+            entry = _acquire_scope_descriptor(path)
+            if entry is not None:
+                acquired.append(entry)
+        yield
+    finally:
+        for entry in acquired:
+            _release_pooled(entry)
 
 
 def _resolve(path):
@@ -139,32 +201,63 @@ def source(extraction):
     return Path(image if image.is_file() else _Path(extraction) / 'RomFS')
 
 
-_fd_ranges = {}
+_fd_ranges: dict[int, tuple[int, int]] = {}
 
 
 class _File(io.RawIOBase):
     def __init__(self, image, k):
-        descriptors = _scan_descriptors.get()
-        backing = descriptors.get(image.path) if descriptors is not None else None
-        if hasattr(_os, 'pread') and backing is not None and backing[0] == _identity(image.stat):
-            self.fd = _os.dup(backing[1])
-        else:
-            self.fd = _os.open(image.path, _os.O_RDONLY | getattr(_os, 'O_BINARY', 0))
+        self._pooled: _PooledDescriptor | None = None
+        self._dup_fd: int | None = None
+        self._owned_fd: int | None = None
         self.start, self.length = image.entry(k)[:2]
         self.pos = 0
-        _fd_ranges[self.fd] = (self.start, self.length)
+        if hasattr(_os, 'pread'):
+            ident = _identity(image.stat)
+            with _pool_lock:
+                entry = _descriptor_pool.get(image.path)
+                if entry is not None and entry.identity == ident:
+                    entry.refs += 1
+                    self._pooled = entry
+        if self._pooled is None:
+            fd = _os.open(image.path, _os.O_RDONLY | getattr(_os, 'O_BINARY', 0))
+            self._owned_fd = fd
+            with _pool_lock:
+                _fd_ranges[fd] = (self.start, self.length)
     def readable(self): return True
     def seekable(self): return True
-    def fileno(self): return self.fd
+    def fileno(self):
+        self._checkClosed()
+        if self._owned_fd is not None:
+            return self._owned_fd
+        if self._dup_fd is not None:
+            return self._dup_fd
+        pooled = self._pooled
+        if pooled is None:
+            raise ValueError('I/O operation on closed file')
+        fd = _os.dup(pooled.fd)
+        existing: int | None = None
+        with _pool_lock:
+            if not self.closed and self._pooled is pooled:
+                if self._dup_fd is None:
+                    self._dup_fd = fd
+                    _fd_ranges[fd] = (self.start, self.length)
+                    return fd
+                existing = self._dup_fd
+        _os.close(fd)
+        if existing is not None:
+            return existing
+        raise ValueError('I/O operation on closed file')
     def tell(self): return self.pos
     def seek(self, offset, whence=0):
         pos = offset + (self.pos if whence == 1 else self.length if whence == 2 else 0)
         if whence not in (0, 1, 2) or pos < 0: raise ValueError('invalid seek')
         self.pos = pos; return pos
     def _read_at(self, size):
-        if hasattr(_os, 'pread'): return _os.pread(self.fd, size, self.start + self.pos)
-        _os.lseek(self.fd, self.start + self.pos, _os.SEEK_SET)
-        return _os.read(self.fd, size)
+        fd = self._pooled.fd if self._pooled is not None else self._owned_fd
+        assert fd is not None
+        if hasattr(_os, 'pread'): return _os.pread(fd, size, self.start + self.pos)
+        _os.lseek(fd, self.start + self.pos, _os.SEEK_SET)
+        return _os.read(fd, size)
     def read(self, size=-1):
         self._checkClosed()
         rem = max(0, self.length - self.pos)
@@ -182,7 +275,25 @@ class _File(io.RawIOBase):
         return len(data)
     def close(self):
         if not self.closed:
-            _fd_ranges.pop(self.fd, None); _os.close(self.fd)
+            with _pool_lock:
+                owned_fd = self._owned_fd
+                self._owned_fd = None
+                dup_fd = self._dup_fd
+                self._dup_fd = None
+                pooled = self._pooled
+                self._pooled = None
+                if owned_fd is not None:
+                    _fd_ranges.pop(owned_fd, None)
+                if dup_fd is not None:
+                    _fd_ranges.pop(dup_fd, None)
+            try:
+                if dup_fd is not None:
+                    _os.close(dup_fd)
+                if owned_fd is not None:
+                    _os.close(owned_fd)
+            finally:
+                if pooled is not None:
+                    _release_pooled(pooled)
         super().close()
 
 
@@ -390,10 +501,12 @@ class _Map:
 class _Mmap:
     @staticmethod
     def mmap(fd, length, *args, **kwargs):
-        if fd not in _fd_ranges: return _mmap.mmap(fd, length, *args, **kwargs)
+        with _pool_lock:
+            bounds = _fd_ranges.get(fd)
+        if bounds is None: return _mmap.mmap(fd, length, *args, **kwargs)
         if sys.version_info < (3, 12): raise RuntimeError('RomFS image archive scans require Python 3.12 or newer')
         if args or kwargs.get('access', _mmap.ACCESS_READ) != _mmap.ACCESS_READ: raise ValueError('RomFS mappings are read-only')
-        start, size = _fd_ranges[fd]; offset = kwargs.get('offset', 0)
+        start, size = bounds; offset = kwargs.get('offset', 0)
         if offset < 0 or offset > size or (length and length > size - offset): raise ValueError('mapping exceeds RomFS file')
         return _Map(fd, start + offset, length or size - offset)
     def __getattr__(self, name): return getattr(_mmap, name)

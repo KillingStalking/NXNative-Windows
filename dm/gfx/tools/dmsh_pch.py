@@ -73,17 +73,65 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)
 
 
+_QUOTED_TOKEN = r'"(?:[^"\\]|\\.)*"'
+_QUOTED_LINE_RE = re.compile(_QUOTED_TOKEN + r'(?:\s+' + _QUOTED_TOKEN + r')*')
+_QUOTED_TOKEN_RE = re.compile(_QUOTED_TOKEN)
+
+
+def windows_cc1_enabled():
+    """Return True when the Windows Metal -cc1 fast path is enabled."""
+    return os.name == 'nt' and os.environ.get('NXW_METAL_CC1') != '0'
+
+
+def resolve_windows_metal_exe(metal, *, require_abs=True):
+    """Resolve the concrete Windows metal.exe path from a metal command or xcrun invocation."""
+    if not metal: return None
+    exe = metal[0]
+    if len(metal) >= 4 and metal[0] == 'xcrun' and metal[1] == '-sdk' and metal[3] == 'metal':
+        found = subprocess.run(['xcrun', '-sdk', metal[2], '-f', 'metal'], capture_output=True, text=True)
+        if found.returncode: return None
+        exe = found.stdout.strip()
+    if not exe or os.path.basename(exe).lower() != 'metal.exe': return None
+    if require_abs and not os.path.isabs(exe): return None
+    return exe
+
+
+def parse_metal_trace(trace, expected_lines):
+    """Parse quoted command lines emitted by `metal -###`; return None unless exact count and valid quoting."""
+    lines = [line.strip() for line in trace.splitlines() if line.lstrip().startswith('"')]
+    if len(lines) != expected_lines: return None
+    commands = []
+    for line in lines:
+        if not _QUOTED_LINE_RE.fullmatch(line): return None
+        try: commands.append([json.loads(word) for word in _QUOTED_TOKEN_RE.findall(line)])
+        except ValueError: return None
+    return commands
+
+
+def is_valid_cc1_command(args, exe):
+    """Check that a parsed -### command invokes exe as a -cc1 -emit-llvm-bc compile with one -o."""
+    return (bool(args) and os.path.normcase(args[0]) == os.path.normcase(exe)
+            and args[1:2] == ['-cc1'] and args.count('-o') == 1
+            and args.index('-o') + 1 < len(args) and '-emit-llvm-bc' in args)
+
+
+def tune_cc1_args(args, extra_flags=('-w',)):
+    """Strip per-compile system-header validation and append deduplicated fast-path flags."""
+    tuned = [a for a in args if a != '-fmodules-validate-system-headers']
+    for flag in extra_flags:
+        if flag not in tuned:
+            tuned.append(flag)
+    return tuned
+
+
 def _frontend_args(exe, pch, trace):
     """Read only the single, quoted stdin-to-AIR command we know how to replay."""
-    lines = [line.strip() for line in trace.splitlines() if line.lstrip().startswith('"')]
-    if len(lines) != 1: return None
-    quoted = r'"(?:[^"\\]|\\.)*"'
-    if not re.fullmatch(quoted + r'(?:\s+' + quoted + r')*', lines[0]): return None
-    try: args = [json.loads(word) for word in re.findall(quoted, lines[0])]
-    except ValueError: return None
-    if (os.path.normcase(args[0]) != os.path.normcase(exe) or args[1:2] != ['-cc1']
-            or args.count('-o') != 1 or args[-5:] != ['-o', 'dmsh.air', '-x', 'metal', '-']
-            or '-emit-llvm-bc' not in args or args.count('-include-pch') != 1
+    parsed = parse_metal_trace(trace, 1)
+    if not parsed: return None
+    args = parsed[0]
+    if (not is_valid_cc1_command(args, exe)
+            or args[-5:] != ['-o', 'dmsh.air', '-x', 'metal', '-']
+            or args.count('-include-pch') != 1
             or args[args.index('-include-pch') + 1] != pch):
         return None
     # Always launch the original executable, with only the output path variable.
@@ -93,14 +141,10 @@ def _frontend_args(exe, pch, trace):
 def _windows_frontend(metal, pch, src, plain, extra=()):
     # The Windows driver repeatedly resolves the SDK, resource paths and
     # target. Let this installed driver expand the exact command once.
-    if os.name != 'nt' or os.environ.get('NXW_METAL_CC1') == '0': return
+    if not windows_cc1_enabled(): return
     try:
-        exe = metal[0]
-        if metal[:4] == ['xcrun', '-sdk', 'iphoneos', 'metal']:  # Vulkan and GL
-            found = subprocess.run(['xcrun', '-sdk', 'iphoneos', '-f', 'metal'], capture_output=True, text=True)
-            if found.returncode: return
-            exe = found.stdout.strip()
-        if os.path.basename(exe).lower() != 'metal.exe' or not os.path.isabs(exe): return
+        exe = resolve_windows_metal_exe(metal)
+        if not exe: return
         trace = spawn_run([*metal, *extra, '-include-pch', pch, '-###', '-x', 'metal', '-', '-o', 'dmsh.air'],
                           input=b'', capture_output=True)
         if trace.returncode: return
@@ -108,9 +152,7 @@ def _windows_frontend(metal, pch, src, plain, extra=()):
         if not args: return
         # Skip per-compile PCH/system-header re-validation and warning formatting on the verified
         # fast path; if the tuned flags fail or alter a single byte, fall back to the raw -cc1 args.
-        tuned = [a for a in args if a != '-fmodules-validate-system-headers']
-        for flag in ('-fno-validate-pch', '-w'):
-            if flag not in tuned: tuned.append(flag)
+        tuned = tune_cc1_args(args, ('-fno-validate-pch', '-w'))
         air = os.path.join(os.path.dirname(pch), 'frontend.air')
         for cand in (tuned, args):
             result = _run_frontend(cand, src, air)
@@ -139,7 +181,7 @@ def make(metal):
     # and per-compile system-header stat validation while producing byte-identical AIR.
     # Fall back to the ordinary module-backed PCH if -fno-modules fails or differs on PROBE.
     plain_air = os.path.join(d, 'plain.air')
-    if os.name == 'nt' and os.environ.get('NXW_METAL_CC1') != '0':
+    if windows_cc1_enabled():
         variants = (('-fno-modules',), ())
     else:
         variants = ((),)

@@ -67,6 +67,42 @@ public enum SaveAndLogInspector {
         return URL(fileURLWithPath: rawOverride, isDirectory: true, relativeTo: baseDir).standardizedFileURL
     }
 
+    /// Resolves the active `DM_SAVE` base directory using pre-merged `envOverrides` (matching `dm/mac/launcher.c`):
+    /// inherited `DM_SAVE`, then `envOverrides["DM_SAVE"]`, then `defaultSaveURL`.
+    public static func resolveSaveURL(
+        defaultSaveURL: URL,
+        applicationSupportURL: URL,
+        envOverrides: [String: String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let rawOverride: String?
+        if let inherited = environment["DM_SAVE"], !inherited.isEmpty {
+            rawOverride = inherited
+        } else if let fromFile = envOverrides["DM_SAVE"], !fromFile.isEmpty {
+            rawOverride = fromFile
+        } else {
+            rawOverride = nil
+        }
+        return resolveSaveURL(
+            rawOverride: rawOverride,
+            defaultSaveURL: defaultSaveURL,
+            applicationSupportURL: applicationSupportURL
+        )
+    }
+
+    public static func resolveSaveURL(
+        for game: GameBundle,
+        envOverrides: [String: String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        resolveSaveURL(
+            defaultSaveURL: game.saveURL,
+            applicationSupportURL: game.applicationSupportURL,
+            envOverrides: envOverrides,
+            environment: environment
+        )
+    }
+
     /// Resolves the active `DM_SAVE` base directory matching `dm/mac/launcher.c`:
     /// inherited `DM_SAVE`, then player `env.txt`, then bundle `env.txt`, then the default `save/` directory.
     /// Relative paths resolve against the game's Application Support directory (where the launcher anchors `DM_SAVE`).
@@ -77,24 +113,22 @@ public enum SaveAndLogInspector {
         bundleEnvURL: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let rawOverride: String?
         if let inherited = environment["DM_SAVE"], !inherited.isEmpty {
-            rawOverride = inherited
-        } else {
-            let envOverrides = PreferencesStore.mergedEnvOverrides(
-                playerEnvURL: playerEnvURL,
-                bundleEnvURL: bundleEnvURL
+            return resolveSaveURL(
+                rawOverride: inherited,
+                defaultSaveURL: defaultSaveURL,
+                applicationSupportURL: applicationSupportURL
             )
-            if let fromFile = envOverrides["DM_SAVE"], !fromFile.isEmpty {
-                rawOverride = fromFile
-            } else {
-                rawOverride = nil
-            }
         }
+        let envOverrides = PreferencesStore.mergedEnvOverrides(
+            playerEnvURL: playerEnvURL,
+            bundleEnvURL: bundleEnvURL
+        )
         return resolveSaveURL(
-            rawOverride: rawOverride,
             defaultSaveURL: defaultSaveURL,
-            applicationSupportURL: applicationSupportURL
+            applicationSupportURL: applicationSupportURL,
+            envOverrides: envOverrides,
+            environment: environment
         )
     }
 

@@ -210,6 +210,7 @@ def _init_job_worker(patched):
 
 def _decode_chunk(records):
     dec = _W_DEC
+    assert dec is not None
     out = []
     for k, comp, rl in records:
         try: r = dec.run(comp, rl)
@@ -238,8 +239,10 @@ def job(dec, path, patched=None):
                 with cf.ProcessPoolExecutor(max_workers=workers, initializer=_init_job_worker, initargs=(patched,)) as ex:
                     for res_chunk in ex.map(_decode_chunk, chunks):
                         for k, rl, cl, r in res_chunk:
-                            if isinstance(r, tuple) and r[0] == 'err':
-                                log(f'[RED] DM_OODLE_JOB: record {k}: {r[1]}'); r = None
+                            if isinstance(r, tuple):
+                                if r[0] == 'err':
+                                    log(f'[RED] DM_OODLE_JOB: record {k}: {r[1]}')
+                                r = None
                             if r is None:
                                 bad += 1
                                 if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes) failed')

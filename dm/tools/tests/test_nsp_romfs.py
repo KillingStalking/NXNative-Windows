@@ -63,6 +63,34 @@ class RomfsOption(unittest.TestCase):
             self.assertNotIn('[RED]', text)
             said.clear(); nsp.say_push_romfs(nsp.rfs.Path(src), 'org.x'); self.assertIn('[RED]', '\n'.join(said))   # a folder has no identity
 
+    def test_push_command_emits_romfs_event_and_windows_instructions(self):
+        events, said = [], []
+        with tempfile.TemporaryDirectory() as t, \
+             mock.patch.object(nsp.PROG, 'event', side_effect=lambda ev, **kw: events.append((ev, kw))), \
+             mock.patch.object(nsp.PROG, 'say', side_effect=said.append):
+            src = Path(t) / 'src'; (src / 'Data').mkdir(parents=True); (src / 'Data' / 'a').write_bytes(b'x' * 64)
+            img_file = Path(t) / 'RomFS.mods.img'
+            romfs_image.pack(src, img_file)
+            image = nsp.rfs.Path(img_file)
+            with mock.patch.object(nsp.os, 'name', 'nt'):
+                nsp.say_push_romfs(image, 'org.nxnativewindows.01007ef00011e000')
+            self.assertEqual(len(events), 1)
+            ev, fields = events[0]
+            self.assertEqual(ev, 'romfs')
+            self.assertEqual(fields['path'], str(image))
+            self.assertEqual(fields['size'], img_file.stat().st_size)
+            self.assertEqual(fields['bundle_id'], 'org.nxnativewindows.01007ef00011e000')
+            text = '\n'.join(said)
+            self.assertIn(str(image), text)
+            self.assertIn('Documents', text)
+            self.assertIn('romfs.img', text)
+            self.assertIn('rename RomFS.mods.img to romfs.img', text)
+            self.assertIn('Impactor', text)
+            self.assertIn('AltStore Classic 2.2+', text)
+            self.assertIn('Sideloadly strips it', text)
+            self.assertNotIn('scripts/push_romfs.sh', text)
+            self.assertNotIn('[RED]', text)
+
 
 class NativeDefaults(unittest.TestCase):
     title = 0x010037C022390000

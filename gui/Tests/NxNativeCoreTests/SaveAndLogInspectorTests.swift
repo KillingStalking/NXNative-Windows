@@ -343,4 +343,43 @@ final class SaveAndLogInspectorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: backupRoot.appendingPathComponent("save_user4/legacy.sav")), orphanData)
         XCTAssertEqual(try String(contentsOf: backupRoot.appendingPathComponent("save_user4.size"), encoding: .utf8), orphanSize)
     }
+
+    func testResolveSaveURLWithPreMergedEnvOverrides() throws {
+        let sup = root.appendingPathComponent("support", isDirectory: true)
+        let defaultSave = sup.appendingPathComponent("save", isDirectory: true)
+        let bundle = try makeBundle(bundleEnv: "DM_SAVE=/ignored/when/using/overrides\n")
+
+        // Falls back to default save URL when overrides and environment are empty.
+        XCTAssertEqual(
+            SaveAndLogInspector.resolveSaveURL(
+                defaultSaveURL: defaultSave,
+                applicationSupportURL: sup,
+                envOverrides: [:],
+                environment: [:]
+            ),
+            defaultSave.standardizedFileURL
+        )
+
+        // Relative DM_SAVE in envOverrides anchors to applicationSupportURL.
+        XCTAssertEqual(
+            SaveAndLogInspector.resolveSaveURL(
+                defaultSaveURL: defaultSave,
+                applicationSupportURL: sup,
+                envOverrides: ["DM_SAVE": "custom/slot_save"],
+                environment: [:]
+            ),
+            sup.appendingPathComponent("custom/slot_save", isDirectory: true).standardizedFileURL
+        )
+
+        // Inherited DM_SAVE wins over envOverrides, and GameBundle overload delegates cleanly.
+        let inherited = root.appendingPathComponent("env_save", isDirectory: true)
+        XCTAssertEqual(
+            SaveAndLogInspector.resolveSaveURL(
+                for: bundle,
+                envOverrides: ["DM_SAVE": "/from/overrides"],
+                environment: ["DM_SAVE": inherited.path]
+            ),
+            inherited.standardizedFileURL
+        )
+    }
 }

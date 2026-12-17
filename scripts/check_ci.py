@@ -7,6 +7,7 @@ narrowing tool-tests and skipping redundant work where path rules allow:
   docs         dm/tools/tests/test_docs.py (when only docs or game notes changed)
   lint-python  dm/tools/lint_python.py (ruff + pyright ratchet)
   tool-tests   focused Python/profile checks, or full test_kpka + run_tool_tests.py
+  win-tests    unittest discover -s win/tests -v (Windows builder & GUI tests)
   gui          swift test + test_gui_app.py + MAKE_DMG=0 /bin/bash ./gui/build_app.sh
   lint-c       dm/tools/lint_c.py compdb + cached clang-tidy ratchet
   host-tests   dm/host/tests, CPU texture tests, parallel CPU-only dm/gfx/tests, TSan targets
@@ -48,11 +49,12 @@ DEFAULT_GAME = '010015100B514000'
 DEFAULT_BUILD_PROFILES = ('010015100B514000', '0100535012974000', '010014E00DB56000')
 HOOK_MARKER = '# nxnative-check-ci-pre-push'
 
-ALL_JOBS = ('lint-python', 'tool-tests', 'gui', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build')
+ALL_JOBS = ('lint-python', 'tool-tests', 'win-tests', 'gui', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build')
 VALID_JOBS = ('docs', *ALL_JOBS)
 
 LINT_PY_PATTERNS = (
     '*.py',
+    '*.pyw',
     'pyproject.toml',
     '.github/requirements/lint.txt',
     '.github/workflows/lint-python.yml',
@@ -166,6 +168,14 @@ def match_any(path: str, patterns: tuple[str, ...]) -> bool:
         if fnmatch.fnmatch(path, pat):
             return True
     return False
+
+
+def is_win_tests_path(path: str) -> bool:
+    return path.startswith('win/') or path == '.github/workflows/win-tests.yml'
+
+
+def is_lint_py_path(path: str) -> bool:
+    return match_any(path, LINT_PY_PATTERNS)
 
 
 def is_lint_c_path(path: str) -> bool:
@@ -415,7 +425,7 @@ def test_file_needs_metal_warm(path: str, *, texts: dict[str, str] | None = None
 
 
 def is_tool_tests_path(path: str) -> bool:
-    if is_prewarm_manifest(path):
+    if is_prewarm_manifest(path) or is_win_tests_path(path):
         return False
     if path.endswith('.py'):
         return True
@@ -453,7 +463,7 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
         return prod_texts
 
     for p in changed:
-        if is_prewarm_manifest(p) or p.startswith('gui/') or p == '.github/workflows/gui-release.yml':
+        if is_prewarm_manifest(p) or is_win_tests_path(p) or p.startswith('gui/') or p == '.github/workflows/gui-release.yml':
             continue
 
         if full:
@@ -612,8 +622,10 @@ def select_jobs(
     plan = tool_plan if tool_plan is not None else select_tool_tests(changed, full=full, repo=repo)
     want: set[str] = set()
     for p in changed:
-        if match_any(p, LINT_PY_PATTERNS):
+        if is_lint_py_path(p):
             want.add('lint-python')
+        if is_win_tests_path(p):
+            want.add('win-tests')
         if is_lint_c_path(p):
             want.add('lint-c')
         if is_host_or_gfx_code(p):
@@ -865,6 +877,9 @@ def build_job_steps(
         else:
             steps.append(Step('Python tool, iOS, and gfx tests', [tool_python, 'dm/tools/run_tool_tests.py', '-j', str(parallel)], env=tool_env))
         return steps
+
+    if job == 'win-tests':
+        return [Step('Windows builder unit tests', [tool_python, '-m', 'unittest', 'discover', '-s', 'win/tests', '-v'])]
 
     if job == 'gui':
         return [

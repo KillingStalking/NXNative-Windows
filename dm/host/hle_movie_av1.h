@@ -4,9 +4,10 @@
 #include <stdint.h>
 
 typedef struct mav1 mav1;
-// What one decode gave: an NV12 picture of w x h in the decoder's memory, valid until the next call, its matrix as vpx_color_space_t's values (BT.601 = 1, BT.709 = 2, BT.2020 = 5),
-// and the time its temporal unit came with: dav1d decodes several frames at once, so a picture can come out calls after its unit went in
-typedef struct { const uint8_t *y, *uv; size_t ystride, uvstride; int w, h, matrix, full_range; int64_t ts; } mav1_picture;
+// What one decode gave: an NV12 (fmt == MAV1_FMT_NV12: y, uv interleaved) or planar I420 (fmt == MAV1_FMT_I420: y, u = uv, v) picture of w x h in the decoder's memory,
+// valid until the next call, its matrix as vpx_color_space_t's values (BT.601 = 1, BT.709 = 2, BT.2020 = 5), and the time its temporal unit came with: dav1d decodes several frames at once, so a picture can come out calls after its unit went in
+enum { MAV1_FMT_NV12 = 0, MAV1_FMT_I420 = 1 };
+typedef struct { const uint8_t *y, *uv, *v; size_t ystride, uvstride, vstride; int w, h, matrix, full_range, fmt; int64_t ts; } mav1_picture;
 
 struct movie_vt_control;
 mav1 *mav1_new(struct movie_vt_control *control);
