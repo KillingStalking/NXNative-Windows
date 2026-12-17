@@ -673,18 +673,18 @@ struct SlidingChoice: View {
             if !options.isEmpty {
                 labels(cell)
                     .padding(.vertical, 4)
-                    .frame(width: Self.width, minHeight: Self.height)
+                    .frame(minWidth: Self.width, maxWidth: Self.width, minHeight: Self.height)
                     .foregroundStyle(.primary)
                 if key {
                     labels(cell)
                         .padding(.vertical, 4)
-                        .frame(width: Self.width, minHeight: Self.height)
+                        .frame(minWidth: Self.width, maxWidth: Self.width, minHeight: Self.height)
                         .foregroundStyle(.white)
                         .mask(thumb)
                 }
             }
         }
-        .frame(width: Self.width, minHeight: Self.height)
+        .frame(minWidth: Self.width, maxWidth: Self.width, minHeight: Self.height)
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.08))
@@ -728,9 +728,10 @@ struct SlidingChoice: View {
             .contentShape(.rect)
             .gesture(dragGesture(cell: cell, count: count, chosen: chosen, hitBounds: hitBounds))
             .focusable(interactions: .activate)
-            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
         #if os(macOS)
-        let interactive = core.onMoveCommand { direction in
+        let interactive = core
+            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
+            .onMoveCommand { direction in
             let delta = direction == .right ? 1 : (direction == .left ? -1 : 0)
             selectRelative(delta, from: chosen)
         }

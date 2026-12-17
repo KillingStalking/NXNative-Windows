@@ -1125,7 +1125,7 @@ private struct SimpleGameCard: View {
             .buttonStyle(.plain)
             .focused($isCardFocused)
             .focusEffectDisabled()
-            .onKeyPress(.return, phases: .down) {
+            .onKeyPress(.return, phases: .down) { _ in
                 onConfigure()
                 return .handled
             }
