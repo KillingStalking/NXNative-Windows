@@ -18,6 +18,12 @@ int main(int argc, char **argv) {
         if (!romfs_id_of_image(argv[2], &got)) return 1;
         romfs_id_text(&got, line, sizeof line); puts(line); return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "status")) {   /* status EXPECTED IMAGE: prints verdict kind found_size want_size */
+        romfs_id_status st;
+        int rc = romfs_id_check_status(argv[2], argv[3], &st);
+        printf("%d %d %" PRIu64 " %" PRIu64 "\n", st.verdict, (int)st.kind, st.found_size, st.want.size);
+        return rc;
+    }
     if (argc != 4 || strcmp(argv[1], "check")) return 2;   /* check EXPECTED IMAGE: exit code = verdict, then the message */
     int rc = romfs_id_check(argv[2], argv[3], &want, &got);
     if (rc != ROMFS_ID_OK && rc != ROMFS_ID_NONE) { romfs_id_message(rc, &want, &got, "org.example.game", msg, sizeof msg); puts(msg); }
@@ -77,13 +83,49 @@ class Identity(unittest.TestCase):
             self.assertEqual(check(ident, self.wanted)[0], OK)
             rc, msg = check(ident, self.other)
             self.assertEqual(rc, DIFFERENT)
-            for text in ('Expected: T 1.0', 'build v0', 'Found: %d bytes' % self.other.stat().st_size, 'scripts/push_romfs.sh <device UDID> org.example.game'): self.assertIn(text, msg)
-            rc, msg = check(ident, t / 'none.img'); self.assertEqual(rc, MISSING); self.assertIn('no game file image', msg)
+            for text in ('Expected: T 1.0', 'build v0', 'Found: %d bytes' % self.other.stat().st_size, 'Documents/romfs.img', 'Import RomFS image', 'Check again'): self.assertIn(text, msg)
+            self.assertNotIn('scripts/push_romfs.sh', msg)
+            rc, msg = check(ident, t / 'none.img'); self.assertEqual(rc, MISSING); self.assertIn('no game file image', msg); self.assertNotIn('scripts/push_romfs.sh', msg)
             cut = t / 'cut.img'; cut.write_bytes(self.wanted.read_bytes()[:-5000])
             self.assertEqual(check(ident, cut)[0], UNREADABLE)
             junk = t / 'junk.id'; junk.write_text('DMROMFSID1 title=T\n'); self.assertEqual(check(junk, self.wanted)[0], BAD)
             junk.write_text('hello'); self.assertEqual(check(junk, self.wanted)[0], BAD)
             self.assertEqual(check(t / 'absent.id', self.wanted)[0], NONE)   # a build without an identity takes any image
+
+    def test_structured_status(self):
+        OK, NONE, BAD_ID, MISSING, INCOMPLETE, UNREADABLE, MISMATCHED = range(7)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); ident = t / 'romfs.id'; ident.write_text(image.identity(self.wanted, 'T', '1.0', 'v0') + '\n')
+            want_sz = self.wanted.stat().st_size
+
+            def status(expected, img):
+                r = subprocess.run([str(self.check), 'status', str(expected), str(img)], capture_output=True, text=True)
+                parts = [int(x) for x in r.stdout.strip().split()]
+                return r.returncode, parts[0], parts[1], parts[2], parts[3]
+
+            self.assertEqual(status(ident, self.wanted), (0, 0, OK, want_sz, want_sz))
+            self.assertEqual(status(t / 'absent.id', self.wanted)[2], NONE)
+            bad_id = t / 'bad.id'; bad_id.write_text('corrupt\n')
+            self.assertEqual(status(bad_id, self.wanted)[2], BAD_ID)
+            self.assertEqual(status(ident, t / 'missing.img')[2], MISSING)
+
+            # Incomplete: empty, partial header with valid magic prefix, truncated body/index
+            empty = t / 'empty.img'; empty.write_bytes(b'')
+            self.assertEqual(status(ident, empty)[2:4], (INCOMPLETE, 0))
+            partial_hdr = t / 'partial.img'; partial_hdr.write_bytes(b'DMROMFS1' + b'\x00' * 8)
+            self.assertEqual(status(ident, partial_hdr)[2:4], (INCOMPLETE, 16))
+            cut = t / 'cut.img'; cut_bytes = self.wanted.read_bytes()[:-5000]; cut.write_bytes(cut_bytes)
+            self.assertEqual(status(ident, cut)[2:4], (INCOMPLETE, len(cut_bytes)))
+
+            # Unreadable: non-RomFS file (wrong magic) or directory
+            not_romfs = t / 'readme.bin'; not_romfs.write_bytes(b'PK\x03\x04' + b'x' * 64)
+            self.assertEqual(status(ident, not_romfs)[2:4], (UNREADABLE, 68))
+            a_dir = t / 'dir.img'; a_dir.mkdir()
+            self.assertEqual(status(ident, a_dir)[2], UNREADABLE)
+
+            # Mismatched: complete valid image for another version
+            other_sz = self.other.stat().st_size
+            self.assertEqual(status(ident, self.other)[2:5], (MISMATCHED, other_sz, want_sz))
 
 
 if __name__ == '__main__':

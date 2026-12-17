@@ -5,17 +5,16 @@
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <Photos/Photos.h>
-#import <ImageIO/ImageIO.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
-#include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <stdatomic.h>   // g_screen_hz, g_display_w/h: read on the main thread, used from other threads (front_screen_max_fps, front_display_pixels)
 #include <unistd.h>
 #include "front.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
+#import "shot_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
@@ -29,6 +28,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#import "DmDataRecovery.h"
 #include "ios_audio_channels.h"
 
 void front_ios_boot(void);
@@ -43,6 +43,7 @@ static CAMetalLayer *g_layer;
 static void front_ios_notify_setup(void);
 static void front_ios_notify_ask(void);
 static void front_ios_power_watch(void);
+static UIScreen *active_screen(void);
 static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static void front_ios_audio_mute_changed(void);
@@ -102,6 +103,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
+@property (nonatomic) BOOL bootSetupDone;
+@property (nonatomic, strong) DmDataRecoveryVC *recoveryVC;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
@@ -113,6 +116,9 @@ static void tv_attach(void);
 #endif
 - (void)startGame;
 - (void)showFPS:(BOOL)on;
+- (void)finishBootSetup;
+- (void)launchIfReady;
+- (void)handleForegroundRecoveryCheck;
 @end
 static DmRootVC *g_root;
 static CGFloat picture_number(const char *value, CGFloat fallback) {
@@ -144,10 +150,13 @@ static void launcher_done(void) { [g_root startGame]; }
 #endif
     front_ios_power_watch();
     front_ios_notify_setup();
-    if (!front_ios_boot_ok()) {   // No game files: show a hint and do not start the host
-        const char *why = front_ios_boot_message();
-        [self showHint:why ? [NSString stringWithFormat:@"Game files unusable.\n%s", why] : @"Game files not found.\nPut the RomFS folder into this App's Documents as \"romfs\" (Files app), then restart."]; return;
-    }
+    g_root = self;
+    if (!front_ios_boot_ok()) return;   // Defer audio/TV setup until recovery succeeds (viewDidAppear presents DmDataRecoveryVC)
+    [self finishBootSetup];
+}
+- (void)finishBootSetup {
+    if (self.bootSetupDone) return;
+    self.bootSetupDone = YES;
     front_ios_audio_watch();
 #if defined(__IPHONE_27_0)   // compiled only with an SDK that has the scene accessory API
     if (@available(iOS 27.0, *)) {   // iOS 27 offers a TV scene only to a registered scene accessory, no longer from the Info.plist entry alone (that path stays for iOS 26)
@@ -156,6 +165,17 @@ static void launcher_done(void) { [g_root startGame]; }
         self.tv = [self registerSceneAccessory:[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:c]];
     }
 #endif
+}
+- (void)launchIfReady {
+    if (self.launched || !front_ios_boot_ok()) return;
+    [self finishBootSetup];
+    self.launched = YES; g_root = self;
+    if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
+    front_ios_notify_ask();
+}
+- (void)handleForegroundRecoveryCheck {
+    if (self.launched || front_ios_boot_ok()) return;
+    if (self.recoveryVC) [self.recoveryVC checkAgainAutomatically];
 }
 #if __has_include(<UIKit/UIHingeInteraction.h>)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
@@ -190,16 +210,6 @@ static void launcher_done(void) { [g_root startGame]; }
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
     const char *dev = front_ios_device_check();
     if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
-    {   // Picture shape "auto" (the launcher's Match screen): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
-        // takes 1.3 to 1.77), else 16:9. The window's, not the screen's: on an iPad under Stage Manager or Split View the app does not fill the screen. Resolved here, before the
-        // host writes the state page (main.c dm_fps_state_apply)
-        const char *a = getenv("DM_SCREEN_ASPECT");
-        if (a && !strcmp(a, "auto")) {
-            CGSize sz = self.view.window ? self.view.window.bounds.size : UIScreen.mainScreen.bounds.size; double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
-            char v[16]; if (r >= 1.3 && r < 1.77) snprintf(v, sizeof v, "%.3f", r); else strcpy(v, "0");
-            setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%.3f:1) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, r, v);
-        }
-    }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
     self.customPicture = custom && atoi(custom) != 0;
@@ -265,15 +275,30 @@ static void launcher_done(void) { [g_root startGame]; }
 }
 - (void)viewDidAppear:(BOOL)a {
     [super viewDidAppear:a];
-    if (!front_ios_boot_ok() && front_ios_boot_message() && !self.presentedViewController) {   // a slim build whose game file image is missing or another version (main.m)
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Game files" message:@(front_ios_boot_message()) preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:a animated:YES completion:nil];
+    if (!front_ios_boot_ok()) {
+        if (!self.recoveryVC && !self.presentedViewController) {
+            DmDataRecoveryVC *vc = [DmDataRecoveryVC new];
+            vc.modalPresentationStyle = UIModalPresentationFullScreen;
+            __weak DmRootVC *weakSelf = self;
+            vc.onRecovered = ^{
+                DmRootVC *me = weakSelf;
+                if (!me) return;
+                DmDataRecoveryVC *rec = me.recoveryVC;
+                me.recoveryVC = nil;
+                if (rec && rec.presentingViewController == me) {
+                    [me dismissViewControllerAnimated:NO completion:^{
+                        [me launchIfReady];
+                    }];
+                } else {
+                    [me launchIfReady];
+                }
+            };
+            self.recoveryVC = vc;
+            [self presentViewController:vc animated:NO completion:nil];
+        }
+        return;
     }
-    if (self.launched || !front_ios_boot_ok()) return;
-    self.launched = YES; g_root = self;
-    if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
-    front_ios_notify_ask();
+    [self launchIfReady];
 }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
@@ -341,7 +366,7 @@ static void tv_detach(void) {
     if (g_tv_mode_was >= 0) { dm_set_opmode(g_tv_mode_was); g_tv_mode_was = -1; dm_gamepad_opmode_changed(); }
     LOG("front end: TV disconnected, the picture is back on the phone");
 }
-void front_picture_shape(int w, int h) {   // front.h: the views take the presented picture's shape (a taller one under DM_SCREEN_ASPECT) instead of 16:9
+void front_picture_shape(int w, int h) {   // front.h: the views take the presented picture's shape (a sized vi::CreateLayer's) instead of 16:9
     if (w <= 0 || h <= 0) return;
     CGFloat a = (CGFloat)w / h;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -414,8 +439,12 @@ int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
-    g_brightness = UIScreen.mainScreen.brightness;
-    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; }];
+    UIScreen *s = active_screen();
+    if (s) g_brightness = s.brightness;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        UIScreen *changed = [n.object isKindOfClass:UIScreen.class] ? (UIScreen *)n.object : active_screen();
+        if (changed) g_brightness = changed.brightness;
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
@@ -474,26 +503,41 @@ void front_progress(const char *title, long done, long total) {
     });
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
-int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); UIScreen's sizes may be read from any thread
-    CGRect b = UIScreen.mainScreen.nativeBounds; int a = (int)b.size.width, c = (int)b.size.height;
-    if (a <= 0 || c <= 0) return 0;
-    *w = a > c ? a : c; *h = a > c ? c : a; return 1;
-}
-// The highest frame rate of the screen the game is shown on (front.h), which the 120 fps path needs at 120: hle_nvn.c high_cap_tick caps at 60 on a screen below 120 Hz,
+// The highest frame rate and pixel size of the screen the game is shown on (front.h), which the 120 fps path needs at 120: hle_nvn.c high_cap_tick caps at 60 on a screen below 120 Hz,
 // and the display link follows it (nvn_mtl.m link_range, link_sync). Read on the main thread, as the Mac front end does (front_mac.m screen_refresh), whenever it can change:
 // at launch, when the game view moves to a window (the phone's, or a TV's: its own rate, as the picture is there) or lays out (an iPad window moved to another display),
 // when the screen's mode changes and when Low Power Mode is turned on or off. Low Power Mode holds a ProMotion screen at 60 Hz, so the rate is 60 then, whatever
 // maximumFramesPerSecond says. Before the game view has a window: the app's own scene (UIScreen.mainScreen is deprecated in iOS 26). 0 until read
-static _Atomic int g_screen_hz;
+static _Atomic int g_screen_hz, g_display_w, g_display_h;
+int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); cached on the main thread by screen_refresh
+    int dw = atomic_load_explicit(&g_display_w, memory_order_relaxed), dh = atomic_load_explicit(&g_display_h, memory_order_relaxed);
+    if (dw <= 0 || dh <= 0) return 0;
+    *w = dw; *h = dh; return 1;
+}
 int front_screen_max_fps(void) { return atomic_load_explicit(&g_screen_hz, memory_order_relaxed); }
+static UIScreen *active_screen(void) {
+    UIScreen *screen = (g_root.game ?: g_root.view).window.windowScene.screen;
+    if (screen) return screen;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+            screen = ((UIWindowScene *)s).screen;
+            if (screen) return screen;
+        }
+    return nil;
+}
 static void hdr_screen_for(UIScreen *s);
 static void screen_refresh(void) {
-    UIWindowScene *ws = (g_root.game ?: g_root.view).window.windowScene;
-    if (!ws) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { ws = (UIWindowScene *)s; break; }
-    if (ws) hdr_screen_for(ws.screen);
-    int hz = ws ? (int)ws.screen.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
-    if (hz <= 0) return;   // no screen yet: keep what was read
+    UIScreen *s = active_screen();
+    if (!s) return;   // no screen yet: keep what was read
+    CGRect b = s.nativeBounds; int a = (int)b.size.width, c = (int)b.size.height;
+    if (a > 0 && c > 0) {
+        atomic_store_explicit(&g_display_w, a > c ? a : c, memory_order_relaxed);
+        atomic_store_explicit(&g_display_h, a > c ? c : a, memory_order_relaxed);
+    }
+    if (g_brightness < 0) g_brightness = s.brightness;
+    hdr_screen_for(s);
+    int hz = (int)s.maximumFramesPerSecond, lpm = dm_low_power_now();
+    if (hz <= 0) return;   // no refresh rate yet: keep what was read
     if (lpm && hz > 60) hz = 60;
     int was = atomic_exchange_explicit(&g_screen_hz, hz, memory_order_relaxed);
     if (was && was != hz) LOG("front end: screen %d Hz → %d Hz%s", was, hz, lpm ? " (Low Power Mode)" : "");
@@ -741,22 +785,17 @@ static NSString *shot_save_fallback(NSString *tmp) {
         unlink(tmp.fileSystemRepresentation);
         return nil;
     }
-    NSDateFormatter *df = [NSDateFormatter new];
-    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
-    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    NSString *stamp = [df stringFromDate:NSDate.date];
+    NSString *stamp = dm_shot_timestamp();
     const char *src = tmp.fileSystemRepresentation;
-    for (int n = 1; n <= 999; n++) {
-        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
-        NSString *dst = [dir stringByAppendingPathComponent:name];
-        if (link(src, dst.fileSystemRepresentation) == 0) { unlink(src); return dst; }
-        if (errno == EEXIST) continue;
-        if (errno == EXDEV) {
-            if ([fm copyItemAtPath:tmp toPath:dst error:nil]) { unlink(src); return dst; }
-            if ([fm fileExistsAtPath:dst]) continue;
-        }
-        break;
-    }
+    char saved[PATH_MAX];
+    dm_shot_publish_opts opts = {
+        .suffix_style = DM_SHOT_SUFFIX_DASH,
+        .seq_start = 1,
+        .seq_end = 999,
+        .flags = DM_SHOT_PUBLISH_EXDEV_COPY,
+    };
+    if (dm_shot_publish_unique(src, dir.fileSystemRepresentation, stamp.UTF8String, &opts, saved, sizeof saved, NULL) == 0)
+        return [fm stringWithFileSystemRepresentation:saved length:strlen(saved)];
     unlink(src);
     return nil;
 }
@@ -769,12 +808,7 @@ static void shot_finish_fallback(NSString *tmp, const char *why, int is_error) {
 static void shot_import_photos(CGImageRef img) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%@.png", NSUUID.UUID.UUIDString];
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
-    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
-    if (dst) CGImageDestinationAddImage(dst, img, NULL);
-    BOOL wrote = dst && CGImageDestinationFinalize(dst);
-    if (dst) CFRelease(dst); if (url) CFRelease(url);
-    if (!wrote) {
+    if (dm_shot_write_png(tmp.fileSystemRepresentation, img) != DM_SHOT_PNG_OK) {
         unlink(tmp.fileSystemRepresentation);
         LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
         shot_toast_main(@"Screenshot not saved", 0);
@@ -807,30 +841,17 @@ static void shot_import_photos(CGImageRef img) {
     if (st == PHAuthorizationStatusNotDetermined) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:commit];
     else commit(st);
 }
+static void shot_fail_toast(void) { shot_toast(@"Screenshot not saved", 0); }
 static void shot_capture_cb(void *cgimage, void *ctx) {
-    uint64_t seq = (uint64_t)(uintptr_t)ctx;
-    if (!cgimage) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
-        });
-        return;
-    }
-    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        shot_import_photos(img);
-        CGImageRelease(img);
-    });
+    dm_shot_capture_handle(cgimage, (uint64_t)(uintptr_t)ctx, &g_shot_seq, shot_import_photos, shot_fail_toast);
 }
 void front_screenshot_take(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
     if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     uint64_t seq = ++g_shot_seq;
     shot_toast(@"Saving screenshot…", 1);
-    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
     // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
-    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        dm_gfx_capture_cancel(cap);
-    });
+    (void)dm_shot_capture_begin(dm_gfx_capture_next, dm_gfx_capture_cancel, shot_capture_cb, (void *)(uintptr_t)seq);
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
@@ -843,7 +864,7 @@ void front_save_failed(int err) {
         while (vc.presentedViewController) vc = vc.presentedViewController;
         if (!vc) { LOG("[RED] front end: no window for the save-failure alert errno=%d", err); return; }
         NSString *m = err == ENOSPC ? @"Storage is full, so progress was not saved. Free up space and save again."
-                                    : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
+                                    : @"Progress could not be saved. Check available storage and try saving again.";
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [vc presentViewController:a animated:YES completion:nil];
@@ -948,6 +969,7 @@ static void save_sync_background(void) {
 }
 
 void front_ios_focus_event(int ev) {
+    if (ev == 2 && !front_ios_boot_ok()) [g_root handleForegroundRecoveryCheck];
     if (!g_layer) return;
     switch (ev) {
         case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;

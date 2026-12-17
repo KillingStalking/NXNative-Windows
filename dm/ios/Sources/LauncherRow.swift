@@ -165,7 +165,6 @@ struct GameIcon: View {
 enum Symbols {
     static let rows: [String: String] = [
         "DM_FPS_TARGET": "fps.bitmap",
-        "DM_VARIABLE_STEP": "speedometer",
         "DM_FRAMEGEN": "film.stack",
         "DM_DYNAMIC_RESOLUTION": "square.resize",
         "DM_RENDER_SCALE": "arrow.up.left.and.arrow.down.right",
@@ -187,7 +186,6 @@ enum Symbols {
         "DM_SHOW_FPS": "gauge.with.dots.needle.67percent",
         "DM_TOUCH_HAPTICS": "hand.tap",
         "DM_MENU_BUTTON": "gearshape",
-        "DM_SCREEN_ASPECT": "aspectratio",
         "DM_RUMBLE": "water.waves",
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
@@ -883,9 +881,9 @@ struct PrewarmManifestRow: View {
                     updating = false
                     switch result {
                     case .updated(let n):
-                        status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
+                        status = "Updated (\(n.formatted()) shader entries). New shaders will prepare on next launch."
                     case .upToDate(let n):
-                        status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
+                        status = n > 0 ? "Already up to date (\(n.formatted()) shader entries)." : "Already up to date."
                     case .notFound:
                         status = "No online prewarm list for this game yet."
                     case .failed(let message):
