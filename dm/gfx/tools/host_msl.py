@@ -7,7 +7,7 @@
 # Each run rechecks the compiler, SDK, deployment target and source contents. Matching inputs reuse the header without compiling; a toolchain installed after a source-only
 # build regenerates the libraries. The header is written only when it changes, so an unchanged run does not rebuild the host.
 # Usage: host_msl.py --sdk macosx|iphoneos [--min <OS version>] <header> <name.metal>...
-import argparse, concurrent.futures as cf, hashlib, json, os, re, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, hashlib, os, subprocess, sys, tempfile
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -53,24 +53,25 @@ def _probe_windows_cc1(td, probe_src, probe_ml):
     command once and verify that replaying it without per-compile system-header validation
     produces byte-identical output to the ordinary driver invocation. Returns
     (cc1_template, link_template, probe_bytes) on match, or (None, None, probe_bytes/None)."""
-    if os.name != 'nt' or os.environ.get('NXW_METAL_CC1') == '0':
+    if os.name != 'nt':
+        return None, None, None
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import dmsh_pch
+    if not dmsh_pch.windows_cc1_enabled():
         return None, None, None
     try:
-        metal_exe = subprocess.run(['xcrun', '-sdk', a.sdk, '-f', 'metal'], capture_output=True, text=True).stdout.strip()
-        if not metal_exe or os.path.basename(metal_exe).lower() != 'metal.exe':
+        metal_exe = dmsh_pch.resolve_windows_metal_exe(['xcrun', '-sdk', a.sdk, 'metal'], require_abs=False)
+        if not metal_exe:
             return None, None, None
         tr = subprocess.run(['xcrun', '-sdk', a.sdk, 'metal', *min_flag, '-###', '-o', 'host.metallib', probe_src],
                             capture_output=True, text=True)
         if tr.returncode: return None, None, None
-        lines = [ln.strip() for ln in tr.stderr.splitlines() if ln.lstrip().startswith('"')]
-        if len(lines) != 2: return None, None, None
-        quoted = r'"(?:[^"\\]|\\.)*"'
-        if not all(re.fullmatch(quoted + r'(?:\s+' + quoted + r')*', ln) for ln in lines):
-            return None, None, None
-        cc1 = [json.loads(w) for w in re.findall(quoted, lines[0])]
-        lnk = [json.loads(w) for w in re.findall(quoted, lines[1])]
-        if (os.path.normcase(cc1[0]) != os.path.normcase(metal_exe) or cc1[1:2] != ['-cc1']
-                or cc1.count('-o') != 1 or cc1.count(probe_src) != 1 or '-emit-llvm-bc' not in cc1):
+        parsed = dmsh_pch.parse_metal_trace(tr.stderr, 2)
+        if not parsed: return None, None, None
+        cc1, lnk = parsed
+        if not dmsh_pch.is_valid_cc1_command(cc1, metal_exe) or cc1.count(probe_src) != 1:
             return None, None, None
         tmp_air = cc1[cc1.index('-o') + 1]
         if lnk.count('-o') != 1 or lnk[lnk.index('-o') + 1] != 'host.metallib' or lnk.count(tmp_air) != 1:
@@ -78,8 +79,7 @@ def _probe_windows_cc1(td, probe_src, probe_ml):
         if not os.path.isfile(lnk[0]) and os.path.isfile(lnk[0] + '.exe'):
             lnk[0] = lnk[0] + '.exe'
         if not os.path.isfile(lnk[0]): return None, None, None
-        tuned = [x for x in cc1 if x != '-fmodules-validate-system-headers']
-        if '-w' not in tuned: tuned.append('-w')
+        tuned = dmsh_pch.tune_cc1_args(cc1)
         c_out = tuned.index('-o') + 1
         c_in = tuned.index(probe_src)
         c_mf = tuned.index('-main-file-name') + 1 if '-main-file-name' in tuned else -1

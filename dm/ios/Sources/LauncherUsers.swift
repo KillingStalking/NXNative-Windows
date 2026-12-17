@@ -169,9 +169,9 @@ struct AccountUserRow: View {
                 }
                 if fixedEnv != nil {
                     #if os(macOS)
-                    Text("Set at launch or by an env file (User \(selectedSlot + 1))").font(.footnote).foregroundStyle(.secondary)
+                    Text("Locked by launch or configuration settings (User \(selectedSlot + 1))").font(.footnote).foregroundStyle(.secondary)
                     #else
-                    Text("Set in env.txt (User \(selectedSlot + 1))").font(.footnote).foregroundStyle(.secondary)
+                    Text("Locked by configuration settings (User \(selectedSlot + 1))").font(.footnote).foregroundStyle(.secondary)
                     #endif
                 } else if corrupt {
                     Text("User list could not be read; using User 1.").font(.footnote).foregroundStyle(.secondary)
@@ -228,7 +228,7 @@ struct AccountUserRow: View {
             Button("Add", action: commitAddIOS)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Up to 32 UTF-8 bytes. Leave blank for Player \(nextFreeNumber()).")
+            Text("Up to 32 characters. Leave blank for Player \(nextFreeNumber()).")
         }
         .alert("Rename User \(selectedSlot + 1)", isPresented: $showingRename) {
             TextField("Name (blank for default)", text: $nameInput)
@@ -255,9 +255,9 @@ struct AccountUserRow: View {
     }
 
     private func renamePromptText() -> String {
-        let base = "Up to 32 UTF-8 bytes. Leave blank for \(selectedSlot == 0 ? "Player" : "Player \(selectedSlot + 1)")."
+        let base = "Up to 32 characters. Leave blank for \(selectedSlot == 0 ? "Player" : "Player \(selectedSlot + 1)")."
         if selectedSlot == 0, let nick = getenv("DM_NICK"), nick[0] != 0 {
-            return base + " DM_NICK in the environment currently overrides User 1."
+            return base + " A launch configuration override currently sets User 1's name."
         }
         return base
     }
@@ -266,7 +266,7 @@ struct AccountUserRow: View {
     private func beginAdd() {
         let alert = NSAlert()
         alert.messageText = "Add User"
-        alert.informativeText = "Optional nickname (up to 32 UTF-8 bytes). Leave blank for Player \(nextFreeNumber())."
+        alert.informativeText = "Optional nickname (up to 32 characters). Leave blank for Player \(nextFreeNumber())."
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = "Player \(nextFreeNumber())"
         alert.accessoryView = field
@@ -276,7 +276,7 @@ struct AccountUserRow: View {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty && !AccountUsers.isValidNickname(trimmed) {
-            showMacError(title: "Invalid name", text: "Names must be 1 to 32 UTF-8 bytes without control characters.")
+            showMacError(title: "Invalid name", text: "Enter a shorter name using standard characters (up to 32 characters).")
             return
         }
         guard let slot = AccountUsers.addUser(name: trimmed.isEmpty ? nil : trimmed) else {
@@ -302,7 +302,7 @@ struct AccountUserRow: View {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty && !AccountUsers.isValidNickname(trimmed) {
-            showMacError(title: "Invalid name", text: "Names must be 1 to 32 UTF-8 bytes without control characters.")
+            showMacError(title: "Invalid name", text: "Enter a shorter name using standard characters (up to 32 characters).")
             return
         }
         guard AccountUsers.rename(slot: entry.slot, name: trimmed.isEmpty ? nil : trimmed) else {
@@ -343,7 +343,7 @@ struct AccountUserRow: View {
     private func commitAddIOS() {
         let trimmed = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty && !AccountUsers.isValidNickname(trimmed) {
-            errorNote = "Names must be 1 to 32 UTF-8 bytes without control characters."
+            errorNote = "Enter a shorter name using standard characters (up to 32 characters)."
             return
         }
         guard let slot = AccountUsers.addUser(name: trimmed.isEmpty ? nil : trimmed) else {
@@ -357,7 +357,7 @@ struct AccountUserRow: View {
     private func commitRenameIOS() {
         let trimmed = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty && !AccountUsers.isValidNickname(trimmed) {
-            errorNote = "Names must be 1 to 32 UTF-8 bytes without control characters."
+            errorNote = "Enter a shorter name using standard characters (up to 32 characters)."
             return
         }
         guard AccountUsers.rename(slot: selectedSlot, name: trimmed.isEmpty ? nil : trimmed) else {

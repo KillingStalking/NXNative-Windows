@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Python lint and type check with a ratchet (.github/workflows/lint-python.yml): ruff (pyproject.toml's [tool.ruff]: lint rules for bugs, no formatting) and pyright in basic
-# mode ([tool.pyright]) over scripts/ and the tools under dm/. The findings the code had when the check came in are listed in dm/tools/lint_python_baseline.tsv, keyed by tool,
+# mode ([tool.pyright]) over scripts/, the tools under dm/, and win/. The findings the code had when the check came in are listed in dm/tools/lint_python_baseline.tsv, keyed by tool,
 # file, rule and message with a count (no line numbers: they survive edits elsewhere in the file). The check fails on a finding beyond its key's count (a new one) and on a
 # count above what the code has now (a fixed finding still listed: run --update). So the baseline only shrinks:
 #   --update      lowers counts to what the code has now and drops fixed entries; it never adds one (a new finding is fixed, or silenced on its line with a noqa or

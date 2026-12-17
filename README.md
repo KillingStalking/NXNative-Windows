@@ -23,7 +23,7 @@ Turn your own Nintendo Switch and Switch 2 games into iPhone and iPad apps on a 
 | I want to… | Where to go |
 | --- | --- |
 | Save settings, manage mods or build several games | [Library and queue](win/TUTORIAL.md#library-and-batch-builds) |
-| Install a game that’s too big for one IPA | [App + data folder](win/TUTORIAL.md#large-games) |
+| Install a game that’s too big for one IPA | [App + RomFS.img](win/TUTORIAL.md#large-games) |
 | Fix a failed build or a capture IPA | [Troubleshooting](win/TUTORIAL.md#troubleshooting) · [Report a problem](https://github.com/chillsam0/NXNative-Windows/issues/new/choose) |
 | Get a newer version and keep my library | [Updating](win/TUTORIAL.md#updating) |
 

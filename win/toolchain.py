@@ -4,8 +4,8 @@
 #   C / ObjC / asm      LLVM for Windows (clang.exe + ld64.lld.exe), targeting arm64-apple-ios with an iPhoneOS SDK taken from Xcode.xip (win/sdk/extract_xip.py)
 #   shader translator   the committed .NET DLLs in dm/gfx/tools/dmsh_xlate_bin, run with `dotnet dmsh_xlate.dll` (the Mach-O apphost next to them cannot run here)
 # On Linux the same toolchain runs with native builds of LLVM, .NET, spirv-cross and zstd; only the Metal Developer Tools for Windows stay Windows programs, run under Wine (cmd()).
-# Paths come from environment variables first, then win/toolchain.json (see win/toolchain.example.json), then well-known install locations.
-import glob, json, os, plistlib, shutil, sys
+# Paths come from environment variables first, then %LOCALAPPDATA%\NXNative\toolchain.json, then win/toolchain.json (see win/toolchain.example.json), then well-known install locations.
+import glob, json, os, plistlib, shutil, sys, tempfile
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent
@@ -19,29 +19,115 @@ IOS_DEPLOYMENT = '26.0'
 METAL_MACOS_TARGET = '15.0'   # the Mac shader libraries only feed the Mac-side reflection checks; Xcode's default would be the SDK version
 
 
-_CFG_CACHE = (None, None, None, {})
+_CFG_CACHE = (None, {})
 _TOOL_CACHE = {}
 _SDK_CACHE = {}
 _VULKAN_CACHE = None
 
 
+class ToolchainConfigError(ValueError):
+    """Raised when toolchain.json cannot be parsed as a valid JSON object."""
+
+
+def user_state_dir():
+    """Persistent per-user state folder (%LOCALAPPDATA%\\NXNative when LOCALAPPDATA is set, else None)."""
+    base = os.environ.get('LOCALAPPDATA')
+    return Path(base) / 'NXNative' if base else None
+
+
+def user_config_path():
+    """Persistent toolchain.json path (%LOCALAPPDATA%\\NXNative\\toolchain.json when LOCALAPPDATA is set, else win/toolchain.json)."""
+    state = user_state_dir()
+    return state / 'toolchain.json' if state is not None else CONFIG
+
+
+def default_sdk_dir():
+    """Default SDK extraction directory (%LOCALAPPDATA%\\NXNative\\sdk when LOCALAPPDATA is set, else win/sdk/out)."""
+    state = user_state_dir()
+    return state / 'sdk' if state is not None else WIN / 'sdk' / 'out'
+
+
+def _stat_key(path):
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return (str(path), None, None)
+
+
+def _read_json_file(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as e:
+        raise ToolchainConfigError(
+            f'Invalid JSON in {path} (line {e.lineno}, column {e.colno}): {e.msg}. '
+            'In Windows paths, escape backslashes (\\\\) or use forward slashes (/).'
+        ) from e
+    except ValueError as e:
+        raise ToolchainConfigError(
+            f'Invalid JSON in {path}: {e}. '
+            'In Windows paths, escape backslashes (\\\\) or use forward slashes (/).'
+        ) from e
+    if not isinstance(data, dict):
+        raise ToolchainConfigError(f'Invalid configuration in {path}: expected a JSON object.')
+    return data
+
+
 def _cfg():
     global _CFG_CACHE
+    user_cfg = user_config_path()
+    paths = [CONFIG, user_cfg] if user_cfg != CONFIG else [CONFIG]
+    key = tuple(_stat_key(p) for p in paths)
+    if _CFG_CACHE[0] == key:
+        return _CFG_CACHE[1]
+    merged = {}
+    for p in paths:
+        merged.update(_read_json_file(p))
+    _CFG_CACHE = (key, merged)
+    return merged
+
+
+def clear_caches():
+    """Invalidate cached config and discovered tool paths."""
+    global _CFG_CACHE, _VULKAN_CACHE
+    _CFG_CACHE = (None, {})
+    _TOOL_CACHE.clear()
+    _SDK_CACHE.clear()
+    _VULKAN_CACHE = None
+
+
+def load_user_config():
+    """Load the persistent toolchain.json dictionary (empty dict if missing)."""
+    return _read_json_file(user_config_path())
+
+
+def save_user_config(data):
+    """Atomically write toolchain overrides to user_config_path() and clear caches."""
+    path = user_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
     try:
-        st = CONFIG.stat()
-        key = (str(CONFIG), st.st_mtime_ns, st.st_size)
-        if _CFG_CACHE[:3] == key: return _CFG_CACHE[3]
-        data = json.loads(CONFIG.read_text(encoding='utf-8'))
-        _CFG_CACHE = (*key, data)
-        return data
-    except FileNotFoundError:
-        _CFG_CACHE = (str(CONFIG), None, None, {})
-        return {}
-    except ValueError as e: sys.exit(f'[RED] {CONFIG}: {e}')
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    clear_caches()
+    return path
 
 
 def setting(key, default=None):
-    """NXW_<KEY> in the environment, else <key> in win/toolchain.json, else default"""
+    """NXW_<KEY> in the environment, else <key> in %LOCALAPPDATA%\\NXNative\\toolchain.json or win/toolchain.json, else default"""
     v = os.environ.get('NXW_' + key.upper())
     if v: return v
     return _cfg().get(key, default)
@@ -49,7 +135,11 @@ def setting(key, default=None):
 
 if not WINDOWS:
     os.environ.setdefault('WINEDEBUG', '-all')   # Wine's own fixme / err lines would fill the shader build's logs
-    if setting('wineprefix'): os.environ.setdefault('WINEPREFIX', os.path.expanduser(setting('wineprefix')))   # a prefix of its own keeps the Metal compiler's module cache apart
+    try:
+        _wineprefix = setting('wineprefix')
+    except ToolchainConfigError:
+        _wineprefix = None
+    if _wineprefix: os.environ.setdefault('WINEPREFIX', os.path.expanduser(str(_wineprefix)))   # a prefix of its own keeps the Metal compiler's module cache apart
 
 
 def wine():
@@ -138,21 +228,33 @@ def llvm_tool(name):
     return Path(w) if w else None
 
 
-def ios_sdk():
-    """The iPhoneOS SDK folder (iPhoneOS<ver>.sdk, from Xcode.xip via win/sdk/extract_xip.py)"""
-    cfg = setting('ios_sdk')
-    if cfg and Path(cfg).exists(): return Path(cfg)
-    ck = ('ios_sdk', cfg or '')
-    cached = _TOOL_CACHE.get(ck)
-    if cached is not None and cached.exists(): return cached
-    out_dir = WIN / 'sdk' / 'out'
+def _find_sdk_in(out_dir):
+    if not out_dir or not out_dir.is_dir():
+        return None
     # Check shallow depth first to avoid traversing thousands of directories inside iPhoneOS.sdk/
     hits = sorted(glob.glob(str(out_dir / 'iPhoneOS*.sdk')), reverse=True)
     if not hits:
         hits = sorted(glob.glob(str(out_dir / '*' / 'iPhoneOS*.sdk')), reverse=True)
     if not hits:
         hits = sorted(glob.glob(str(out_dir / '**' / 'iPhoneOS*.sdk'), recursive=True), reverse=True)
-    res = _first(hits)
+    return _first(hits)
+
+
+def ios_sdk():
+    """The iPhoneOS SDK folder (iPhoneOS<ver>.sdk, from Xcode.xip via win/sdk/extract_xip.py)"""
+    cfg = setting('ios_sdk')
+    if cfg and Path(cfg).exists(): return Path(cfg)
+    primary = default_sdk_dir()
+    legacy = WIN / 'sdk' / 'out'
+    ck = ('ios_sdk', cfg or '', str(primary), str(legacy))
+    cached = _TOOL_CACHE.get(ck)
+    if cached is not None and cached.exists(): return cached
+    dirs = [primary, legacy] if primary != legacy else [legacy]
+    res = None
+    for d in dirs:
+        res = _find_sdk_in(d)
+        if res is not None:
+            break
     if res is not None: _TOOL_CACHE[ck] = res
     return res
 
@@ -192,10 +294,6 @@ def xlate_exe():
     if p.exists(): return p
     dll = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll'
     return dll if dll.exists() else p
-
-
-def xlate_dll():
-    return xlate_exe()
 
 
 def nx_extract_exe():

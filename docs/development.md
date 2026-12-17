@@ -167,15 +167,17 @@ Python standard library; LZ4 is loaded when decoding NSO files.
 ## Continuous integration
 
 `.github/workflows/tests.yml` runs host and CPU graphics tests, Python tool
-tests, Mac builds for NVN/Vulkan/OpenGL profiles, and iOS source compilation.
+tests, Mac builds for NVN/Vulkan/OpenGL profiles, macOS GUI unit tests and app
+bundle checks (`gui-tests`), and iOS source compilation.
 It also runs the CPU texture layout/deswizzle test (`dm/gfx/tex/tests/t_tex`)
 and the host's `tsan` and `memory-tsan` targets for audio and memory races.
 The texture format test (`t_fmt_mtl`) creates Metal textures and stays local.
-All five macOS jobs, including the sanitizer job, run with the toolchain the
-project supports: Xcode 27.2 on GitHub's `xcode-27` image, named by path in
-`DEVELOPER_DIR` so a new default Xcode on the image does not change CI. The
-build check first checks the image's Metal compiler against the minimum and
-recommended lock (`own_compilers.py --check-metal`), and `dm/tools/tests/test_ci_toolchain.py`
+All macOS jobs — including the sanitizer and `gui-tests` jobs — run with the
+toolchain the project supports: Xcode 27.2 on GitHub's `xcode-27` image, named
+by path in `DEVELOPER_DIR` so a new default Xcode on the image does not change
+CI. The build check first checks the image's Metal compiler against the minimum
+and recommended lock (`own_compilers.py --check-metal`), and
+`dm/tools/tests/test_ci_toolchain.py`
 keeps the workflow, the image, README and the NSP script naming the same
 recommended and minimum Xcode: raising the toolchain changes them together.
 

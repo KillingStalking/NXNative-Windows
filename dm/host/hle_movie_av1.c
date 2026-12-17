@@ -179,9 +179,21 @@ static int grow(uint8_t **p, size_t *have, size_t want) {
     uint8_t *q = realloc(*p, want); if (!q) return 0;
     *p = q; *have = want; return 1;
 }
-// dav1d's planar picture as the NV12 the interface gives: the luma in place for 8 bits, else shifted down into y8; the chroma interleaved into uv (subsampled from 4:2:2 and 4:4:4, grey for 4:0:0)
+// dav1d's planar picture: 8-bit 4:2:0 passes its Y, U, V planes directly as I420 with no copy or interleaving;
+// 10/12-bit, 4:0:0, 4:2:2, and 4:4:4 normalize to 8-bit NV12 (luma shifted down into y8, chroma interleaved/subsampled into uv, grey for 4:0:0)
 static int dav1d_nv12(mav1 *a, const Dav1dPicture *p, mav1_picture *out) {
     int w = p->p.w, h = p->p.h, sh = p->p.bpc - 8, l = p->p.layout, cw = (w + 1) / 2, ch = (h + 1) / 2;
+    unsigned mc = p->seq_hdr->mtrx;   // matrix coefficients (AV1 6.4.2); unspecified, BT.601 below 720 lines and BT.709 from there, as VideoToolbox attaches to such a stream's pictures
+    if (mc == DAV1D_MC_UNKNOWN) mc = h < 720 ? DAV1D_MC_BT601 : DAV1D_MC_BT709;
+    int matrix = mc == DAV1D_MC_BT709 ? 2 : mc == DAV1D_MC_BT2020_NCL || mc == DAV1D_MC_BT2020_CL ? 5 : 1;
+    if (!sh && l == DAV1D_PIXEL_LAYOUT_I420) {
+        *out = (mav1_picture){
+            .y = p->data[0], .uv = p->data[1], .v = p->data[2],
+            .ystride = (size_t)p->stride[0], .uvstride = (size_t)p->stride[1], .vstride = (size_t)p->stride[1],
+            .w = w, .h = h, .matrix = matrix, .full_range = p->seq_hdr->color_range, .fmt = MAV1_FMT_I420, .ts = p->m.timestamp,
+        };
+        return 1;
+    }
     int sx = l != DAV1D_PIXEL_LAYOUT_I444, sy = l == DAV1D_PIXEL_LAYOUT_I420;
     if (!grow(&a->uv, &a->nuv, (size_t)cw * 2 * ch) || (sh && !grow(&a->y8, &a->ny8, (size_t)w * h))) return 0;
     const uint8_t *y = p->data[0]; size_t ys = (size_t)p->stride[0];
@@ -198,9 +210,11 @@ static int dav1d_nv12(mav1 *a, const Dav1dPicture *p, mav1_picture *out) {
             o[2 * x] = sh ? (uint8_t)(((const uint16_t *)u)[c] >> sh) : u[c]; o[2 * x + 1] = sh ? (uint8_t)(((const uint16_t *)v)[c] >> sh) : v[c];
         }
     }
-    unsigned mc = p->seq_hdr->mtrx;   // matrix coefficients (AV1 6.4.2); unspecified, BT.601 below 720 lines and BT.709 from there, as VideoToolbox attaches to such a stream's pictures
-    if (mc == DAV1D_MC_UNKNOWN) mc = h < 720 ? DAV1D_MC_BT601 : DAV1D_MC_BT709;
-    *out = (mav1_picture){y, a->uv, ys, (size_t)cw * 2, w, h, mc == DAV1D_MC_BT709 ? 2 : mc == DAV1D_MC_BT2020_NCL || mc == DAV1D_MC_BT2020_CL ? 5 : 1, p->seq_hdr->color_range, p->m.timestamp};
+    *out = (mav1_picture){
+        .y = y, .uv = a->uv, .v = NULL,
+        .ystride = ys, .uvstride = (size_t)cw * 2, .vstride = 0,
+        .w = w, .h = h, .matrix = matrix, .full_range = p->seq_hdr->color_range, .fmt = MAV1_FMT_NV12, .ts = p->m.timestamp,
+    };
     return 1;
 }
 // dav1d's threads. A temporal unit of a hierarchical stream holds several frames (the hidden ones the next units only show), and decoded one after the other they made that
@@ -304,9 +318,13 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1_picture
     CVPixelBufferRef pb = a->got; a->got = NULL; a->locked = pb;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     CFStringRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
-    *out = (mav1_picture){CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                          (int)CVPixelBufferGetWidthOfPlane(pb, 0), (int)CVPixelBufferGetHeightOfPlane(pb, 0),
-                          !m || CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1, 0, ts};
+    *out = (mav1_picture){
+        .y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), .uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1), .v = NULL,
+        .ystride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), .uvstride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1), .vstride = 0,
+        .w = (int)CVPixelBufferGetWidthOfPlane(pb, 0), .h = (int)CVPixelBufferGetHeightOfPlane(pb, 0),
+        .matrix = !m || CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1,
+        .full_range = 0, .fmt = MAV1_FMT_NV12, .ts = ts,
+    };
     if (m) CFRelease(m);
     return 1;
 }

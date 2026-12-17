@@ -25,7 +25,8 @@ int main(void) {
    "DM_SHOW_FPS","DM_METAL_HUD","MTL_HUD_ENABLED","DM_FPS_TARGET","DM_DYNAMIC_RESOLUTION",
    "DM_OPMODE","DM_RENDER_SCALE","DM_LANG","DM_TOUCH_HAPTICS","DM_RUMBLE","DM_AUDIO_MUTE",
    "DM_SAVE","DM_ROMFS","DM_NVN_ANISO","DM_NVN_ENC_THREAD","DM_PAD_MAP","DM_AOC_OVERLAY_1",
-   "DM_EVENTS","DM_AUDIO_CHANNELS","DM_ROMFS_OVERLAY","DM_MEM_CAP_GB"
+   "DM_EVENTS","DM_AUDIO_CHANNELS","DM_ROMFS_OVERLAY","DM_MEM_CAP_GB",
+   "DM_ACHIEVEMENTS","DM_ACHIEVEMENTS_DIR"
  };
  for(unsigned i=0;i<sizeof drop/sizeof *drop;i++)assert(dm_player_diagnostic_key(drop[i]));
  for(unsigned i=0;i<sizeof keep/sizeof *keep;i++)assert(!dm_player_diagnostic_key(keep[i]));
