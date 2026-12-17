@@ -33,6 +33,7 @@ RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
 ERR_BG, ERR_OUTLINE = '#1c1015', '#d94866'
 WARN_BG, WARN_OUTLINE = '#1c170f', '#c9962c'
 CAP_BG, DROP_BG, DROP_OUTLINE, LOG_BG = '#1b111c', '#16161c', '#6c6c80', '#0d0d11'
+DISABLED_FG, DISABLED_BG, DISABLED_OUTLINE = '#666375', '#14141a', '#3c3c4a'
 SCROLL_THUMB, SCROLL_ARROW = '#626275', TEXT
 FONT = 'Segoe UI Variable Text'
 FONT_D = 'Segoe UI Variable Display'
@@ -556,24 +557,48 @@ class Link(tk.Label):
         style = 'bold underline' if weight == 'bold' else 'underline'
         super().__init__(master, text=text, fg=color, bg=bg, font=(FONT, size, style), cursor='hand2',
                          padx=6, pady=4, takefocus=1, **focus_style(bg))
-        self.base, self._focused = color, False
-        self.bind('<Button-1>', lambda e: command())
-        self.bind('<Enter>', lambda e: self.configure(fg=PINK_HI))
-        self.bind('<Leave>', lambda e: self.configure(fg=PINK_HI if self._focused else self.base))
+        self.command, self.base, self._focused, self.enabled = command, color, False, True
+        self.bind('<Button-1>', self._on_click)
+        self.bind('<Enter>', self._on_enter)
+        self.bind('<Leave>', self._on_leave)
         self.bind('<FocusIn>', self._on_focus_in)
         self.bind('<FocusOut>', self._on_focus_out)
 
     def set_color(self, color):
         self.base = color
-        self.configure(fg=PINK_HI if self._focused else self.base)
+        self.configure(fg=(PINK_HI if self._focused else self.base) if self.enabled else DISABLED_FG)
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self._focused = False
+        self.configure(
+            fg=(PINK_HI if self._focused else self.base) if self.enabled else DISABLED_FG,
+            cursor='hand2' if self.enabled else 'arrow',
+            takefocus=1 if self.enabled else 0,
+        )
+
+    def _on_click(self, e=None):
+        if self.enabled:
+            self.command()
+
+    def _on_enter(self, e=None):
+        if self.enabled:
+            self.configure(fg=PINK_HI)
+
+    def _on_leave(self, e=None):
+        if self.enabled:
+            self.configure(fg=PINK_HI if self._focused else self.base)
 
     def _on_focus_in(self, e=None):
+        if not self.enabled:
+            return
         self._focused = True
         self.configure(fg=PINK_HI)
 
     def _on_focus_out(self, e=None):
         self._focused = False
-        self.configure(fg=self.base)
+        self.configure(fg=self.base if self.enabled else DISABLED_FG)
 
 
 class Ghost(tk.Canvas):
@@ -584,21 +609,31 @@ class Ghost(tk.Canvas):
         w, h = ghost_size(tw, lh, min_height=32 if height is None else height)
         super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
         self.text, self.command, self.hover, self.focused, self.enabled = text, command, False, False, True
-        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
+        self.bind('<Enter>', lambda e: self.enabled and self._h(True))
+        self.bind('<Leave>', lambda e: self.enabled and self._h(False))
         self.bind('<ButtonRelease-1>', lambda e: self.enabled and self.command())
-        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
+        self.bind('<FocusIn>', lambda e: self.enabled and self._f(True))
+        self.bind('<FocusOut>', lambda e: self._f(False))
         self._draw()
+
     def set_enabled(self, enabled):
         self.enabled = bool(enabled)
-        if not self.enabled: self.hover = False
+        if not self.enabled:
+            self.hover = False
+            self.focused = False
         self.configure(cursor='hand2' if self.enabled else 'arrow', takefocus=1 if self.enabled else 0)
         self._draw()
+
     def _h(self, v):
         if not self.enabled: return
         self.hover = v; self._draw()
     def _f(self, v): self.focused = v; self._draw()
     def _draw(self):
         self.delete('all'); w, h = int(self['width']), int(self['height'])
+        if not self.enabled:
+            rounded(self, 1, 1, w - 1, h - 1, h // 2, fill=DISABLED_BG, outline=DISABLED_OUTLINE, width=1)
+            self.create_text(w // 2, h // 2, text=self.text, fill=DISABLED_FG, font=(FONT, 9, 'bold'))
+            return
         ins = 2 if self.focused else 1
         outline = FOCUS_COLOR if self.focused else (PINK if self.hover and self.enabled else BORDER)
         width = FOCUS_THICKNESS if self.focused else 1
@@ -622,33 +657,55 @@ class Choice(Surface):
     def __init__(self, master, title, sub, command):
         super().__init__(master, pad=14, radius=12, fill=FIELD, outline=BORDER, bg=CARD)
         self.configure(takefocus=1)
-        self.command, self.selected, self.focused = command, False, False
+        self.command, self.selected, self.focused, self.enabled = command, False, False, True
         b = self.body
         self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
         t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
-        t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w', justify='left'); t1.pack(fill='x')
-        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); t2.pack(fill='x')
-        bind_wrap(t, t1, min_width=100)
-        bind_wrap(t, t2, min_width=100)
-        for w in (self, b, self.mark, t, t1, t2):
-            w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
-        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
+        self._title_lbl = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w', justify='left'); self._title_lbl.pack(fill='x')
+        self._sub_lbl = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self._sub_lbl.pack(fill='x')
+        bind_wrap(t, self._title_lbl, min_width=100)
+        bind_wrap(t, self._sub_lbl, min_width=100)
+        self._click_widgets = (self, b, self.mark, t, self._title_lbl, self._sub_lbl)
+        for w in self._click_widgets:
+            w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.enabled and self.command())
+        self.bind('<FocusIn>', lambda e: self.enabled and self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self.select(False)
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.focused = False
+        self.configure(takefocus=1 if self.enabled else 0)
+        cursor = 'hand2' if self.enabled else 'arrow'
+        for w in self._click_widgets:
+            w.configure(cursor=cursor)
+        self._title_lbl.configure(fg=TEXT if self.enabled else DISABLED_FG)
+        self._sub_lbl.configure(fg=MUTED if self.enabled else DISABLED_FG)
+        self._render_state()
 
     def _f(self, v):
         self.focused = v
-        self.outline = FOCUS_COLOR if v else (PINK if self.selected else BORDER)
-        self.outline_width = FOCUS_THICKNESS if v else 1
-        self._layout()
+        self._render_state()
 
-    def select(self, on):
-        self.selected = on
-        self.outline = FOCUS_COLOR if self.focused else (PINK if on else BORDER)
-        self.outline_width = FOCUS_THICKNESS if self.focused else 1
+    def _render_state(self):
+        if not self.enabled:
+            self.outline = DISABLED_OUTLINE
+            self.outline_width = 1
+        else:
+            self.outline = FOCUS_COLOR if self.focused else (PINK if self.selected else BORDER)
+            self.outline_width = FOCUS_THICKNESS if self.focused else 1
         self._layout()
         m = self.mark; m.delete('all')
-        m.create_oval(2, 2, 16, 16, outline=PINK if on else FAINT, width=1.5)
-        if on: m.create_oval(6, 6, 12, 12, fill=PINK, outline='')
+        if not self.enabled:
+            m.create_oval(2, 2, 16, 16, outline=DISABLED_OUTLINE, width=1.5)
+            if self.selected: m.create_oval(6, 6, 12, 12, fill=DISABLED_FG, outline='')
+        else:
+            m.create_oval(2, 2, 16, 16, outline=PINK if self.selected else FAINT, width=1.5)
+            if self.selected: m.create_oval(6, 6, 12, 12, fill=PINK, outline='')
+
+    def select(self, on):
+        self.selected = bool(on)
+        self._render_state()
 
 
 class BuildButton(tk.Canvas):
@@ -747,7 +804,7 @@ class App(tk.Tk):
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
         self.keys = self.s.get('keys', '') if Path(self.s.get('keys', '') or '.').is_file() else ''
-        self.out = ''
+        self.out = self.s.get('out', '') or ''
         self.app_name_var = tk.StringVar(value=self.s.get('app_name', ''))
         self.lang_var = tk.StringVar(value=self.s.get('lang', 'Auto'))
         self.bundle_id_var = tk.StringVar(value=self.s.get('bundle_id', ''))
@@ -756,8 +813,8 @@ class App(tk.Tk):
         self.mods_var = tk.StringVar(value=self.s.get('mods_dir', ''))
         self.pso_min_var = tk.StringVar(value=self.s.get('pso_ios_min', 'Auto'))
         self.clean_obj_var = tk.BooleanVar(value=False)
-        self.mods_enabled_var = tk.BooleanVar(value=self.s.get('mods_enabled', True))
-        self.achievements_var = tk.BooleanVar(value=self.s.get('achievements', True))
+        self.mods_enabled_var = tk.BooleanVar(value=bool(self.s.get('mods_enabled', True)))
+        self.achievements_var = tk.BooleanVar(value=bool(self.s.get('achievements', True)))
         self.adv_open = False
         self.dev_open = False
         self.doctor_results = []
@@ -767,6 +824,10 @@ class App(tk.Tk):
         self.update_result = None
         self._updates_win = None
         self._updates_ui = None
+        self._doctor_install_btn = None
+        self._doctor_xip_btn = None
+        self._cache_win = None
+        self._remove_btns = []
         self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._log_buf, self._log_batching = [], False
         self.warn, self.red_errors, self.generic_errors = [], [], []
@@ -788,8 +849,14 @@ class App(tk.Tk):
         st = ttk.Style(self); st.theme_use('clam')
         st.configure('Dark.Vertical.TScrollbar', background=SCROLL_THUMB, troughcolor=BG, bordercolor=BG, arrowcolor=SCROLL_ARROW, lightcolor=SCROLL_THUMB, darkcolor=SCROLL_THUMB, gripcount=0)
         st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=FOCUS_COLOR)
-        st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
-               bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
+        st.map('Dark.TCombobox',
+               fieldbackground=[('disabled', DISABLED_BG), ('readonly', FIELD)],
+               foreground=[('disabled', DISABLED_FG), ('readonly', TEXT)],
+               arrowcolor=[('disabled', DISABLED_FG)],
+               selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
+               bordercolor=[('disabled', DISABLED_OUTLINE), ('focus', FOCUS_COLOR)],
+               lightcolor=[('disabled', DISABLED_OUTLINE), ('focus', FOCUS_COLOR)],
+               darkcolor=[('disabled', DISABLED_OUTLINE), ('focus', FOCUS_COLOR)])
         self.option_add('*TCombobox*Listbox.background', FIELD)
         self.option_add('*TCombobox*Listbox.foreground', TEXT)
         self.option_add('*TCombobox*Listbox.selectBackground', PINK_LO)
@@ -859,6 +926,7 @@ class App(tk.Tk):
         Link(nav_right, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='left')
         self.live = tk.Label(wrap, text='', bg=BG, fg=PINK_HI, font=(FONT, 10, 'bold'), anchor='w')
         self.live.pack(fill='x')
+        self.lock_lbl = tk.Label(wrap, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w')
 
         # 1. game files
         self.c1 = Surface(wrap); self.c1.pack(fill='x', pady=(0, 12))
@@ -866,29 +934,32 @@ class App(tk.Tk):
         top = tk.Frame(b, bg=CARD); top.pack(fill='x')
         more_slot = tk.Frame(top, bg=CARD); more_slot.pack(side='right')
         self.more = tk.Frame(more_slot, bg=CARD); self.more.pack(side='right')
-        Link(self.more, 'Add files', self._add_files).pack(side='left', padx=(0, 4))
-        Link(self.more, 'Choose folder', self._add_folder).pack(side='left')
+        self.add_files_link = Link(self.more, 'Add files', self._add_files); self.add_files_link.pack(side='left', padx=(0, 4))
+        self.add_folder_link = Link(self.more, 'Choose folder', self._add_folder); self.add_folder_link.pack(side='left')
         self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
         self.files_box = tk.Frame(b, bg=CARD); self.files_box.pack(fill='x', pady=(14, 0))
         self.drop = tk.Canvas(self.files_box, height=118, bg=CARD, highlightthickness=0, cursor='hand2', takefocus=1)
         self._drop_hover = self._drop_focused = False
-        self.drop.bind('<Configure>', lambda e: self._draw_drop()); self.drop.bind('<Button-1>', lambda e: self._add_files())
-        self.drop.bind('<Enter>', lambda e: self._draw_drop(True)); self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
-        self.drop.bind('<FocusIn>', lambda e: self._set_drop_focus(True)); self.drop.bind('<FocusOut>', lambda e: self._set_drop_focus(False))
+        self.drop.bind('<Configure>', lambda e: self._draw_drop())
+        self.drop.bind('<Button-1>', lambda e: not self._is_busy() and self._add_files())
+        self.drop.bind('<Enter>', lambda e: not self._is_busy() and self._draw_drop(True))
+        self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
+        self.drop.bind('<FocusIn>', lambda e: not self._is_busy() and self._set_drop_focus(True))
+        self.drop.bind('<FocusOut>', lambda e: self._set_drop_focus(False))
         self.rows = tk.Frame(self.files_box, bg=CARD)
         actions = tk.Frame(b, bg=CARD)
         actions.pack(fill='x', pady=(10, 0))
-        Link(actions, 'New game', self._new_game, color=MUTED).pack(side='left')
+        self.new_game_link = Link(actions, 'New game', self._new_game, color=MUTED); self.new_game_link.pack(side='left')
         actions_right = tk.Frame(actions, bg=CARD)
         actions_right.pack(side='right')
-        Link(actions_right, 'Add to queue', lambda: self._remember(True)).pack(side='left', padx=(0, 18))
-        Link(actions_right, 'Save to library', self._remember).pack(side='left')
+        self.add_queue_link = Link(actions_right, 'Add to queue', lambda: self._remember(True)); self.add_queue_link.pack(side='left', padx=(0, 18))
+        self.save_lib_link = Link(actions_right, 'Save to library', self._remember); self.save_lib_link.pack(side='left')
 
         # 2. prod.keys
         self.c2 = Surface(wrap); self.c2.pack(fill='x', pady=(0, 12))
         top = tk.Frame(self.c2.body, bg=CARD); top.pack(fill='x')
         self._step(top, '2', 'prod.keys', 'The keys dumped from your own Switch')
-        Ghost(top, 'Browse', self._pick_keys).pack(side='right')
+        self.keys_btn = Ghost(top, 'Browse', self._pick_keys); self.keys_btn.pack(side='right')
         self.key_row = tk.Frame(self.c2.body, bg=CARD); self.key_row.pack(fill='x', pady=(14, 0))
 
         # 3. package: one IPA, or a small app IPA plus a separate RomFS.img
@@ -1033,30 +1104,39 @@ class App(tk.Tk):
 
     def _draw_drop(self, hover=None):
         if hover is not None: self._drop_hover = hover
-        hover = self._drop_hover
+        busy = self._is_busy()
+        hover = False if busy else self._drop_hover
+        focused = False if busy else self._drop_focused
         c = self.drop; c.delete('all'); w = c.winfo_width()
         if w < 10: return
         plus_font = (FONT_D, 18, 'bold')
         title_font = (FONT, 10, 'bold')
         sub_font = (FONT, 9)
         title_txt = 'Drop or click to choose your NSP / XCI / NUP files'
-        sub_txt = 'NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too'
+        sub_txt = 'Locked while the active task is running' if busy else 'NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too'
         _, plus_h = measure_text(c, '+', plus_font)
         title_w, title_h = measure_text(c, title_txt, title_font)
         sub_w, sub_h = measure_text(c, sub_txt, sub_font)
         m = drop_metrics(w, plus_h, title_w, title_h, sub_w, sub_h)
-        t1 = c.create_text(w // 2, m['title_y'], text=title_txt, fill=TEXT, font=title_font,
+        t1 = c.create_text(w // 2, m['title_y'], text=title_txt, fill=DISABLED_FG if busy else TEXT, font=title_font,
                            anchor='n', justify='center', width=m['wrap'])
         b1 = c.bbox(t1)
         sub_y = (b1[3] + m['gap2']) if b1 else m['sub_y']
-        t2 = c.create_text(w // 2, sub_y, text=sub_txt, fill=FAINT, font=sub_font,
+        t2 = c.create_text(w // 2, sub_y, text=sub_txt, fill=DISABLED_FG if busy else FAINT, font=sub_font,
                            anchor='n', justify='center', width=m['wrap'])
         b2 = c.bbox(t2)
         req_h = max(m['height'], (b2[3] + m['bottom_pad']) if b2 else m['height'])
         if int(float(c['height'])) != req_h:
             c.configure(height=req_h)
         h = max(req_h, c.winfo_height())
-        if self._drop_focused:
+        if busy:
+            border = rounded(c, 1, 1, w - 1, h - 1, 14, fill=DISABLED_BG, outline=DISABLED_OUTLINE, dash=(6, 4), width=1)
+            c.tag_lower(border)
+            pr = m['plus_r']
+            c.create_oval(w // 2 - pr, m['plus_cy'] - pr, w // 2 + pr, m['plus_cy'] + pr, fill=FIELD, outline='')
+            c.create_text(w // 2, m['plus_cy'], text='+', fill=DISABLED_FG, font=plus_font)
+            return
+        if focused:
             border = rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else DROP_BG, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
         else:
             border = rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else DROP_BG, outline=PINK if hover else DROP_OUTLINE, dash=(6, 4), width=1)
@@ -1066,12 +1146,14 @@ class App(tk.Tk):
         c.create_text(w // 2, m['plus_y'], text='+', fill=PINK, font=plus_font)
 
     def _entry(self, parent, var, placeholder=''):
-        e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
+        e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, disabledbackground=DISABLED_BG,
+                     disabledforeground=DISABLED_FG, insertbackground=PINK, relief='flat',
                      font=(FONT, 9), **focus_style(BORDER))
         return e
 
     def _build_advanced(self, parent):
         tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=(12, 10))
+        self._adv_entries, self._adv_combos, self._adv_checks, self._adv_links = [], [], [], []
 
         # App identity subsection
         tk.Label(parent, text='App identity', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(0, 6))
@@ -1082,37 +1164,44 @@ class App(tk.Tk):
             tk.Label(id_grid, text=text, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=r, column=c, sticky='w', padx=(0 if c == 0 else 14, 8), pady=5)
 
         id_lbl(0, 0, 'App name')
-        self._entry(id_grid, self.app_name_var).grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+        e = self._entry(id_grid, self.app_name_var); e.grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+        self._adv_entries.append(e)
         id_lbl(0, 2, 'Language')
-        ttk.Combobox(id_grid, textvariable=self.lang_var, values=LANGUAGES, state='readonly', style='Dark.TCombobox', width=12).grid(row=0, column=3, sticky='ew', pady=5)
+        cb = ttk.Combobox(id_grid, textvariable=self.lang_var, values=LANGUAGES, state='readonly', style='Dark.TCombobox', width=12)
+        cb.grid(row=0, column=3, sticky='ew', pady=5); self._adv_combos.append(cb)
 
         id_lbl(1, 0, 'Custom icon')
         icon_f = tk.Frame(id_grid, bg=CARD); icon_f.grid(row=1, column=1, columnspan=3, sticky='ew', pady=5)
-        self._entry(icon_f, self.icon_var).pack(side='left', fill='x', expand=True, ipady=4)
-        Link(icon_f, 'Browse', self._pick_icon).pack(side='left', padx=(8, 4))
-        Link(icon_f, 'Clear', lambda: self.icon_var.set(''), color=MUTED).pack(side='left')
+        e = self._entry(icon_f, self.icon_var); e.pack(side='left', fill='x', expand=True, ipady=4)
+        self._adv_entries.append(e)
+        l = Link(icon_f, 'Browse', self._pick_icon); l.pack(side='left', padx=(8, 4)); self._adv_links.append(l)
+        l = Link(icon_f, 'Clear', self._clear_icon, color=MUTED); l.pack(side='left'); self._adv_links.append(l)
 
         # Gameplay subsection
         tk.Label(parent, text='Gameplay', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w').pack(fill='x', pady=(12, 6))
         mods_row = tk.Frame(parent, bg=CARD); mods_row.pack(fill='x', pady=(0, 4))
         tk.Label(mods_row, text='Mods folder', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', padx=(0, 8))
-        self._entry(mods_row, self.mods_var).pack(side='left', fill='x', expand=True, ipady=4)
-        Link(mods_row, 'Browse', self._pick_mods).pack(side='left', padx=(8, 4))
-        Link(mods_row, 'Auto', lambda: (self.mods_var.set(''), self._update_mods_summary()), color=MUTED).pack(side='left')
+        e = self._entry(mods_row, self.mods_var); e.pack(side='left', fill='x', expand=True, ipady=4)
+        self._adv_entries.append(e)
+        l = Link(mods_row, 'Browse', self._pick_mods); l.pack(side='left', padx=(8, 4)); self._adv_links.append(l)
+        l = Link(mods_row, 'Auto', self._auto_mods, color=MUTED); l.pack(side='left'); self._adv_links.append(l)
 
         self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
         bind_wrap(parent, self.mods_lbl)
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
-            tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, selectcolor=FIELD,
-                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), **focus_style(CARD),
-                           command=self._update_mods_summary).pack(side='left', padx=(0, 18))
-        Link(features, 'View catalog', self._catalog).pack(side='right')
+            ck = tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, disabledforeground=DISABLED_FG, selectcolor=FIELD,
+                                activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), **focus_style(CARD),
+                                command=self._update_mods_summary)
+            ck.pack(side='left', padx=(0, 18)); self._adv_checks.append(ck)
+        self.catalog_link = Link(features, 'View catalog', self._catalog)
+        self.catalog_link.pack(side='right')
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
-        tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
+        ck = tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT, disabledforeground=DISABLED_FG,
+                            selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD))
+        ck.pack(side='left'); self._adv_checks.append(ck)
 
         # Nested collapsible developer options
         tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=(12, 8))
@@ -1125,10 +1214,12 @@ class App(tk.Tk):
         dev_grid.columnconfigure(1, weight=1)
 
         tk.Label(dev_grid, text='Bundle ID', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=0, column=0, sticky='w', padx=(0, 12), pady=5)
-        self._entry(dev_grid, self.bundle_id_var).grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+        e = self._entry(dev_grid, self.bundle_id_var); e.grid(row=0, column=1, sticky='ew', pady=5, ipady=4)
+        self._adv_entries.append(e)
 
         tk.Label(dev_grid, text='Minimum iOS shader target', bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').grid(row=1, column=0, sticky='w', padx=(0, 12), pady=5)
-        ttk.Combobox(dev_grid, textvariable=self.pso_min_var, values=PSO_TARGETS, state='readonly', style='Dark.TCombobox', width=12).grid(row=1, column=1, sticky='w', pady=5)
+        cb = ttk.Combobox(dev_grid, textvariable=self.pso_min_var, values=PSO_TARGETS, state='readonly', style='Dark.TCombobox', width=12)
+        cb.grid(row=1, column=1, sticky='w', pady=5); self._adv_combos.append(cb)
 
         shader_hint = tk.Label(self.dev, text='Keep Auto unless you need to target a specific iOS version for precompiled shaders.',
                                bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
@@ -1136,8 +1227,9 @@ class App(tk.Tk):
         self.dev.bind('<Configure>', lambda e, s=shader_hint: s.configure(wraplength=max(160, e.width)))
 
         cache_row = tk.Frame(self.dev, bg=CARD); cache_row.pack(fill='x', pady=(2, 0))
-        tk.Checkbutton(cache_row, text='Rebuild compiler cache once', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
+        ck = tk.Checkbutton(cache_row, text='Rebuild compiler cache once', variable=self.clean_obj_var, bg=CARD, fg=MUTED, disabledforeground=DISABLED_FG,
+                            selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD))
+        ck.pack(side='left'); self._adv_checks.append(ck)
         Link(cache_row, 'Manage compile cache', self._cache).pack(side='right')
 
     def _toggle_adv(self):
@@ -1193,18 +1285,90 @@ class App(tk.Tk):
         except Exception:
             self.mods_lbl.configure(text=f'Mods folder: {md}', fg=MUTED)
 
+    def _is_busy(self):
+        return bool(self.proc or self.staging or self.maintenance or self.running_queue)
+
+    def _sync_controls(self, keep_done=False):
+        busy = self._is_busy()
+        enabled = not busy
+        if busy:
+            self.lock_lbl.configure(text='Task running — builder controls are locked until it finishes.')
+            if not self.lock_lbl.winfo_manager():
+                self.lock_lbl.pack(fill='x', after=self.live, pady=(2, 8))
+                self.after_idle(self._fit_all)
+        else:
+            self.lock_lbl.configure(text='')
+            if self.lock_lbl.winfo_manager():
+                self.lock_lbl.pack_forget()
+                self.after_idle(self._fit_all)
+
+        for w in (self.add_files_link, self.add_folder_link, self.new_game_link,
+                  self.save_lib_link, self.add_queue_link, self.keys_btn,
+                  self.out_link, self.out_reset, *self.tiles, *self.iml_tiles, *self._adv_links):
+            w.set_enabled(enabled)
+
+        self.catalog_link.set_enabled(bool(self.files))
+
+        for e in self._adv_entries:
+            e.configure(state='normal' if enabled else 'disabled', cursor='xterm' if enabled else 'arrow')
+        for cb in self._adv_combos:
+            cb.configure(state='readonly' if enabled else 'disabled', cursor='hand2' if enabled else 'arrow')
+        for ck in self._adv_checks:
+            ck.configure(state='normal' if enabled else 'disabled', cursor='hand2' if enabled else 'arrow')
+
+        if busy:
+            self._drop_hover = False
+            self._drop_focused = False
+        self.drop.configure(cursor='hand2' if enabled else 'arrow', takefocus=1 if enabled else 0)
+        self._draw_drop()
+
+        for x in self._remove_btns:
+            if x.winfo_exists():
+                x.configure(fg=FAINT if enabled else DISABLED_FG,
+                            cursor='hand2' if enabled else 'arrow',
+                            takefocus=1 if enabled else 0)
+
+        if not self.proc and not self.staging:
+            if self.maintenance:
+                self.btn.set('disabled', 'Setup running…')
+            elif self.running_queue:
+                self.btn.set('disabled', 'Queue running…')
+            elif not (keep_done and self.btn.state == 'done'):
+                is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
+                if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
+                else: self.btn.set('disabled', 'Add game files and prod.keys to start')
+
+        if self.browser and self.browser.winfo_exists() and hasattr(self.browser, 'sync_state'):
+            self.browser.sync_state()
+        if self._doctor_win and self._doctor_win.winfo_exists():
+            if self._doctor_install_btn and self._doctor_install_btn.winfo_exists():
+                self._doctor_install_btn.set_enabled(enabled)
+            if self._doctor_xip_btn and self._doctor_xip_btn.winfo_exists():
+                self._doctor_xip_btn.set_enabled(enabled)
+        if self._cache_win and self._cache_win.winfo_exists() and hasattr(self._cache_win, 'sync_state'):
+            self._cache_win.sync_state()
+
+    def _clear_icon(self):
+        if self._is_busy(): return
+        self.icon_var.set('')
+
+    def _auto_mods(self):
+        if self._is_busy(): return
+        self.mods_var.set('')
+        self._update_mods_summary()
+
     def _pick_icon(self):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         f = filedialog.askopenfilename(title='Choose app icon', initialdir=self._initial(), filetypes=[('Images', '*.png *.jpg *.jpeg'), ('All files', '*.*')])
         if f: self.icon_var.set(str(Path(f)))
 
     def _pick_mods(self):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         d = filedialog.askdirectory(title='Choose mods folder', initialdir=self._initial())
         if d: self.mods_var.set(str(Path(d))); self._update_mods_summary()
 
     def _on_drop(self, paths):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         added = False
         dropped_dirs = []
         for raw in paths:
@@ -1230,6 +1394,7 @@ class App(tk.Tk):
 
     def _refresh(self):
         self._queue_label()
+        self._remove_btns = []
         for wdg in self.rows.winfo_children(): wdg.destroy()
         if not self.files:
             self.rows.pack_forget(); self.drop.pack(fill='x'); self.more.pack_forget()
@@ -1243,9 +1408,12 @@ class App(tk.Tk):
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
                 x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2',
                              padx=8, pady=4, takefocus=1, **focus_style(FIELD)); x.pack(side='right', padx=(10, 4))
-                x.bind('<Button-1>', lambda e, i=i: self._remove(i))
-                x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
-                x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
+                x.bind('<Button-1>', lambda e, i=i: not self._is_busy() and self._remove(i))
+                x.bind('<Enter>', lambda e, x=x: not self._is_busy() and x.configure(fg=BAD))
+                x.bind('<Leave>', lambda e, x=x: x.configure(fg=DISABLED_FG if self._is_busy() else FAINT))
+                x.bind('<FocusIn>', lambda e, x=x: not self._is_busy() and x.configure(fg=BAD))
+                x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=DISABLED_FG if self._is_busy() else FAINT))
+                self._remove_btns.append(x)
                 tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
                 name = p.name if len(p.name) < 62 else p.name[:58] + '…'
                 name_lbl = tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w', justify='left')
@@ -1271,12 +1439,9 @@ class App(tk.Tk):
         elif self.split: self.out_lbl.configure(text='IPA beside your game files; RomFS.img in <TitleID>_build'); self.out_reset.pack_forget()
         else: self.out_lbl.configure(text='The IPA is saved next to your game files'); self.out_reset.pack_forget()
         self._sync_out_wrap()
-        if not self.proc and not self.staging:
-            is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
-            if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
-            else: self.btn.set('disabled', 'Add game files and prod.keys to start')
         self._update_mods_summary()
         self._refresh_compat()
+        self._sync_controls()
         self.after_idle(self._fit_all)
 
     def _refresh_compat(self):
@@ -1311,7 +1476,7 @@ class App(tk.Tk):
     def _initial(self): return self.s.get('dir') or str(Path.home())
 
     def _add_files(self):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         fs = filedialog.askopenfilenames(title='Choose game files', initialdir=self._initial(), filetypes=[('Switch / Switch 2 games', '*.nsp *.xci *.nsz *.xcz *.nup'), ('All files', '*.*')])
         if fs:
             self.s['dir'] = str(Path(fs[0]).parent)
@@ -1320,7 +1485,7 @@ class App(tk.Tk):
             self._after_pick()
 
     def _add_folder(self):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         d = filedialog.askdirectory(title='Choose the game folder', initialdir=self._initial())
         if not d: return
         self.s['dir'] = d
@@ -1411,28 +1576,38 @@ class App(tk.Tk):
         self.result.pack_forget(); self.cap_card.pack_forget(); self.err_card.pack_forget(); self._refresh()
 
     def _remove(self, i):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         del self.files[i]
         if not self.files: self._apply_options({})
         self._after_pick()
 
     def _pick_keys(self):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         f = filedialog.askopenfilename(title='Choose prod.keys', initialdir=str(Path(self.keys).parent) if self.keys else self._initial(), filetypes=[('Keys', '*.keys'), ('All files', '*.*')])
         if f: self.keys = str(Path(f)); self._refresh()
 
     def _pick_out(self):
+        if self._is_busy(): return
         f = filedialog.asksaveasfilename(title='Save the IPA as', defaultextension='.ipa', filetypes=[('IPA', '*.ipa')], initialdir=self._initial())
-        if f: self.out = str(Path(f)); self._refresh()
+        if f:
+            self.out = str(Path(f))
+            self.s['out'] = self.out
+            save_settings(self.s)
+            self._refresh()
 
-    def _reset_out(self): self.out = ''; self._refresh()
+    def _reset_out(self):
+        if self._is_busy(): return
+        self.out = ''
+        self.s['out'] = ''
+        save_settings(self.s)
+        self._refresh()
 
     def _set_split(self, v):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         self.split = v; self.s['split'] = v; save_settings(self.s); self._refresh()
 
     def _set_iml(self, v):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         self.iml = v; self.s['iml'] = v; save_settings(self.s); self._refresh()
 
     def _sync_scroll(self):
@@ -1500,14 +1675,22 @@ class App(tk.Tk):
 
     # ---- local library and sequential builds ----
     def _apply_options(self, options):
-        for k, default in library.DEFAULTS.items():
+        for k, default in library.GAME_DEFAULTS.items():
             value = options.get(k, default)
-            if k in ('out', 'iml', 'split'): setattr(self, k, value)
-            else: getattr(self, {'mods_dir': 'mods', 'pso_ios_min': 'pso_min'}.get(k, k) + '_var').set(value)
+            getattr(self, {'mods_dir': 'mods'}.get(k, k) + '_var').set(value)
+        for k, default in library.GLOBAL_DEFAULTS.items():
+            value = options.get(k, self.s.get(k, default))
+            if k in ('iml', 'split'):
+                setattr(self, k, bool(value))
+            elif k == 'out':
+                self.out = value or ''
+            else:
+                var = getattr(self, {'pso_ios_min': 'pso_min'}.get(k, k) + '_var')
+                var.set(bool(value) if k in ('show_fps', 'achievements', 'mods_enabled') else value)
         self.clean_obj_var.set(False)
 
-    def _load_game(self, game):
-        if self.proc or self.staging: return
+    def _load_game(self, game, from_queue=False):
+        if (self.proc or self.staging or self.maintenance) if from_queue else self._is_busy(): return
         self.files = game['files'].copy()
         self._apply_options(game['options'])
         if self.files and not self.keys:
@@ -1518,11 +1701,11 @@ class App(tk.Tk):
         self._refresh()
 
     def _new_game(self):
-        if not self.proc and not self.staging and not self.running_queue:
+        if not self._is_busy():
             self._load_game(dict(files=[], options={}))
 
     def _remember(self, enqueue=False):
-        if self.proc or self.staging: return
+        if self._is_busy(): return
         self._save_prefs()
         try:
             game = self.library.remember(library.selection(self.files, self.s))
@@ -1537,18 +1720,20 @@ class App(tk.Tk):
         if self.browser and self.browser.winfo_exists(): self.browser.redraw()
 
     def _next(self):
-        if self.proc or self.staging or not self.running_queue: return
+        if self.proc or self.staging or self.maintenance or not self.running_queue: return
         if not self.library.queue:
             self.running_queue = False
             self.live.configure(text='Queue finished. Open History for results.')
             self._queue_label()
+            self._sync_controls()
             return
         job = self.library.queue[0]
-        self._load_game(job)
+        self._load_game(job, from_queue=True)
         if not self._start(queued=True):
             self.running_queue = False
             self.live.configure(text='Queue paused. Check the first game and resume.')
             self._queue_label()
+            self._sync_controls()
 
     def _tick(self):
         if self.proc and self.current:
@@ -1901,11 +2086,12 @@ class App(tk.Tk):
 
         def open_game(*_):
             if state['tab'] == 'Queue': return
-            if self.proc or self.staging or self.running_queue or len(selected()) != 1: return
+            if self._is_busy() or len(selected()) != 1: return
             self._load_game(selected()[0]); win.close()
             self._canvas.yview_moveto(0)
 
         def add():
+            if self._is_busy() or not selected(): return
             try:
                 for game in selected():
                     if game['id'] not in lib.games: lib.remember(dict(game))
@@ -1927,6 +2113,7 @@ class App(tk.Tk):
                     return
                 self._queue_label()
                 return
+            if self._is_busy(): return
             if not messagebox.askyesno('Forget selection', 'Remove from the library? Files, history and queued builds stay on disk.', parent=win): return
             for game in selected(): lib.games.pop(game['id'], None)
             lib.save(); self._queue_label()
@@ -1954,9 +2141,10 @@ class App(tk.Tk):
         def run():
             if self.running_queue:
                 self.running_queue = False
+                self._sync_controls()
                 set_tab('Queue', focus_target='table')
-            elif lib.queue and not self.proc and not self.staging and not self.maintenance:
-                win.close(); self.running_queue = True; self._next()
+            elif lib.queue and not self._is_busy():
+                win.close(); self.running_queue = True; self._sync_controls(); self._next()
 
         def reveal():
             if not selected(): return
@@ -1970,11 +2158,63 @@ class App(tk.Tk):
             if folder and (Path(folder) / 'logs').is_dir(): self._reveal_in_folder(Path(folder) / 'logs')
             else: messagebox.showinfo('Logs', 'No stage logs are available for this build.', parent=win)
 
-        def action(label, command, primary=False):
-            tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
-                      activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
-                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
-                      **focus_style(BG)).pack(side='left', padx=(0, 10))
+        btns = {}
+        def set_btn_state(btn, enabled, primary=False):
+            if enabled:
+                btn.configure(state='normal', cursor='hand2', bg=PINK_LO if primary else FIELD,
+                              activebackground=PINK_ACT if primary else FIELD_HI,
+                              activeforeground=TEXT, fg=TEXT)
+            else:
+                btn.configure(state='disabled', cursor='arrow', bg=DISABLED_BG,
+                              activebackground=DISABLED_BG, activeforeground=DISABLED_FG,
+                              fg=DISABLED_FG, disabledforeground=DISABLED_FG)
+
+        def action(key, label, command, primary=False):
+            b = tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
+                          activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                          disabledforeground=DISABLED_FG, font=(FONT, 10, 'bold'), relief='flat', borderwidth=0,
+                          padx=15, pady=7, cursor='hand2', **focus_style(BG))
+            b.pack(side='left', padx=(0, 10))
+            btns[key] = (b, primary)
+            return b
+
+        def sync_buttons(*_):
+            if not win.winfo_exists(): return
+            sel = selected()
+            busy = self._is_busy()
+            cur_tab = state['tab']
+            if cur_tab == 'Queue':
+                if 'run' in btns:
+                    b, pri = btns['run']
+                    if self.running_queue:
+                        b.configure(text='Pause after current')
+                        set_btn_state(b, True, pri)
+                    else:
+                        b.configure(text='Run queue')
+                        set_btn_state(b, bool(lib.queue) and not busy, pri)
+                act = active_id()
+                sel_waiting = bool(sel) and sel[0]['id'] != act
+                if 'up' in btns:
+                    set_btn_state(btns['up'][0], sel_waiting, btns['up'][1])
+                if 'down' in btns:
+                    set_btn_state(btns['down'][0], sel_waiting, btns['down'][1])
+                if 'remove' in btns:
+                    set_btn_state(btns['remove'][0], sel_waiting, btns['remove'][1])
+                if 'clear' in btns:
+                    waiting = [g for g in lib.queue if g['id'] != act] if act else lib.queue
+                    set_btn_state(btns['clear'][0], bool(waiting), btns['clear'][1])
+            else:
+                if 'load' in btns:
+                    set_btn_state(btns['load'][0], len(sel) == 1 and not busy, btns['load'][1])
+                if 'add' in btns:
+                    set_btn_state(btns['add'][0], bool(sel) and not busy, btns['add'][1])
+                if 'ipa' in btns:
+                    set_btn_state(btns['ipa'][0], bool(sel), btns['ipa'][1])
+                if 'logs' in btns:
+                    set_btn_state(btns['logs'][0], bool(sel), btns['logs'][1])
+                if 'forget' in btns:
+                    set_btn_state(btns['forget'][0], bool(sel) and not busy, btns['forget'][1])
+
         def set_tab(new_tab, focus_target='table'):
             state['tab'] = new_tab
             win.current_tab = new_tab
@@ -1999,20 +2239,23 @@ class App(tk.Tk):
                 table.heading(col, text=col, anchor='w')
                 table.column(col, width=width, minwidth=max(56, int(math.ceil(hdr_w)) + 16), stretch=col == 'Game', anchor='w')
             for wdg in footer.winfo_children(): wdg.destroy()
+            btns.clear()
             if new_tab == 'Queue':
-                action('Pause after current' if self.running_queue else 'Run queue', run, True)
-                action('Move up', lambda: move(-1))
-                action('Move down', lambda: move(1))
-                action('Remove from queue', remove)
-                action('Clear Queue', clear_queue)
+                action('run', 'Pause after current' if self.running_queue else 'Run queue', run, True)
+                action('up', 'Move up', lambda: move(-1))
+                action('down', 'Move down', lambda: move(1))
+                action('remove', 'Remove from queue', remove)
+                action('clear', 'Clear Queue', clear_queue)
             else:
-                action('Load in builder', open_game, True)
-                action('Add to queue', add)
-                action('Show IPA', reveal)
-                if new_tab == 'History': action('Show logs', logs)
-                if new_tab == 'Library': action('Forget', remove)
+                action('load', 'Load in builder', open_game, True)
+                action('add', 'Add to queue', add)
+                action('ipa', 'Show IPA', reveal)
+                if new_tab == 'History': action('logs', 'Show logs', logs)
+                if new_tab == 'Library': action('forget', 'Forget', remove)
+            win.action_buttons = {k: b for k, (b, _) in btns.items()}
             update_scan_ui()
             redraw()
+            sync_buttons()
             target = tabs[new_tab][0] if focus_target == 'tab' else table
             if win.winfo_ismapped():
                 try:
@@ -2021,11 +2264,12 @@ class App(tk.Tk):
                     pass
             else:
                 win.set_initial_focus(target)
-        table.bind('<<TreeviewSelect>>', details)
+        table.bind('<<TreeviewSelect>>', lambda e=None: (details(e), sync_buttons()))
         table.bind('<Double-1>', open_game)
         table.bind('<Return>', open_game)
         query.trace_add('write', redraw)
-        win.redraw = redraw
+        win.redraw = lambda *a: (redraw(*a), sync_buttons())
+        win.sync_state = sync_buttons
         win.set_tab = set_tab
         win.update_scan_ui = update_scan_ui
         win.tabs = tabs
@@ -2037,6 +2281,7 @@ class App(tk.Tk):
 
     def _cache(self):
         win = AccessibleDialog(self, title='Build cache', geometry='660x440', bg=BG)
+        self._cache_win = win
         tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
         cache_sub = tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
                              bg=BG, fg=MUTED, font=(FONT, 10), anchor='w', justify='left')
@@ -2070,6 +2315,7 @@ class App(tk.Tk):
             nonlocal busy
             if busy: return
             busy = True
+            sync_cache()
             choices.delete(0, 'end'); groups.clear()
             info.configure(text='Scanning build cache…')
             games = list(self.library.games.values())
@@ -2085,6 +2331,7 @@ class App(tk.Tk):
                     nonlocal busy
                     if not win.winfo_exists(): return
                     busy = False
+                    sync_cache()
                     choices.delete(0, 'end'); groups.clear()
                     for title, files, size_mb in found:
                         groups.append((files, size_mb))
@@ -2098,10 +2345,11 @@ class App(tk.Tk):
             nonlocal busy
             if busy: return
             files = selected()
-            if self.proc or self.staging or self.maintenance or self.running_queue:
+            if self._is_busy():
                 messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
             if files and messagebox.askyesno('Clear cache', f'Remove {selected_mb():,.1f} MB of compiler files? Future builds may take longer.', parent=win):
                 busy = True
+                sync_cache()
                 info.configure(text='Clearing selected cache files…')
                 games = list(self.library.games.values())
                 def remove():
@@ -2112,15 +2360,22 @@ class App(tk.Tk):
                         nonlocal busy
                         if not win.winfo_exists(): return
                         busy = False
+                        sync_cache()
                         if err is not None: messagebox.showerror('Cache', str(err), parent=win)
                         populate()
                     self.q.put(('cache', (win, done)))
                 threading.Thread(target=remove, daemon=True).start()
+        clear_btn = Ghost(win, 'Clear selected', clear, bg=BG)
+        def sync_cache():
+            if win.winfo_exists():
+                clear_btn.set_enabled(not busy and not self._is_busy())
+        win.sync_state = sync_cache
         choices.bind('<<ListboxSelect>>', display)
-        Ghost(win, 'Clear selected', clear, bg=BG).pack(side='bottom', anchor='e', padx=18, pady=12)
+        clear_btn.pack(side='bottom', anchor='e', padx=18, pady=12)
         info.pack(side='bottom', fill='x', padx=18)
         bind_wrap(win, info, pad=36)
         list_f.pack(fill='both', expand=True, padx=18, pady=10)
+        sync_cache()
         win.set_initial_focus(choices)
         populate()
         return win
@@ -2279,7 +2534,7 @@ class App(tk.Tk):
         self._render_updates_dialog()
 
     def _setup(self):
-        if self.proc or self.staging or self.maintenance or self.running_queue: return
+        if self._is_busy(): return
         if not messagebox.askyesno('Set up Windows tools',
                 'Install missing Python packages, .NET 10, LLVM, Vulkan SDK, Zstandard and the local ARM32 compiler?\n\n'
                 'WinGet package and source agreements will be accepted. Apple downloads are separate.',
@@ -2287,10 +2542,11 @@ class App(tk.Tk):
         self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32'])
 
     def _maintenance(self, cmd):
-        if self.proc or self.staging or self.maintenance or self.running_queue: return
+        if self._is_busy(): return
         self.maintenance = True
         self._pill('Setting up tools…', MUTED)
         if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.close()
+        self._sync_controls()
         if not self.details: self._toggle_details()
         self.after_idle(lambda: self._canvas.yview_moveto(1))
         def task():
@@ -2354,7 +2610,7 @@ class App(tk.Tk):
 
     def _open_doctor(self):
         if self._doctor_win and self._doctor_win.winfo_exists():
-            self._doctor_win.lift(); self._render_doctor_dialog()
+            self._doctor_win.lift(); self._render_doctor_dialog(); self._sync_controls()
             if self._doctor_box and self._doctor_box.winfo_exists():
                 self._doctor_win.set_initial_focus(self._doctor_box)
             return self._doctor_win
@@ -2368,9 +2624,12 @@ class App(tk.Tk):
         doc_title = tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold'), anchor='w', justify='left')
         doc_title.pack(side='left', fill='x', expand=True, padx=(0, 12))
         bind_wrap(doc_title, doc_title, pad=4, min_width=140)
+        self._doctor_install_btn = None
         if os.name == 'nt':
-            Ghost(btns, 'Install missing', self._setup, bg=BG).pack(side='left', padx=(0, 8))
-        Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG).pack(side='left', padx=(0, 8))
+            self._doctor_install_btn = Ghost(btns, 'Install missing', self._setup, bg=BG)
+            self._doctor_install_btn.pack(side='left', padx=(0, 8))
+        self._doctor_xip_btn = Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG)
+        self._doctor_xip_btn.pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG).pack(side='left')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
@@ -2382,6 +2641,7 @@ class App(tk.Tk):
             txt.tag_configure(tag, foreground=col)
         self._doctor_box = txt
         self._render_doctor_dialog()
+        self._sync_controls()
         win.set_initial_focus(txt)
         return win
 
@@ -2411,11 +2671,10 @@ class App(tk.Tk):
         t.configure(state='disabled')
 
     def _extract_xip(self):
-        if self.proc or self.staging:
-            messagebox.showinfo('Busy', 'Wait for the current task to finish before extracting Xcode.xip.')
+        if self._is_busy():
             return
         xip = filedialog.askopenfilename(title='Choose Xcode_*.xip', initialdir=self._initial(), filetypes=[('Xcode XIP archive', '*.xip'), ('All files', '*.*')])
-        if not xip: return
+        if not xip or self._is_busy(): return
         if not self.details: self._toggle_details()
         self._write(f'\nExtracting iPhoneOS.sdk from {xip}…\n', 'pink')
         cmd = [console_python(), '-u', str(WIN / 'sdk/extract_xip.py'), xip]
@@ -2490,6 +2749,7 @@ class App(tk.Tk):
         self.btn.set('running', 'Staging game files…', 0.0)
         self.status.configure(text='Preparing build folder…', fg=MUTED)
         self._show_cancel_controls(queued)
+        self._sync_controls()
         def stage():
             try: folder, copied = library.stage_folder(snap['files'])
             except (OSError, ValueError) as exc: self.q.put(('staged', (snap, None, None, exc)))
@@ -2530,6 +2790,7 @@ class App(tk.Tk):
         self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
         self._show_cancel_controls(snap['queued'])
+        self._sync_controls()
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         return True
 
@@ -2614,6 +2875,7 @@ class App(tk.Tk):
                 self._write('Cancelled.\n', 'red')
             self.cancelled = True
             self.status.configure(text='Stopping queue…' if stop_queue else 'Cancelling staging…', fg=MUTED)
+        self._sync_controls()
 
     def _pump(self):
         processed = 0
@@ -2660,6 +2922,7 @@ class App(tk.Tk):
                     toolchain._TOOL_CACHE.clear()
                     toolchain._SDK_CACHE.clear()
                     toolchain._VULKAN_CACHE = None
+                    self._sync_controls()
                     self._recheck_doctor()
             else:
                 more = True
@@ -2753,6 +3016,7 @@ class App(tk.Tk):
         if self.running_queue: self.after_idle(self._next)
         if status == 'Ready':
             self.btn.set('done', 'Build again'); self.btn.frac = 0
+            self._sync_controls(keep_done=True)
             self.status.configure(text=f'Finished in {int(took) // 60}:{int(took) % 60:02d}' + (f'   ·   {len(self.warn)} warning(s), see details' if self.warn else ''),
                                   fg=MUTED)
             split = self.split if self.build_split is None else self.build_split

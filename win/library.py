@@ -15,8 +15,10 @@ EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz', '.nup')
 SKIP_DIR_SUFFIXES = ('_nxw', '_build')
 SKIP_DIR_NAMES = frozenset({'mods'})
 TITLE_ID_RE = re.compile(r'\[([0-9a-fA-F]{16})\]')
-DEFAULTS = dict(app_name='', lang='Auto', bundle_id='', icon='', mods_dir='', pso_ios_min='Auto',
-                show_fps=True, split=False, iml=True, out='', achievements=True, mods_enabled=True)
+GLOBAL_DEFAULTS = dict(lang='Auto', pso_ios_min='Auto', show_fps=True, split=False,
+                       iml=True, out='', achievements=True, mods_enabled=True)
+GAME_DEFAULTS = dict(app_name='', bundle_id='', icon='', mods_dir='')
+DEFAULTS = {**GAME_DEFAULTS, **GLOBAL_DEFAULTS}
 
 
 def save(path, data):
