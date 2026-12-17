@@ -194,10 +194,6 @@ def xlate_exe():
     return dll if dll.exists() else p
 
 
-def xlate_dll():
-    return xlate_exe()
-
-
 def nx_extract_exe():
     """Native Windows/Linux build of nx_extract (built from dm/tools/nx_extract with dotnet build -p:PublishAot=false)"""
     return WIN / 'build/tools/nx_extract' / f'nx_extract{EXE}'

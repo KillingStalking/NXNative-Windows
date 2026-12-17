@@ -7,7 +7,7 @@
 #   one shader per resources/shaders/*.fs file (Balatro's game.lua: love.graphics.newShader("resources/shaders/" .. file) for each .fs), vertex and pixel from the same code
 # Every candidate is written; with a capture table (the profile's gl_capture.tsv) it reports which listed keys it made, so a match proves the reconstruction byte for byte.
 # Usage: love_shaders.py <ExeFS main (NSO)> <RomFS> <out folder> [gl_capture.tsv]
-import hashlib, re, struct, sys
+import hashlib, re, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'dm/tools'))
 import nso            # canonical NSO/NRO loader: handles uncompressed, LZ4, and ZBIC (flag bit 7, SDK 22+)
