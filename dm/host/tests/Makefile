@@ -111,6 +111,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_input_map
 	$(B)/t_front_present
 	$(B)/t_front_hdr
+	TMPDIR="$(abspath $(B))" $(B)/t_shot_apple
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_achievements $(QUIET)
 	$(B)/t_fs_archive
@@ -126,7 +127,7 @@ $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 run: $(B)/t_nro
 run: $(B)/t_album
-$(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_album: t_album.c ../hle_album.c ../shot_apple.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_album.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO
 run: $(B)/t_sync_wait
 $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -485,6 +486,10 @@ $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
 run: $(B)/t_front_hdr
 $(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_front_hdr.m -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreFoundation
+# Shared Apple PNG encoding, collision-free publishing, and capture timeout helper (shot_apple.h).
+run: $(B)/t_shot_apple
+$(B)/t_shot_apple: t_shot_apple.m ../shot_apple.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_shot_apple.m -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework ImageIO
 $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_haptics.c ../hle_haptics.c
 $(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
