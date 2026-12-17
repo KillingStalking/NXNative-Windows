@@ -17,9 +17,9 @@ def metal_args(sdk, args):
     for a in args:
         if a.startswith('-mios-version-min='):
             out += ['-target', f'air64-apple-ios{a.split("=", 1)[1]}']; has_target = True; continue
-        if a.startswith('-mmacosx-version-min=') or a.startswith('-mmacos-version-min='):
+        if a.startswith(('-mmacosx-version-min=', '-mmacos-version-min=')):
             out += ['-target', f'air64-apple-macos{a.split("=", 1)[1]}']; has_target = True; continue
-        if a in ('-target', '--target') or a.startswith('-target=') or a.startswith('--target='): has_target = True
+        if a in ('-target', '--target') or a.startswith(('-target=', '--target=')): has_target = True
         out.append(a)
     if not has_target and not any(a in ('--version', '-v', '--help') for a in args):
         tgt = f'air64-apple-ios{tc.setting("metal_ios_target", "18.0")}' if sdk.startswith('iphone') else f'air64-apple-macos{tc.setting("metal_macos_target", tc.METAL_MACOS_TARGET)}'

@@ -382,7 +382,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         def _spec_from_file_location(name, location=None, *a, **k):
             spec = _sffl(name, location, *a, **k)
             loc = os.fspath(location).replace(chr(92), '/') if location else ''
-            if spec and name.startswith('patches_') and (loc.endswith('dm/tools/sdk_patches.py') or loc.endswith('/patches.py')):
+            if spec and name.startswith('patches_') and loc.endswith(('dm/tools/sdk_patches.py', '/patches.py')):
                 load = spec.loader.exec_module
                 def exec_module(m):
                     load(m)
