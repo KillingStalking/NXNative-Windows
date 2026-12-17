@@ -1892,6 +1892,12 @@ static void pidx_sort(void) {
     }
     g_pidx_ok = 1;
 }
+static int pidx_le(uint64_t addr) {   // caller holds g_mu; rightmost g_pidx position whose start <= addr, or -1
+    pidx_sort();
+    int lo = 0, hi = g_npool - 1, hit = -1;
+    while (lo <= hi) { int m = lo + (hi - lo) / 2; if (g_pools[g_pidx[m]].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
+    return hit;
+}
 // First index in sorted g_pidx whose non-REACH_SPAN pool could overlap [lo, hi). Caller holds g_mu with pidx_sort() current.
 static int pidx_first_base_overlap(uintptr_t lo) {
     int a = 0, b = g_npool - 1, hit = -1;
@@ -2274,7 +2280,7 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     reg_bump(-1, REG_POOL);
 }
 
-// Address → pool: the last hit first, then a binary search over indices sorted by start address (pidx_sort above), and a full linear scan only when that fails (pools overlapping).
+// Address → pool: the last hit first, then a binary search over indices sorted by start address with a bounded backward walk using prefix-maximum end addresses (g_pidx_maxhi).
 // The Legend of Zelda: Breath of the Wild keeps about 1760 memory pools alive and every buffer binding of every draw looks one up; the old full scan took about 4% of the submit thread's samples (mtl_gpu_addr 222 / 6 s). Adding / removing pools invalidates the index, which is re-sorted when next used. Caller holds g_mu
 static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu: a new entry for [lo, end) of the pool, looked up for addresses in [lo, hi)
     id<MTLBuffer> buf = pool_buf(lo, end);
@@ -2360,35 +2366,31 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why,
     if (!b->has_chunks) { b->has_chunks = 1; atomic_fetch_add_explicit(&g_big_chunked_n, 1, memory_order_relaxed); }
     return n;
 }
-static int pool_held_impl(uint64_t addr, uint64_t len, int skip_span) {   // the entry of g_pools holding [addr, addr + len), made by no lookup: an ordinary pool, sparse segment, or existing chunk/span
+static int pool_held_impl(uint64_t addr, uint64_t len, int skip_span, int *hit_span) {   // the entry of g_pools holding [addr, addr + len), made by no lookup: an ordinary pool, sparse segment, or existing chunk/span
     uint64_t span = (len == MTL_LEN_UNKNOWN || !len) ? 1 : len;
     if (span > UINT64_MAX - addr) return -1;   // an overflowing exclusive end cannot lie in a pool, including the cached one
     uint64_t end = addr + span;
     if (g_plast >= 0 && g_plast < g_npool && (!skip_span || g_pools[g_plast].reach != REACH_SPAN) && addr >= g_pools[g_plast].lo && end <= g_pools[g_plast].hi) return g_plast;
-    pidx_sort();
-    int lo = 0, hi = g_npool - 1, hit = -1;   // the last one whose start ≤ addr
-    while (lo <= hi) { int m = (lo + hi) / 2; if (g_pools[g_pidx[m]].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
     // Prefix max hi bounds the backward scan: no entry at k or below can cover end once g_pidx_maxhi[k] < end.
     // Avoids O(g_npool) full-table scans on misses (unmapped sparse buffer textures in FINAL FANTASY VII REBIRTH with 13,000+ pools).
-    for (int k = hit; k >= 0 && g_pidx_maxhi[k] >= end; k--) {
+    for (int k = pidx_le(addr); k >= 0 && g_pidx_maxhi[k] >= end; k--) {
         int idx = g_pidx[k];
-        if ((!skip_span || g_pools[idx].reach != REACH_SPAN) && g_pools[idx].hi >= end) return g_plast = idx;
+        if (end <= g_pools[idx].hi) {
+            if (!skip_span || g_pools[idx].reach != REACH_SPAN) return g_plast = idx;
+            if (hit_span) *hit_span = 1;
+        }
     }
     return -1;
 }
-static int pool_held(uint64_t addr, uint64_t len) { return pool_held_impl(addr, len, 0); }
-static int pool_held_base(uint64_t addr, uint64_t len) { return pool_held_impl(addr, len, 1); }
+static int pool_held(uint64_t addr, uint64_t len) { return pool_held_impl(addr, len, 0, NULL); }
+static int pool_held_base(uint64_t addr, uint64_t len) { return pool_held_impl(addr, len, 1, NULL); }
 // Walk contiguous base sparse virtual segments in sorted g_pidx containing addr. Caller holds g_mu.
 static int vseg_contig_locked(uint64_t addr, uintptr_t *out_lo, uintptr_t *out_hi, int *out_base) {
-    pidx_sort();
-    int lo = 0, hi = g_npool - 1, hit = -1;
-    while (lo <= hi) { int m = (lo + hi) / 2; if (g_pools[g_pidx[m]].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
     int pos = -1;
-    for (int k = hit; k >= 0; k--) {
+    for (int k = pidx_le(addr); k >= 0 && g_pidx_maxhi[k] > addr; k--) {
         const pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN) continue;
         if (addr >= p->lo && addr < p->hi) { pos = k; break; }
-        if (p->hi <= addr) break;
     }
     if (pos < 0) return 0;
     int bi = g_pidx[pos];
@@ -2482,8 +2484,10 @@ static void vspan_reclaim_covered_locked(uintptr_t slo, uintptr_t shi) {
 // segmented sparse virtual runs resolve cross-segment spans via REACH_SPAN and bound MTL_LEN_UNKNOWN to live NVNbuffer ranges when present.
 static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const void **promote_mem, uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach) {
     if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem); }
-    int bi = pool_held_base(addr, 1);
-    if (bi >= 0 && !(g_pools[bi].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+    int saw_span = 0;
+    int bi = pool_held_impl(addr, 1, 1, &saw_span);
+    if (bi < 0) return saw_span ? pool_held(addr, len) : -1;
+    if (!(g_pools[bi].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
         uint64_t span = (len == MTL_LEN_UNKNOWN || !len) ? 1 : len;
         if (span <= UINT64_MAX - addr && addr + span <= g_pools[bi].hi) return bi;
         return pool_held_base(addr, len);
@@ -2566,10 +2570,12 @@ static uint64_t pool_wired_bytes_locked(uintptr_t lo, uintptr_t hi) {
         uintptr_t seg_hi = MIN(hi, g_pools[q].hi);
         int is_res = g_pools[q].res;
         if (!is_res && (g_pools[q].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
-            for (int i = 0; i < g_npool; i++)
-                if (g_pools[i].reach == REACH_SPAN && g_pools[i].res && g_pools[i].lo <= cur && g_pools[i].hi > cur) {
-                    seg_hi = MIN(seg_hi, g_pools[i].hi); is_res = 1; break;
+            for (int k = pidx_le(cur); k >= 0 && g_pidx_maxhi[k] > cur; k--) {
+                const pool_ent *p = &g_pools[g_pidx[k]];
+                if (p->reach == REACH_SPAN && p->res && p->hi > cur) {
+                    seg_hi = MIN(seg_hi, p->hi); is_res = 1; break;
                 }
+            }
         }
         if (is_res) wired += seg_hi - cur;
         cur = seg_hi > cur ? seg_hi : hi;
