@@ -2360,3 +2360,311 @@ class Builder(unittest.TestCase):
         self.assertIn('--mods-list', launched[0][0])
         self.assertIn('--mods-list', launched[1][0])
 
+    def test_extended_cache_groups_and_staging_cleanup(self):
+        self.base.write_bytes(b'original-base-data')
+        self.update.write_bytes(b'original-update-data')
+        game = library.selection([self.base], {})
+        build_dir = self.root / (game['title_id'] + '_build')
+        game['build'] = str(build_dir)
+        finished_ipa = self.root / 'Finished.ipa'
+        finished_ipa.write_bytes(b'ipa-bytes')
+        game['ipa'] = str(finished_ipa)
+
+        # Populate extract/ and nsp/ with nested files, plus a symlink and live sqlite DB
+        ext_file = build_dir / 'extract/v0/RomFS.img'
+        nsp_file = build_dir / 'nsp/converted.nsp'
+        live_db = build_dir / 'extract/live.db'
+        live_wal = Path(str(live_db) + '-wal')
+        ext_file.parent.mkdir(parents=True)
+        nsp_file.parent.mkdir(parents=True)
+        ext_file.write_bytes(b'e' * 2048)
+        nsp_file.write_bytes(b'n' * 1024)
+        live_db.write_bytes(b'db')
+        live_wal.write_bytes(b'wal')
+
+        # Create a *_nxw staging folder with a recorded copy, a hard link, and an unrelated file
+        with mock.patch.object(os, 'link', side_effect=OSError):
+            staging_dir, copied = library.stage_folder([self.base])
+            self.assertEqual(copied, [self.base.name])
+        unrelated = staging_dir / 'keep_me.txt'
+        unrelated.write_text('user note')
+
+        groups = dict(library.cache_groups([game], self.root))
+        ext_key = game['name'] + ' · extracted game files'
+        nsp_key = game['name'] + ' · converted NSPs'
+        stage_key = game['name'] + ' · staged copies'
+        self.assertIn(ext_file, groups[ext_key])
+        self.assertNotIn(live_db, groups[ext_key])
+        self.assertIn(nsp_file, groups[nsp_key])
+        self.assertEqual(groups[stage_key], [staging_dir / self.base.name])
+
+        # Clear all discovered cache files + try injecting original input & unrelated file
+        to_clear = groups[ext_key] + groups[nsp_key] + groups[stage_key] + [self.base, finished_ipa, unrelated, live_db]
+        library.clear_cache([game], to_clear, self.root)
+
+        self.assertFalse(ext_file.exists())
+        self.assertFalse(nsp_file.exists())
+        self.assertFalse((build_dir / 'nsp').exists())
+        self.assertTrue(live_db.exists() and live_wal.exists())
+        self.assertTrue(self.base.exists() and finished_ipa.exists())
+        self.assertFalse((staging_dir / self.base.name).exists())
+        self.assertFalse((staging_dir / '.nxnative-copies.json').exists())
+        self.assertTrue(unrelated.exists() and staging_dir.exists())
+
+        # Remove unrelated file and test hard-link staging cleanup removes empty *_nxw dir
+        unrelated.unlink()
+        staging_dir.rmdir()
+        hard_stage, copied2 = library.stage_folder([self.base])
+        self.assertEqual(copied2, [])
+        self.assertTrue((hard_stage / self.base.name).samefile(self.base))
+        groups2 = dict(library.cache_groups([game], self.root))
+        self.assertEqual(groups2[stage_key], [hard_stage / self.base.name])
+        library.clear_cache([game], groups2[stage_key], self.root)
+        self.assertFalse(hard_stage.exists())
+        self.assertTrue(self.base.exists())
+
+    def test_cleanable_build_folder_and_safe_remove_dir_guardrails(self):
+        self.base.write_bytes(b'game-bytes')
+        game = library.selection([self.base], {})
+        build_dir = self.root / (game['title_id'] + '_build')
+        (build_dir / 'extract').mkdir(parents=True)
+        (build_dir / 'extract/data.bin').write_bytes(b'abc')
+        game['build'] = str(build_dir)
+        out_ipa = self.root / 'Game.ipa'
+        out_ipa.write_bytes(b'ipa')
+        game['ipa'] = str(out_ipa)
+
+        self.assertEqual(library.cleanable_build_folder(game), build_dir)
+
+        # Withheld when split=True
+        split_game = dict(game, options=dict(game['options'], split=True))
+        self.assertIsNone(library.cleanable_build_folder(split_game))
+
+        # Withheld when run/ or xcode/DmIOS.xcodeproj exists
+        run_dir = build_dir / 'run'
+        run_dir.mkdir()
+        self.assertIsNone(library.cleanable_build_folder(game))
+        run_dir.rmdir()
+
+        xcode_proj = build_dir / 'xcode/DmIOS.xcodeproj'
+        xcode_proj.parent.mkdir(parents=True)
+        xcode_proj.mkdir()
+        self.assertIsNone(library.cleanable_build_folder(game))
+        xcode_proj.rmdir()
+        xcode_proj.parent.rmdir()
+
+        # Withheld when output IPA or raw input is inside build folder
+        ipa_inside = dict(game, ipa=str(build_dir / 'Game.ipa'))
+        self.assertIsNone(library.cleanable_build_folder(ipa_inside))
+        input_inside = dict(game, files=[str(build_dir / self.base.name)])
+        self.assertIsNone(library.cleanable_build_folder(input_inside))
+
+        # Withheld when live SQLite DB exists inside build folder
+        db = build_dir / 'shader/cache/cas.db'
+        db.parent.mkdir(parents=True)
+        db.touch()
+        shm = Path(str(db) + '-shm')
+        shm.touch()
+        self.assertIsNone(library.cleanable_build_folder(game))
+        shm.unlink()
+
+        # Path traversal outside game folder is rejected
+        outside = self.root.parent / (game['title_id'] + '_build')
+        traversal = dict(game, build=str(build_dir / '..' / '..' / outside.name))
+        self.assertIsNone(library.cleanable_build_folder(traversal))
+
+        # safe_remove_dir blocks symlink inside target and path traversal
+        if hasattr(os, 'symlink'):
+            link = build_dir / 'escape'
+            try:
+                link.symlink_to(self.root)
+            except OSError:
+                link = None
+            if link is not None:
+                with self.assertRaises(OSError):
+                    library.safe_remove_dir(build_dir, [self.root], [self.base, out_ipa])
+                link.unlink()
+
+        # Valid clean removes build folder and preserves game input & IPA
+        deleted = library.clean_build_folder([game], game)
+        self.assertEqual(deleted, build_dir)
+        self.assertFalse(build_dir.exists())
+        self.assertTrue(self.base.exists() and out_ipa.exists())
+
+    def test_delete_extracted_cli_args_and_split_guard(self):
+        spec = importlib.util.spec_from_loader('gui_cli_test', SourceFileLoader('gui_cli_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+
+        cmd_single = gui.build_cli_args('D:/Games/Test', delete_extracted=True, split=False)
+        self.assertIn('--no-keep-extracted', cmd_single)
+
+        cmd_split = gui.build_cli_args('D:/Games/Test', delete_extracted=True, split=True)
+        self.assertIn('--romfs', cmd_split)
+        self.assertNotIn('--no-keep-extracted', cmd_split)
+
+        cmd_default = gui.build_cli_args('D:/Games/Test', delete_extracted=False, split=False)
+        self.assertNotIn('--no-keep-extracted', cmd_default)
+
+    def test_stage_folder_disk_space_preflight_blocks_before_copy(self):
+        self.base.write_bytes(b'x' * 4096)
+        self.update.touch()
+        low = mock.Mock(free=1024)
+        with mock.patch.object(os, 'link', side_effect=OSError), \
+             mock.patch.object(library.shutil, 'disk_usage', return_value=low), \
+             mock.patch.object(library.shutil, 'copy2') as copy_mock:
+            with self.assertRaises(OSError) as ctx:
+                library.stage_folder([self.base])
+            self.assertIn('Not enough free space', str(ctx.exception))
+            copy_mock.assert_not_called()
+        staged = next(self.root.glob('*_nxw'))
+        self.assertEqual(list(staged.iterdir()), [])
+
+    def test_preflight_build_storage_external_drive_and_low_space(self):
+        # Disconnected external game drive
+        missing_drive = r'Z:\MissingGame\Base [0100000000000000].nsp' if os.name == 'nt' else '/mnt/nxnative_disconnected_drive/Base [0100000000000000].nsp'
+        with self.assertRaises(OSError) as ctx:
+            library.preflight_build_storage([missing_drive])
+        self.assertIn('not connected', str(ctx.exception))
+
+        # Disconnected custom output drive
+        self.base.write_bytes(b'data')
+        missing_out = r'Z:\Out\Game.ipa' if os.name == 'nt' else '/Volumes/nxnative_disconnected_out/Game.ipa'
+        with self.assertRaises(OSError) as ctx:
+            library.preflight_build_storage([self.base], out=missing_out)
+        self.assertIn('not connected', str(ctx.exception))
+
+        # Insufficient free space on build volume
+        with mock.patch.object(library.shutil, 'disk_usage', return_value=mock.Mock(free=1024)):
+            with self.assertRaises(OSError) as ctx:
+                library.preflight_build_storage([self.base])
+            self.assertIn('Not enough free space', str(ctx.exception))
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_delete_extracted_toggle_and_persistence(self):
+        gui, app = self._make_gui_app()
+        self.assertEqual(str(app.delete_extracted_chk.cget('state')), 'normal')
+        app.delete_extracted_var.set(True)
+        app._save_prefs()
+        saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
+        self.assertTrue(saved['delete_extracted'])
+
+        app._set_split(True)
+        self.assertEqual(str(app.delete_extracted_chk.cget('state')), 'disabled')
+        self.assertIn('separate RomFS', app.delete_extracted_hint.cget('text'))
+
+        app._set_split(False)
+        self.assertEqual(str(app.delete_extracted_chk.cget('state')), 'normal')
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_clean_build_folder_in_library_and_history_off_ui_thread(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'keep-game')
+        game = app.library.remember(library.selection([self.base], {}))
+        build_dir = self.root / (game['title_id'] + '_build')
+        (build_dir / 'extract').mkdir(parents=True)
+        (build_dir / 'extract/file.bin').write_bytes(b'1234')
+        game['build'] = str(build_dir)
+        app.library.save()
+        app.library.finish(game, 'Ready', 12, [], str(self.root / 'out.ipa'))
+
+        main_tid = threading.get_ident()
+        clean_threads = []
+        orig_clean = library.clean_build_folder
+
+        def wrapped_clean(games, target_game):
+            clean_threads.append(threading.get_ident())
+            return orig_clean(games, target_game)
+
+        def find_button(window, text):
+            for w in window.winfo_children():
+                if w.winfo_class() == 'Button' and w.cget('text') == text:
+                    return w
+                found = find_button(w, text)
+                if found is not None:
+                    return found
+            return None
+
+        # Library view
+        with mock.patch.object(gui.library, 'clean_build_folder', side_effect=wrapped_clean), \
+             mock.patch.object(gui.messagebox, 'askyesno', return_value=True) as ask:
+            app._browse('Library')
+            btn = find_button(app.browser, 'Clean build folder')
+            self.assertIsNotNone(btn)
+            self.assertEqual(str(btn.cget('state')), 'normal')
+            btn.invoke()
+            ask.assert_called_once()
+            self.assertIn(str(build_dir), ask.call_args[0][1])
+            deadline = time.monotonic() + 5
+            while (app.cleaning or build_dir.exists()) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.cleaning)
+            self.assertFalse(build_dir.exists())
+            self.assertTrue(self.base.exists())
+            self.assertTrue(clean_threads and clean_threads[0] != main_tid)
+            self.assertEqual(str(btn.cget('state')), 'disabled')
+
+        # History view + window close mid-clean safety
+        (build_dir / 'extract').mkdir(parents=True)
+        (build_dir / 'extract/file2.bin').write_bytes(b'5678')
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_clean(games, target_game):
+            entered.set()
+            release.wait(5)
+            return orig_clean(games, target_game)
+
+        with mock.patch.object(gui.library, 'clean_build_folder', side_effect=slow_clean), \
+             mock.patch.object(gui.messagebox, 'askyesno', return_value=True):
+            app._browse('History')
+            btn2 = find_button(app.browser, 'Clean build folder')
+            self.assertIsNotNone(btn2)
+            self.assertEqual(str(btn2.cget('state')), 'normal')
+            btn2.invoke()
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(app.cleaning)
+            app.browser.destroy()
+            release.set()
+            deadline = time.monotonic() + 5
+            while app.cleaning and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.cleaning)
+            self.assertFalse(build_dir.exists())
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_start_refuses_disconnected_drive_and_low_space(self):
+        gui, app = self._make_gui_app()
+        keys = self.root / 'prod.keys'
+        keys.write_text('key=0\n')
+        app.keys = str(keys)
+
+        # 1. Disconnected external drive
+        missing_drive = r'Z:\Disconnected\Base [0100000000000000].nsp' if os.name == 'nt' else '/mnt/nxnative_disconnected_gui/Base [0100000000000000].nsp'
+        app.files = [missing_drive]
+        with mock.patch.object(gui.library, 'stage_folder') as stage_mock, \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock, \
+             mock.patch.object(gui.messagebox, 'showerror') as showerror:
+            self.assertFalse(app._start())
+            stage_mock.assert_not_called()
+            popen_mock.assert_not_called()
+            showerror.assert_called_once()
+            self.assertIn('not connected', showerror.call_args[0][1])
+
+        # 2. Low free space on build volume
+        self.base.write_bytes(b'game')
+        app.files = [str(self.base)]
+        with mock.patch.object(library.shutil, 'disk_usage', return_value=mock.Mock(free=1024)), \
+             mock.patch.object(gui.library, 'stage_folder') as stage_mock, \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock, \
+             mock.patch.object(gui.messagebox, 'showerror') as showerror:
+            self.assertFalse(app._start())
+            stage_mock.assert_not_called()
+            popen_mock.assert_not_called()
+            showerror.assert_called_once()
+            self.assertIn('Not enough free space', showerror.call_args[0][1])
+
+
