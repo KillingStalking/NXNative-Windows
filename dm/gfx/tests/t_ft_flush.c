@@ -1,13 +1,11 @@
 // CPU-only unit, regression, lock-order, and benchmark tests for ft_flush's sorted interval index
-// and deferred mtl_tex_cpu_written dispatch in dm/gfx/nvn/hle_nvn.c.
+// and deferred mtl_tex_cpu_flushed dispatch in dm/gfx/nvn/hle_nvn.c.
 #include "game_profile.h"
-#undef DM_GAME_TEX_FLUSH_UPLOAD
-#define DM_GAME_TEX_FLUSH_UPLOAD 1
 #undef DM_GAME_TEX_DIRTY_UPLOAD
 #define DM_GAME_TEX_DIRTY_UPLOAD 0
-#define mtl_tex_cpu_written test_mtl_tex_cpu_written
+#define mtl_tex_cpu_flushed test_mtl_tex_cpu_flushed
 #include "../nvn/hle_nvn.c"
-#undef mtl_tex_cpu_written
+#undef mtl_tex_cpu_flushed
 
 #include <errno.h>
 #include <stdio.h>
@@ -27,15 +25,16 @@ static int g_checks, g_fail;
     if (!(cond)) { g_fail++; fprintf(stderr, "FAIL: %s\n", label); } \
 } while (0)
 
-// Recorded mtl_tex_cpu_written callbacks and lock-order check
+// Recorded mtl_tex_cpu_flushed callbacks and lock-order check
 enum { MAX_CB_HITS = 8192 };
 static tex_t g_cb_hits[MAX_CB_HITS];
 static size_t g_cb_nhits;
 static int g_cb_saw_ft_mu_locked;
+static int g_cb_return_how = MTL_REWRITE_UPLOADED;
 static pthread_mutex_t g_sim_smu = PTHREAD_MUTEX_INITIALIZER;
 static int g_cb_take_sim_smu;
 
-void test_mtl_tex_cpu_written(const tex_t *t) {
+int test_mtl_tex_cpu_flushed(const tex_t *t) {
     if (g_cb_take_sim_smu) {
         // Concurrent phase: acquire g_sim_smu -> g_ft_mu (would self-deadlock if ft_flush held g_ft_mu).
         pthread_mutex_lock(&g_sim_smu);
@@ -43,12 +42,13 @@ void test_mtl_tex_cpu_written(const tex_t *t) {
         pthread_mutex_unlock(&g_ft_mu);
         pthread_mutex_unlock(&g_sim_smu);
     } else {
-        // Single-threaded phase: verify g_ft_mu is NOT held when mtl_tex_cpu_written runs.
+        // Single-threaded phase: verify g_ft_mu is NOT held when mtl_tex_cpu_flushed runs.
         int tr = pthread_mutex_trylock(&g_ft_mu);
         if (tr == 0) pthread_mutex_unlock(&g_ft_mu);
         else g_cb_saw_ft_mu_locked++;
     }
     if (g_cb_nhits < MAX_CB_HITS) g_cb_hits[g_cb_nhits++] = *t;
+    return g_cb_return_how;
 }
 
 static void ft_reset_state(void) {
@@ -57,9 +57,11 @@ static void ft_reset_state(void) {
     if (g_ft_hk && g_ft_hcap) memset(g_ft_hk, 0, g_ft_hcap * sizeof *g_ft_hk);
     g_ft_min = UINTPTR_MAX;
     g_ft_max = 0;
+    atomic_store_explicit(&g_ft_n, 0, memory_order_release);
     pthread_mutex_unlock(&g_ft_mu);
     g_cb_nhits = 0;
     g_cb_saw_ft_mu_locked = 0;
+    g_cb_return_how = MTL_REWRITE_UPLOADED;
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -95,7 +97,7 @@ typedef struct {
 
 static void verify_index_invariants(const oracle_entry_t *ref, size_t nref) {
     pthread_mutex_lock(&g_ft_mu);
-    CHECK(g_nft == nref, "g_nft matches oracle count");
+    CHECK(g_nft == nref && atomic_load_explicit(&g_ft_n, memory_order_acquire) == nref, "g_nft and g_ft_n match oracle count");
     uintptr_t ref_min = UINTPTR_MAX, ref_max = 0;
     for (size_t i = 0; i < nref; i++) {
         uintptr_t lo = (uintptr_t)ref[i].mem;
@@ -157,11 +159,19 @@ static void test_differential_oracle(void) {
     ft_flush(backing + 0x40000, 0x1000);   // past max_end
     CHECK(g_cb_nhits == 0, "flush past g_ft_max yields 0 hits");
 
+    // Verify MTL_REWRITE_GPU_NOW keeps matching entries tracked in g_ft and g_ft_idx
+    g_cb_nhits = 0;
+    g_cb_return_how = MTL_REWRITE_GPU_NOW;
+    ft_flush(backing + 0x0fff0, 0x2000);
+    CHECK(g_cb_nhits == 40, "GPU_NOW flush reports all 40 overlapping/aliased entries");
+    verify_index_invariants(ref, nref);
+    g_cb_return_how = MTL_REWRITE_UPLOADED;
+
     // Wide flush hitting all 40 overlapping/aliased entries (> FT_FLUSH_STACK_CAP = 16 -> heap fallback)
     g_cb_nhits = 0;
     ft_flush(backing + 0x0fff0, 0x2000);
     CHECK(g_cb_nhits == 40, "wide flush hits all 40 overlapping/aliased entries via heap fallback");
-    CHECK(g_cb_saw_ft_mu_locked == 0, "mtl_tex_cpu_written never sees g_ft_mu locked (heap fallback)");
+    CHECK(g_cb_saw_ft_mu_locked == 0, "mtl_tex_cpu_flushed never sees g_ft_mu locked (heap fallback)");
     uint64_t got_s[40], want_s[40];
     for (size_t i = 0; i < 40; i++) { got_s[i] = g_cb_hits[i].serial; want_s[i] = ref[i].serial; }
     qsort(got_s, 40, sizeof *got_s, cmp_u64);
@@ -238,7 +248,7 @@ static void test_differential_oracle(void) {
         }
         if ((step & 31) == 0) verify_index_invariants(ref, nref);
     }
-    CHECK(g_cb_saw_ft_mu_locked == 0, "mtl_tex_cpu_written never sees g_ft_mu locked across differential fuzz");
+    CHECK(g_cb_saw_ft_mu_locked == 0, "mtl_tex_cpu_flushed never sees g_ft_mu locked across differential fuzz");
     verify_index_invariants(ref, nref);
     ft_reset_state();
 }
@@ -301,7 +311,7 @@ static void test_lock_order(void) {
     atomic_store(&g_lock_stop, 1);
     pthread_join(th, NULL);
     g_cb_take_sim_smu = 0;
-    CHECK(g_cb_saw_ft_mu_locked == 0, "concurrent lock-order test: mtl_tex_cpu_written never called under g_ft_mu");
+    CHECK(g_cb_saw_ft_mu_locked == 0, "concurrent lock-order test: mtl_tex_cpu_flushed never called under g_ft_mu");
     CHECK(g_nft == 0 && g_ft_min == UINTPTR_MAX && g_ft_max == 0, "concurrent lock-order test cleaned up all entries");
 }
 
