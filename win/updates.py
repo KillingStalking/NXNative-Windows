@@ -589,6 +589,17 @@ def _preserve_legacy_user_files(backup, target):
                 pass
 
 
+def _show_error_dialog(message, title='NXNative Update Failed'):
+    if os.name == 'nt':
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+        except Exception:
+            pass
+    else:
+        print(f'[RED] {message}', file=sys.stderr)
+
+
 def _report_swap_error(message, error_log=None):
     if error_log:
         try:
@@ -596,14 +607,7 @@ def _report_swap_error(message, error_log=None):
             Path(error_log).write_text(message + '\n', encoding='utf-8')
         except OSError:
             pass
-    if os.name == 'nt':
-        try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, message, 'NXNative Update Failed', 0x10)
-        except Exception:
-            pass
-    else:
-        print(f'[RED] {message}', file=sys.stderr)
+    _show_error_dialog(message)
 
 
 def apply_swap(target, staged, backup=None, pid=0, relaunch=False, cleanup_paths=(), wait_timeout=20.0, retry_timeout=5.0, error_log=None):

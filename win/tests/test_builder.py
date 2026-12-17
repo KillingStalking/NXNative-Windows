@@ -3914,9 +3914,11 @@ class PersistentToolchainAndUpdater(unittest.TestCase):
             if calls[0] == 2:  # fail moving staged -> target
                 raise PermissionError('file is locked')
             return real_rename(src, dst)
-        with mock.patch.object(os, 'rename', side_effect=flaky_rename):
+        with mock.patch.object(os, 'rename', side_effect=flaky_rename), \
+             mock.patch.object(updates, '_show_error_dialog') as show_dialog:
             with self.assertRaises(updates.UpdateError) as ctx:
                 updates.apply_swap(target=install, staged=staged2, relaunch=False, retry_timeout=0.0, error_log=err_log)
+        show_dialog.assert_called_once()
         self.assertIn('restored', str(ctx.exception))
         self.assertEqual((install / 'win/VERSION').read_text(encoding='ascii').strip(), 'win-v2.10.0')
         self.assertTrue(err_log.is_file())
