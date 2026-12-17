@@ -20,7 +20,7 @@ def _mod_key(path, root):
     except ValueError:
         return Path(path).name
     parts = rel.parts
-    if not parts:
+    if len(parts) == 0:
         return Path(path).name
     if len(parts) >= 3 and parts[0].lower() == 'atmosphere' and parts[1].lower() in ('contents', 'exefs_patches'):
         return '/'.join(parts[:3])

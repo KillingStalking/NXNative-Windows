@@ -1,4 +1,5 @@
 """Library, GUI queue, setup and release checks. No game data, keys or network required."""
+from email.message import Message
 import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -337,7 +338,7 @@ class Builder(unittest.TestCase):
             self.assertIn('no version stamp', res.message.lower())
             self.assertIn('Source ZIP', res.local)
 
-        err_403 = urllib.error.HTTPError('https://api.github.com', 403, 'Forbidden', {}, None)
+        err_403 = urllib.error.HTTPError('https://api.github.com', 403, 'Forbidden', Message(), None)
         with mock.patch.object(updates, 'installed', return_value='win-v2.9.0'), mock.patch.object(updates, 'fetch', side_effect=err_403):
             res = updates.check()
             self.assertEqual(res.status, 'error')
@@ -345,7 +346,7 @@ class Builder(unittest.TestCase):
             self.assertIn('rate limit', res.message.lower())
             self.assertNotIn('HTTPError', res.message)
 
-        err_404 = urllib.error.HTTPError('https://api.github.com', 404, 'Not Found', {}, None)
+        err_404 = urllib.error.HTTPError('https://api.github.com', 404, 'Not Found', Message(), None)
         with mock.patch.object(updates, 'installed', return_value=sha), mock.patch.object(updates, 'fetch', side_effect=err_404):
             res = updates.check()
             self.assertEqual(res.status, 'error')
@@ -893,6 +894,7 @@ class Builder(unittest.TestCase):
         totk_id = '0100F2C0115B6000'
         totk = library.read_profile(totk_id)
         self.assertIsNotNone(totk)
+        assert totk is not None
         self.assertIn(('v720896', '1.4.3'), totk['builds'])
         self.assertEqual(totk['package'], 'v720896')
         self.assertIn('v720896', totk['shader_versions'])
@@ -904,6 +906,7 @@ class Builder(unittest.TestCase):
         # Multi-build profile parsing (MK8D)
         mk8d = library.read_profile('0100152000022000')
         self.assertIsNotNone(mk8d)
+        assert mk8d is not None
         self.assertEqual(len(mk8d['builds']), 2)
         self.assertEqual(mk8d['shader_versions'], ['v1441792', 'v1507328'])
 
@@ -1044,7 +1047,8 @@ class Builder(unittest.TestCase):
 
     def test_romfs_event_parsing_and_result_summary_formatting(self):
         spec = importlib.util.spec_from_loader('gui_helpers_test', SourceFileLoader('gui_helpers_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
 
         self.assertIsNone(gui.parse_romfs_event({'ev': 'game', 'path': 'x'}))
@@ -1296,7 +1300,8 @@ class Builder(unittest.TestCase):
 
     def test_gui_startup_crash_dialog_and_logging(self):
         spec = importlib.util.spec_from_loader('gui_crash_test', SourceFileLoader('gui_crash_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE = self.root
 
@@ -1997,7 +2002,8 @@ class Builder(unittest.TestCase):
         self.assertIn('app_name', library.GAME_DEFAULTS)
 
         spec = importlib.util.spec_from_loader('gui_test_prefs', SourceFileLoader('gui_test_prefs', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
         saved_out = str(self.root / 'custom_out.ipa')
@@ -2166,7 +2172,8 @@ class Builder(unittest.TestCase):
 
     def test_gui_build_cli_args_and_launch_validation(self):
         spec = importlib.util.spec_from_loader('gui_cli_test', SourceFileLoader('gui_cli_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
 
         # --build-root emitted when work_dir is empty; --work-dir overrides --build-root
@@ -2523,7 +2530,8 @@ class Builder(unittest.TestCase):
 
     def test_delete_extracted_cli_args_and_split_guard(self):
         spec = importlib.util.spec_from_loader('gui_cli_test', SourceFileLoader('gui_cli_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
 
         cmd_single = gui.build_cli_args('D:/Games/Test', delete_extracted=True, split=False)
@@ -2621,6 +2629,7 @@ class Builder(unittest.TestCase):
             app._browse('Library')
             btn = find_button(app.browser, 'Clean build folder')
             self.assertIsNotNone(btn)
+            assert btn is not None
             self.assertEqual(str(btn.cget('state')), 'normal')
             btn.invoke()
             ask.assert_called_once()
@@ -2652,6 +2661,7 @@ class Builder(unittest.TestCase):
             app._browse('History')
             btn2 = find_button(app.browser, 'Clean build folder')
             self.assertIsNotNone(btn2)
+            assert btn2 is not None
             self.assertEqual(str(btn2.cget('state')), 'normal')
             btn2.invoke()
             self.assertTrue(entered.wait(2))
@@ -2913,6 +2923,7 @@ class Builder(unittest.TestCase):
         self.assertEqual(library.key([self.base, update_v2]), '0100000000000000')
         synced = self.lib.sync_selection([self.base, update_v2])
         self.assertIsNotNone(synced)
+        assert synced is not None
         self.assertEqual(len(self.lib.games), 1)
         self.assertEqual(synced['version'], 'v131072')
         self.assertEqual(synced['files'], [str(self.base), str(update_v2)])
@@ -2929,6 +2940,8 @@ class Builder(unittest.TestCase):
         moved_base.touch()
         moved_upd.touch()
         synced2 = self.lib.sync_selection([moved_base, moved_upd])
+        self.assertIsNotNone(synced2)
+        assert synced2 is not None
         self.assertEqual(len(self.lib.games), 1)
         self.assertEqual(synced2['files'], [str(moved_base), str(moved_upd)])
         self.assertEqual(synced2['options']['icon'], opts['icon'])
@@ -3487,7 +3500,8 @@ class Builder(unittest.TestCase):
 
     def test_gui_truncate_helpers(self):
         spec = importlib.util.spec_from_loader('gui_trunc', SourceFileLoader('gui_trunc', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         measure = lambda s: len(s) * 8
         self.assertEqual(gui.truncate_end('short', 100, measure), 'short')
@@ -3930,7 +3944,8 @@ class PersistentToolchainAndUpdater(unittest.TestCase):
         import toolchain as tc
 
         spec = importlib.util.spec_from_loader('gui_upd_test', SourceFileLoader('gui_upd_test', str(WIN / 'gui.pyw')))
-        gui = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        gui: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE, gui.SETTINGS = self.root / 'state', self.root / 'state/settings.json'
         library.save(gui.SETTINGS, {'check_updates': False})

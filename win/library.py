@@ -308,7 +308,7 @@ def _format_size_gb(size_bytes):
     return f'{size_bytes / 2**30:.2f} GB'
 
 
-def assess_compatibility(files, split=False, root=ROOT):
+def assess_compatibility(files, split=False, root=ROOT) -> dict[str, Any]:
     """Run a fast local pre-build compatibility check on selected files and package mode."""
     files = list(files or ())
     if not files:
@@ -462,7 +462,7 @@ def _file_sort_key(path, tid_hex=''):
     return (rank, -ver, os.path.normcase(str(path)))
 
 
-def discover(directories, max_depth=3, prefs=None, is_cancelled=None):
+def discover(directories, max_depth=3, prefs=None, is_cancelled=None) -> dict[str, Any]:
     """Recursively scan directories up to max_depth, grouping game files by base Title ID.
 
     Mirrors upstream GameBundle.discover: deduplicates canonical scan roots and visited

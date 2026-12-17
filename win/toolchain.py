@@ -5,7 +5,7 @@
 #   shader translator   the committed .NET DLLs in dm/gfx/tools/dmsh_xlate_bin, run with `dotnet dmsh_xlate.dll` (the Mach-O apphost next to them cannot run here)
 # On Linux the same toolchain runs with native builds of LLVM, .NET, spirv-cross and zstd; only the Metal Developer Tools for Windows stay Windows programs, run under Wine (cmd()).
 # Paths come from environment variables first, then %LOCALAPPDATA%\NXNative\toolchain.json, then win/toolchain.json (see win/toolchain.example.json), then well-known install locations.
-import glob, json, os, plistlib, shutil, sys, tempfile
+import glob, json, os, plistlib, shutil, tempfile
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent

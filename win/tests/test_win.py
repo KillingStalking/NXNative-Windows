@@ -1604,6 +1604,7 @@ class DoctorAndGui(unittest.TestCase):
         import doctor
         loader = SourceFileLoader('_nxw_gui_doc_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_doc_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -1747,6 +1748,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_pump_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_pump_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -2053,6 +2055,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_btn_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_btn_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -2141,6 +2144,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader(name, str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader(name, loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
         return gui
@@ -2270,6 +2274,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_sizing_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_sizing_mod', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -2348,6 +2353,7 @@ class DoctorAndGui(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_mods_test', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_mods_test', loader)
+        assert spec is not None
         gui = importlib.util.module_from_spec(spec)
         loader.exec_module(gui)
 
@@ -2473,6 +2479,7 @@ class GuiAccessibility(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_a11y_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_a11y_mod', loader)
+        assert spec is not None
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
         return mod
@@ -3172,6 +3179,7 @@ class Achievements(unittest.TestCase):
         player_env_h = (REPO / 'dm/ios/Sources/player_env.h').read_text(encoding='utf-8')
         m_allowed = re.search(r'allowed\[\]\s*=\s*\{([^}]*)\}', player_env_h, re.S)
         self.assertIsNotNone(m_allowed, 'allowed[] table missing in dm/ios/Sources/player_env.h')
+        assert m_allowed is not None
         allowed_keys = re.findall(r'"(DM_[A-Z0-9_]+)"', m_allowed.group(1))
         self.assertEqual(allowed_keys, sorted(allowed_keys), 'player_env.h allowed[] must remain ASCII-sorted')
         self.assertIn('DM_ACHIEVEMENTS', allowed_keys)

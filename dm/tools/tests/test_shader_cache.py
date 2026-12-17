@@ -210,7 +210,9 @@ class Entries(Base):
             good_old = self.root / 'good_old.db'; sgo = shader_cache.Store(good_old); sgo.put('metallib/mac/m.metallib', b'valid lib'); sgo.close()
             s2 = shader_cache.Store(self.root / 'local_old.db', self.said.append, older=[bad_old, good_old]); self.addCleanup(s2.close)
             self.assertEqual(s2.get_many(['metallib/mac/m.metallib']), {'metallib/mac/m.metallib': b'valid lib'})
-            self.assertEqual(s2._local_raw('metallib/mac/m.metallib')[1], b'valid lib')
+            raw = s2._local_raw('metallib/mac/m.metallib')
+            assert raw is not None
+            self.assertEqual(raw[1], b'valid lib')
             # Remote.get_many falls back to parent get recovery on ZstdError.
             s3 = shader_cache.Store(self.root / 'remote_bad.db', self.said.append); self.addCleanup(s3.close)
             s3.put('shader/r/mac/k', b'x'); s3.db.execute('UPDATE blob SET codec=?, payload=?', (shader_cache.ZSTD, b'corrupt'))

@@ -77,6 +77,7 @@ class TestsWorkflowClassifier(unittest.TestCase):
                     other_workflows = ast.literal_eval(node.value)
         self.assertIsNotNone(win_only_files, 'win_only_files tuple missing in tests.yml classifier')
         self.assertIsNotNone(other_workflows, 'other_workflows tuple missing in tests.yml classifier')
+        assert win_only_files is not None and other_workflows is not None
         for rel in win_only_files:
             self.assertTrue((REPO / rel).exists(), f'Listed Windows-only path does not exist: {rel}')
         for wf in (

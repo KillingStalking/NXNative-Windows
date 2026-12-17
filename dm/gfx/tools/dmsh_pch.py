@@ -148,7 +148,8 @@ def _windows_frontend(metal, pch, src, plain, extra=()):
         trace = spawn_run([*metal, *extra, '-include-pch', pch, '-###', '-x', 'metal', '-', '-o', 'dmsh.air'],
                           input=b'', capture_output=True)
         if trace.returncode: return
-        args = _frontend_args(exe, pch, trace.stderr.decode('utf-8'))
+        stderr_text = trace.stderr.decode('utf-8') if isinstance(trace.stderr, bytes) else (trace.stderr or '')
+        args = _frontend_args(exe, pch, stderr_text)
         if not args: return
         # Skip per-compile PCH/system-header re-validation and warning formatting on the verified
         # fast path; if the tuned flags fail or alter a single byte, fall back to the raw -cc1 args.

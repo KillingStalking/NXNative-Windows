@@ -48,7 +48,7 @@ hits = set()
 min_flag = [f'-m{"ios" if a.sdk == "iphoneos" else "macosx"}-version-min={a.min}'] if a.min else []
 
 
-def _probe_windows_cc1(td, probe_src, probe_ml):
+def _probe_windows_cc1(td, probe_src, probe_ml) -> tuple[tuple[list[str], int, int, int] | None, tuple[list[str], int, int] | None, bytes | None]:
     """On Windows, ask the installed Metal driver for its exact two-step (-cc1 + linker)
     command once and verify that replaying it without per-compile system-header validation
     produces byte-identical output to the ordinary driver invocation. Returns

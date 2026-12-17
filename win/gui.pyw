@@ -4327,8 +4327,7 @@ class App(tk.Tk):
                     toolchain.clear_caches()
                     self._sync_controls()
                     self._recheck_doctor()
-            else:
-                more = True
+            more = True
         except queue.Empty: pass
         finally:
             self._log_batching = False

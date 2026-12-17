@@ -532,16 +532,19 @@ def _pid_alive(pid):
     if os.name == 'nt':
         try:
             import ctypes
+            windll = getattr(ctypes, 'windll', None)
+            if windll is None:
+                return False
             SYNCHRONIZE = 0x00100000
-            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            handle = windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
             if not handle:
                 return False
             try:
                 WAIT_TIMEOUT = 0x00000102
-                res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                res = windll.kernel32.WaitForSingleObject(handle, 0)
                 return res == WAIT_TIMEOUT
             finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
+                windll.kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -593,7 +596,9 @@ def _show_error_dialog(message, title='NXNative Update Failed'):
     if os.name == 'nt':
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+            windll = getattr(ctypes, 'windll', None)
+            if windll is not None:
+                windll.user32.MessageBoxW(None, message, title, 0x10)
         except Exception:
             pass
     else:

@@ -1045,6 +1045,7 @@ class MetalPrefill(unittest.TestCase):
                 self._inner = inner
                 self._in_batch = False
                 self._count = 0
+                self._ctx = None
 
             def get(self, name): return self._inner.get(name)
             def names(self, prefix): return self._inner.names(prefix)
@@ -1054,13 +1055,15 @@ class MetalPrefill(unittest.TestCase):
                 outer = self
                 class _Ctx:
                     def __enter__(self):
-                        outer._ctx = outer._inner.batch()
-                        outer._ctx.__enter__()
+                        ctx = outer._inner.batch()
+                        outer._ctx = ctx
+                        ctx.__enter__()
                         outer._in_batch = True
                         outer._count = 0
                     def __exit__(self, *exc):
                         outer._in_batch = False
                         batch_sizes.append(outer._count)
+                        assert outer._ctx is not None
                         return outer._ctx.__exit__(*exc)
                 return _Ctx()
 
@@ -1068,7 +1071,7 @@ class MetalPrefill(unittest.TestCase):
                 if self._in_batch: self._count += 1
                 return self._inner.put(name, data)
 
-        self.cache.store = BatchOnlyStore(real_store)
+        self.cache.store = BatchOnlyStore(real_store)  # pyright: ignore[reportAttributeAccessIssue] -- test double wraps Store to intercept batch()
         with mock.patch.object(dmsh_mtlcache, 'FILL_BATCH_SIZE', 2):
             self.cache.fill(str(self.old))
         self.assertEqual(batch_sizes, [2, 1])
