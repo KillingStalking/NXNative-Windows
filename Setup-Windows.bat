@@ -1,31 +1,90 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "PY_CHECK=import sys; import tkinter; sys.exit(0 if sys.version_info >= (3, 12) else 1)"
 echo NXNative Windows setup
 echo Installs missing Python packages, .NET 10, LLVM, Vulkan SDK and Zstandard.
 echo WinGet package and source agreements will be accepted. Apple downloads are separate.
 choice /M "Continue"
 if errorlevel 2 exit /b 1
-py -3.14 -c "import tkinter" >nul 2>&1
-if not errorlevel 1 goto ready
-python -c "import sys,tkinter;sys.exit(sys.version_info[:2] != (3,14))" >nul 2>&1
-if not errorlevel 1 goto python
+call :find_python
+if defined PY_VER goto run_py
+if defined PY_EXE goto run_exe
 winget install --id Python.Python.3.14 --exact --source winget --scope user --accept-source-agreements --accept-package-agreements
 if errorlevel 1 goto fail
 set "PATH=%LocalAppData%\Programs\Python\Python314;%LocalAppData%\Programs\Python\Launcher;%PATH%"
-py -3.14 -c "import tkinter" >nul 2>&1
-if errorlevel 1 goto python
-:ready
-py -3.14 scripts\setup_windows.py --apply --arm32
+call :find_python
+if defined PY_VER goto run_py
+if defined PY_EXE goto run_exe
+goto fail
+
+:run_py
+py %PY_VER% scripts\setup_windows.py --apply --arm32
 goto finished
-:python
-python scripts\setup_windows.py --apply --arm32
+
+:run_exe
+"%PY_EXE%" scripts\setup_windows.py --apply --arm32
+
 :finished
 if errorlevel 1 goto fail
 echo Setup complete. Open Build-IPA-GUI.bat to start.
 pause
 exit /b 0
+
 :fail
 echo Check the steps above. Reopen setup after installation or restart if requested.
 pause
 exit /b 1
+
+:find_python
+set "PY_VER="
+set "PY_EXE="
+where py >nul 2>&1
+if not errorlevel 1 (
+    for %%V in (-3.14 -3.13 -3.12 -3) do (
+        call :check_py %%V
+        if not errorlevel 1 (
+            set "PY_VER=%%V"
+            exit /b 0
+        )
+    )
+)
+for %%D in (
+    "%LocalAppData%\Programs\Python\Python314"
+    "%LocalAppData%\Programs\Python\Python313"
+    "%LocalAppData%\Programs\Python\Python312"
+    "%ProgramFiles%\Python314"
+    "%ProgramFiles%\Python313"
+    "%ProgramFiles%\Python312"
+) do (
+    call :check_dir "%%~D"
+    if not errorlevel 1 (
+        set "PY_EXE=%%~D\python.exe"
+        exit /b 0
+    )
+)
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    call :check_path_python "%%~fP"
+    if not errorlevel 1 (
+        set "PY_EXE=%%~fP"
+        exit /b 0
+    )
+)
+exit /b 1
+
+:check_py
+py %~1 -c "%PY_CHECK%" >nul 2>&1
+exit /b %errorlevel%
+
+:check_dir
+if not exist "%~1\python.exe" exit /b 1
+"%~1\python.exe" -c "%PY_CHECK%" >nul 2>&1
+exit /b %errorlevel%
+
+:check_path_python
+if not exist "%~1" exit /b 1
+if /i "%~dp1"=="%LocalAppData%\Microsoft\WindowsApps\" exit /b 1
+set "CAND=%~1"
+if /i not "%CAND:\Microsoft\WindowsApps\=%"=="%CAND%" exit /b 1
+"%~1" -c "%PY_CHECK%" >nul 2>&1
+exit /b %errorlevel%
