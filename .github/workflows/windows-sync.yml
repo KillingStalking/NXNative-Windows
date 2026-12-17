@@ -13,6 +13,7 @@ jobs:
   inspect:
     if: github.repository_id == '1471053099' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       upstream: ${{ steps.check.outputs.upstream }}
     steps:
@@ -39,6 +40,7 @@ jobs:
   candidate:
     needs: [inspect, compatibility]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
