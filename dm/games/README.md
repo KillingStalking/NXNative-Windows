@@ -402,6 +402,9 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Nintendo Switch Sports](0100D2F00D5C0000/README.md) | `0100D2F00D5C0000` | 1.5.0 | 13.3.4 | sead / agl / gsys, Havok | NVN | [60 fps target](0100D2F00D5C0000/README.md#frame-rate) |
 | [Nintendo Switch Sports Resort](04008E001F098000/README.md) | `04008E001F098000` | v65536 (Switch 2) | 22.2.10 (Ounce) | sead / agl / gsys, Havok | NVN2 | — |
 | [Nintendo World Championships: NES Edition](0100AD10185F8000/README.md) | `0100AD10185F8000` | 1.1.1 | 15.3.4 | NintendoWare Bezel Engine 1.59.0 | NVN | — |
+| [No More Heroes](0100F0400F202000/README.md) | `0100F0400F202000` | 1.2.0 (Mac tested) | 9.6.0 | Grasshopper Manufacture / Engine Software (ARM32) | NVN | — |
+| [No More Heroes 2: Desperate Struggle](010071400F204000/README.md) | `010071400F204000` | 1.2.0 (Mac tested) | 9.6.0 | Grasshopper Manufacture / Engine Software (ARM32) | NVN | — |
+| [No More Heroes 3](01007C600EB42000/README.md) | `01007C600EB42000` | 1.1.1 (Mac opening verified) | 10.4.1 | Unreal Engine 4.26, Wwise | NVN | — |
 | [Oceanhorn: Monster of Uncharted Seas](01007D7001D0E000/README.md) | `01007D7001D0E000` | 1.0.1 | 3.7.0 | Cornfox & Bros.' engine | NVN | — |
 | [Oceanhorn 2: Knights of the Lost Realm](01006CB010840000/README.md) | `01006CB010840000` | 1.1 | 10.4.1 | Unreal Engine 4.24 | NVN | [60 fps target](01006CB010840000/README.md#frame-rate) |
 | [OCTOPATH TRAVELER](010057D006492000/README.md) | `010057D006492000` | 1.0.5 | 3.5.1 | Unreal Engine 4.18 | NVN | [60 fps target](010057D006492000/README.md#frame-rate) |
@@ -647,6 +650,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Trails in the Sky 1st Chapter](01002C9022770000/README.md) | `01002C9022770000` | 1.0.6 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 1st Chapter, Asian release](01001E9023920000/README.md) | `01001E9023920000` | 1.0.6.1 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 2nd Chapter](01007A2027548000/README.md) | `01007A2027548000` | 1.0.4 | 21.4.4 | Nihon Falcom's engine | NVN | — |
+| [Travis Strikes Again: No More Heroes](010011600C946000/README.md) | `010011600C946000` | 1.2.1 (Mac opening verified) | 5.3.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN | — |
 | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](0100CC80140F8000/README.md#frame-rate) |
 | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN | — |
 | [TUNIC](0100DA801624E000/README.md) | `0100DA801624E000` | 1.0.3 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN | [60 fps target](0100DA801624E000/README.md#frame-rate) |

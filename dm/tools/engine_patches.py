@@ -7,51 +7,113 @@ import bisect
 import struct
 
 import nso_asm
+import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
 from nso_match import Function, MatchError, _relative, _signed, adrp_add_target
 
 
-def check_redengine_va_reserve(module, start):
-    # Verify the bl at +0x14 targets the PLT stub for nn::os::AllocateAddressRegion(uintptr_t*, size_t).
-    call_pc = start + 0x14
-    w = struct.unpack_from('<I', module.image, call_pc)[0]
-    if (w & 0xfc000000) != 0x94000000:
-        raise MatchError('virtual-address initializer does not call at +0x14')
-    imm26 = w & 0x3ffffff
-    if imm26 & (1 << 25): imm26 -= 1 << 26
-    plt = call_pc + imm26 * 4
-    if not 0 <= plt <= module.text_end - 16:
-        raise MatchError('virtual-address initializer call target is outside text')
-    w0, w1, _, w3 = struct.unpack_from('<IIII', module.image, plt)
-    page = adrp(w0, plt)
-    load = ldr64(w1)
-    if page is None or load is None or page[0] != 16 or load[:2] != (17, 16) or w3 != 0xd61f0220:
-        raise MatchError('virtual-address initializer does not target a standard PLT stub')
-    got = page[1] + load[2]
-    img = module.image
-    mod0 = struct.unpack_from('<I', img, 4)[0]
-    if img[mod0:mod0 + 4] != b'MOD0':
-        raise MatchError('missing MOD0 header')
-    dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
-    tags = {}
-    for k in range(4096):
-        t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
-        if t == 0: break
-        tags.setdefault(t, v)
-    if not {2, 5, 6, 23} <= tags.keys():
-        raise MatchError('missing dynamic relocation tables')
-    symtab, strtab, jmprel, pltrelsz = tags[6], tags[5], tags[23], tags[2]
-    for off in range(jmprel, jmprel + pltrelsz, 24):
-        r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
-        if r_off == got:
-            name_off = struct.unpack_from('<I', img, symtab + (r_info >> 32) * 24)[0]
-            end = img.index(b'\0', strtab + name_off)
-            sym = bytes(img[strtab + name_off:end]).decode('latin1')
-            if sym != '_ZN2nn2os21AllocateAddressRegionEPmm':
-                raise MatchError(f'virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion')
-            return
-    raise MatchError('virtual-address initializer PLT slot has no JMPREL entry')
+def _locate_redengine_va_reserve(module):
+    """Locate REDengine 3's 48 GiB AllocateAddressRegion wrapper and its 8 GiB + 32 GiB sub-range initializer."""
+    ws = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    va1_hits = []
+    for fn, sites in module.callers('_ZN2nn2os21AllocateAddressRegionEPmm').items():
+        end = module.functions[fn]
+        if len(sites) != 1 or end - fn > 128:
+            continue
+        fws = ws[fn // 4:end // 4]
+        bl_k = sites[0] // 4
+        win_lo = max(0, bl_k - 6)
+        mov48 = [k for k in range(win_lo, bl_k) if fws[k] in (0xd2c00181, 0xb25e07e1)]  # mov x1, #0xc00000000 (movz or orr)
+        if len(mov48) != 1:
+            continue
+        k48 = mov48[0]
+        if any(_relative(fws[k]) or fws[k] in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for k in range(k48, bl_k)):
+            continue
+        if any((fws[k] & 31) == 1 and (fws[k] & 0xffc00000) not in (0xb9000000, 0xf9000000, 0x39000000)
+               for k in range(k48 + 1, bl_k)):
+            continue
+        # x0 receives &g_va_base via adrp xR + add x0, xR, #imm before bl.
+        has_x0_addr = False
+        for k in range(win_lo, bl_k):
+            if (fws[k] & 0xffc0001f) == 0x91000000:
+                r = (fws[k] >> 5) & 31
+                if any((fws[j] & 0x9f00001f) == (0x90000000 | r) for j in range(win_lo, k)):
+                    has_x0_addr = True
+                    break
+        if not has_x0_addr:
+            continue
+        # Post-call stores page size 0x1000.
+        if not any((fws[k] & ~0x1f) in (0x321403e0, 0x52820000) for k in range(bl_k + 1, len(fws))):
+            continue
+        va1_hits.append((
+            fn,
+            [(
+                k48 * 4,
+                struct.pack('<I', fws[k48]).hex(),
+                '0100b6d2',
+                'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)',
+            )],
+        ))
+    if len(va1_hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3 48 GiB VA reservation wrapper, found {len(va1_hits)}')
+
+    seen_fns = set()
+    va2_hits = []
+    for idx_abs, w in enumerate(ws):
+        if (w & ~0x1f) not in (0xd2c00040, 0xb25f03e0):  # mov xR, #0x200000000 (8 GiB: movz or orr)
+            continue
+        fn = fn_of(idx_abs * 4)
+        if fn is None or fn in seen_fns:
+            continue
+        seen_fns.add(fn)
+        end = module.functions[fn]
+        if end - fn > 256:
+            continue
+        fws = ws[fn // 4:end // 4]
+        i8 = [k for k, u in enumerate(fws) if (u & ~0x1f) in (0xd2c00040, 0xb25f03e0)]
+        i32 = [k for k, u in enumerate(fws) if (u & ~0x1f) in (0xd2c00100, 0xb25d03e0)]  # 32 GiB
+        if len(i8) != 1 or len(i32) != 1 or i8[0] >= i32[0]:
+            continue
+        k8, k32 = i8[0], i32[0]
+        r8, r32 = fws[k8] & 31, fws[k32] & 31
+        if r8 > 28 or r32 > 28:
+            continue
+        bls_mid = [k for k in range(k8 + 1, k32) if (fws[k] & 0xfc000000) == 0x94000000]
+        bls_end = [k for k in range(k32 + 1, len(fws)) if (fws[k] & 0xfc000000) == 0x94000000]
+        if not (bls_mid and bls_end):
+            continue
+        if not any((fws[k] & ~0x1f) in (0x320007e0, 0x52800060, 0xb24007e0, 0xd2800060)
+                   for k in range(bls_mid[-1] + 1, bls_end[-1])):
+            continue
+        va2_hits.append((
+            fn,
+            [
+                (
+                    k8 * 4,
+                    struct.pack('<I', fws[k8]).hex(),
+                    struct.pack('<I', 0xd2a30000 | r8).hex(),
+                    f'REDengine 3 small-block VA range: mov x{r8},#0x200000000 (8 GiB) → #0x18000000 (384 MiB)',
+                ),
+                (
+                    k32 * 4,
+                    struct.pack('<I', fws[k32]).hex(),
+                    struct.pack('<I', 0xd2b20000 | r32).hex(),
+                    f'REDengine 3 TLSF heap VA range: mov x{r32},#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)',
+                ),
+            ],
+        ))
+    if len(va2_hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3 sub-range VA initializer, found {len(va2_hits)}')
+    return [va1_hits[0], va2_hits[0]]
 
 
 def check_lets_go_period_table(module, start):
@@ -1527,6 +1589,121 @@ def locate_unity_2018_threaded_stream_buffer(module):
     ]
 
 
+def _locate_snowdrop_unused_slot_pool(module):
+    """Locate Snowdrop's guarded startup initializer reserving 4,194,304 x 272-byte slots before the three-pool allocator."""
+    if snowdrop_pools.find(module.image, module.text_end)[0] is None:
+        raise MatchError('not a Snowdrop three-pool engine binary')
+    ws = module.text
+    starts = sorted(module.functions)
+    hits = []
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    for idx_abs, w_cnt in enumerate(ws):
+        if w_cnt not in (0x52a00801, 0x320a03e1):  # mov w1, #0x400000 (movz or orr bitmask)
+            continue
+        fn_start = fn_of(idx_abs * 4)
+        if fn_start is None:
+            continue
+        fn_end = module.functions[fn_start]
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        w1_k = idx_abs - base_i
+        # Find the direct bl right after mov w1, #0x400000 (straight-line arg setup).
+        bl_k = None
+        for k in range(w1_k + 1, min(len(fws), w1_k + 8)):
+            u = fws[k]
+            if (u & 0xfc000000) == 0x94000000:
+                bl_k = k
+                break
+            if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                break
+            if (u & 31) == 1 and (u & 0xffc00000) not in (0xb9000000, 0xf9000000, 0x39000000):
+                break
+        if bl_k is None:
+            continue
+        arg_lo = max(0, bl_k - 7)
+        # Verify Pool::Init(xP, 0x400000, 0x110, 0, 0): w2=#0x110, w3=0, w4=0, mov x0, xP.
+        w2_ks = [k for k in range(arg_lo, bl_k) if fws[k] == 0x52802202]
+        w3_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e3, 0xaa1f03e3, 0x52800003)]
+        w4_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e4, 0xaa1f03e4, 0x52800004)]
+        x0_ks = [k for k in range(arg_lo, bl_k)
+                 if (fws[k] & 0xffe0ffff) == 0xaa0003e0 and 19 <= ((fws[k] >> 16) & 31) <= 28]
+        if not (w2_ks and w3_ks and w4_ks and len(x0_ks) == 1):
+            continue
+        r_pool = (fws[x0_ks[0]] >> 16) & 31
+        setup_lo = min(w1_k, w2_ks[-1], w3_ks[-1], w4_ks[-1], x0_ks[0])
+        if any(_relative(fws[k]) or fws[k] in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for k in range(setup_lo, bl_k)):
+            continue
+        # Reject any branch landing inside the argument setup window.
+        fn = Function(module, fn_start, [])
+        targets = fn.branch_targets()
+        if any(fn_start + j * 4 in targets for j in range(setup_lo + 1, bl_k + 1)):
+            continue
+        # Verify the pool pointer xP was materialized from a GOT/BSS address before the call.
+        got_ok = False
+        for m in range(bl_k - 1, -1, -1):
+            um = fws[m]
+            is_ldr = (um & 0xffc0001f) == (0xf9400000 | r_pool)
+            is_add = (um & 0xffc0001f) == (0x91000000 | r_pool)
+            if not (is_ldr or is_add):
+                continue
+            rp = (um >> 5) & 31
+            if any((fws[k] & 0x9f00001f) == (0x90000000 | rp) for k in range(max(0, m - 5), m)):
+                got_ok = True
+                break
+        if not got_ok:
+            continue
+        # Verify the callee computes umull x3, w2, w1 (slot_size * slot_count).
+        callee = (base_i + bl_k) * 4 + _signed(fws[bl_k] & 0x3ffffff, 26) * 4
+        if callee not in module.functions:
+            continue
+        callee_ws = ws[callee // 4:min(module.functions[callee] // 4, callee // 4 + 10)]
+        if not any(u in (0x9ba17c43, 0x9ba27c23) for u in callee_ws):  # umull x3, w2, w1 / umull x3, w1, w2
+            continue
+        # Verify post-call check: tbz/cbz w0, skip; ldr xT, [xP, #off1]; str xT, [xP, #off2].
+        if bl_k + 3 >= len(fws):
+            continue
+        w_chk, w_ld, w_st = fws[bl_k + 1], fws[bl_k + 2], fws[bl_k + 3]
+        if (w_chk & 0xfff8001f) != 0x36000000 and (w_chk & 0xff00001f) != 0x34000000:
+            continue
+        if (w_ld & 0xffc003e0) != (0xf9400000 | (r_pool << 5)):
+            continue
+        r_tmp = w_ld & 31
+        off1 = ((w_ld >> 10) & 0xfff) * 8
+        if (w_st & 0xffc003ff) != (0xf9000000 | (r_pool << 5) | r_tmp):
+            continue
+        off2 = ((w_st >> 10) & 0xfff) * 8
+        if off1 == off2:
+            continue
+        # Verify guarded static initializer imports (__cxa_guard_acquire, memset, __cxa_guard_release).
+        imports = set()
+        for k, u in enumerate(fws):
+            if (u & 0x7c000000) == 0x14000000:  # b or bl
+                tgt = (base_i + k) * 4 + _signed(u & 0x3ffffff, 26) * 4
+                sym = module._plt_import(tgt)
+                if sym:
+                    imports.add(sym)
+        if not {'__cxa_guard_acquire', '__cxa_guard_release', 'memset'} <= imports:
+            continue
+        hits.append((
+            fn_start,
+            [(
+                w1_k * 4,
+                struct.pack('<I', w_cnt).hex(),
+                '2100a052',
+                'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)',
+            )],
+        ))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Snowdrop unused 272-byte slot pool initializer, found {len(hits)}')
+    return hits
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -1550,24 +1727,9 @@ MATCH_CUTS = {'main': [
     # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
     # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
     # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 4.04b (0100E67012924000 v262144: main+0x89d8, main+0x4db0)
-        {'size': 40, 'fingerprints': ['cf21ec09194b61c5ab5089baa0e6828d81e59b53fc934b7ae717abf9e0e8c05a'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, '8101c0d2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 104, 'fingerprints': ['7234b1b192c7cd2c2e41d3de09ed19705e1e99c341cbc0b4dc9e0918ffb9cf35'], 'cuts': [
-            (0x0c, '4900c0d2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x30, '0901c0d2', '0900b2d2', 'REDengine 3 TLSF heap VA range: mov x9,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 3.7 (0100E67012924000 v0: main+0x350f80, main+0x34dff0)
-        {'size': 40, 'fingerprints': ['43e8e08ff50941a5a62ab644eb293732d0b1bc859d50efabef60dd7e1fd50342'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, 'e1075eb2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 124, 'fingerprints': ['22b574f20fe0a891908c0e2659d6cc43232ee8d851e5d9afe01995480e2b2170'], 'cuts': [
-            (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
+    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
+     'alias_only': True,
+     'locate': _locate_redengine_va_reserve},
 
     # Snowdrop's memory-system startup in Mario + Rabbids Sparks of Hope (main+0x94260 in 1.6.2225577, main+0x940b0 in 1.0.2011220) reserves a pool of
     # 4,194,304 272-byte slots (1.0625 GiB) before Snowdrop's three-pool page allocator runs. No code allocates from it (only startup and teardown reference
@@ -1577,11 +1739,7 @@ MATCH_CUTS = {'main': [
     # page pools and UI contexts across updates and regional SKUs. Marked alias_only so 64 GiB Mac hosts restore the original instruction at load.
     {'name': 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region',
      'alias_only': True,
-     'size': 0x168,
-     'fingerprints': ['fbdd5e03b2b3efd6558df12bfddad8ec015d50ac92c2e0dd46f27a6285a5fb9d'],
-     'cuts': [
-         (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
-     ]},
+     'locate': _locate_snowdrop_unused_slot_pool},
 
     # Monolith creates several ml::Memory::Region heaps (including CloudData and LayerData) through Region::create's wrapper with isThreadSafe=0 (w3=wzr) and immediately
     # queues concurrent async DevFileThread loads into them. On Switch all four DevFileThread workers share Core 1 at equal priority 46 so mspace_malloc never overlaps; on
@@ -1619,14 +1777,98 @@ def redengine_histogram_clear_barrier_404(ctx):
             'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
 
 
+def _locate_redengine_histogram_clear_barrier_3x(module):
+    """Locate REDengine 3.x's inlined luminance histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    pat = bytes.fromhex('2104805200013fd6')  # mov w1, #0x21; blr x8
+    hits = []
+    pos = 0
+    while True:
+        idx = img.find(pat, pos, text_end)
+        if idx < 0:
+            break
+        pos = idx + 4
+        if idx < 48:
+            continue
+        i = bisect.bisect_right(starts, idx) - 1
+        if i < 0 or idx >= module.functions[starts[i]]:
+            continue
+        fn = starts[i]
+        fn_end = module.functions[fn]
+        if fn_end - fn < 0x4000 or idx - fn < 0x80:
+            continue
+        w_add = struct.unpack_from('<I', img, idx - 12)[0]
+        w_bar_adrp = struct.unpack_from('<I', img, idx - 8)[0]
+        w_bar_ldr = struct.unpack_from('<I', img, idx - 4)[0]
+        if w_add != 0x91010100 or (w_bar_adrp & 0x9f00001f) != 0x90000008 or (w_bar_ldr & 0xffc003ff) != 0xf9400108:
+            continue
+        lu = struct.unpack_from('<9I', img, idx - 48)
+        if not (
+            (lu[0] & 0xffe0001f) == 0x52800009      # mov w9, #idx_lo
+            and lu[1] == 0x72a00029                 # movk w9, #1, lsl #16
+            and lu[2] == 0x52845e0a                 # mov w10, #0x22f0
+            and lu[3] == 0xb8696909                 # ldr w9, [x8, x9]
+            and lu[4] == 0x51000529                 # sub w9, w9, #1
+            and lu[5] == 0x9baa2128                 # umaddl x8, w9, w10, x8
+            and (lu[6] & 0xffe0001f) == 0x52800009  # mov w9, #cmd_lo
+            and lu[7] == 0x72a00ec9                 # movk w9, #0x76, lsl #16
+            and lu[8] == 0xf8696908                 # ldr x8, [x8, x9]
+        ):
+            continue
+        lo = max(fn, idx - 0x160)
+        fill_hits = []
+        for off in range(idx - 48 - 28, lo - 1, -4):
+            if struct.unpack_from('<I', img, off)[0] != 0xd63f0100:  # blr x8
+                continue
+            p0, p1, p2, p3, p4, p5 = struct.unpack_from('<6I', img, off + 4)
+            if not (
+                (p0 & 0xffc003ff) == 0x910003e0       # add x0, sp, #imm
+                and p1 == 0x2a1f03e1                  # mov w1, wzr
+                and (p2 & 0xffc003ff) == 0xb90003ff   # str wzr, [sp, #imm]
+                and (p3 & 0xfc000000) == 0x94000000   # bl ...
+                and (p4 & 0x9f00001f) == 0x90000008   # adrp x8, device_state
+                and (p5 & 0xffc003ff) == 0xf9400108   # ldr x8, [x8, #off]
+            ):
+                continue
+            pre_lo = max(fn, off - 40)
+            pre = list(struct.unpack_from(f'<{(off - pre_lo) // 4}I', img, pre_lo))
+            vt = [k for k in range(len(pre) - 1) if pre[k] == 0xf9400008 and pre[k + 1] == 0xf9403508]
+            if not vt:
+                continue
+            tail = pre[vt[-1] + 2:]
+            if any(_relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for u in tail):
+                continue
+            if 0x320003e2 in tail and 0x320003e3 in tail and any((u & 0xffe0ffff) == 0x2a0003e1 for u in tail):
+                fill_hits.append(off)
+        if len(fill_hits) == 1:
+            hits.append((
+                fn,
+                {
+                    'fill_off': fill_hits[0] - fn,
+                    'dev_off': fill_hits[0] + 20 - fn,
+                    'lookup_off': idx - 48 - fn,
+                    'barrier_off': idx - 8 - fn,
+                    'lookup': lu,
+                },
+            ))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3.x histogram fill/barrier site, found {len(hits)}')
+    return hits[0]
+
+
 def redengine_histogram_clear_barrier_37(ctx):
     base = ctx.base
-    fill_call = base + 0x6f4
-    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
-    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
-    ctx.site(base + 0x7c8, '2104805200013fd6')
-    device_state = ctx.address(base + 0x708)
-    barrier = ctx.address(base + 0x7c0)
+    found = ctx.found
+    fill_call = base + found['fill_off']
+    lookup_off = base + found['lookup_off']
+    barrier_off = base + found['barrier_off']
+    lookup = found['lookup']
+    ctx.site(fill_call, '00013fd6')
+    ctx.site(lookup_off, b''.join(struct.pack('<I', w) for w in lookup).hex() + '00010191')
+    ctx.site(barrier_off + 8, '2104805200013fd6')
+    device_state = ctx.address(base + found['dev_off'])
+    barrier = ctx.address(barrier_off)
     start = ctx.here()
     emit = ctx.emit
 
@@ -1637,17 +1879,7 @@ def redengine_histogram_clear_barrier_37(ctx):
     # The same current-command-buffer lookup the game uses after the fill.
     emit(nso_asm.ADRP(8, ctx.here(), device_state))
     emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
-    for word in (
-        0x5286E309,  # mov w9, #0x3718
-        0x72A00029,  # movk w9, #1, lsl #16
-        0x52845E0A,  # mov w10, #0x22f0
-        0xB8696909,  # ldr w9, [x8, x9]
-        0x51000529,  # sub w9, w9, #1
-        0x9BAA2128,  # umaddl x8, w9, w10, x8
-        0x529E6C09,  # mov w9, #0xf360
-        0x72A00EC9,  # movk w9, #0x76, lsl #16
-        0xF8696908,  # ldr x8, [x8, x9]
-    ):
+    for word in lookup:
         emit(word)
     emit(nso_asm.ADDI(0, 8, 0x40))
     emit(nso_asm.ADRP(8, ctx.here(), barrier))
@@ -1668,26 +1900,243 @@ def redengine_histogram_clear_barrier_37(ctx):
 # after both dispatches, so a late clear can erase the entries the culling pass appended.
 # The clear binder serves other shaders too. Patch its caller in the culling pass,
 # reusing the engine's own NVN barrier entry and command buffer immediately after the clear.
+def _anvil_nvn_global(img, text, text_end, sym):
+    """Resolve an Anvil NVN proc pointer global initialized via nvnDeviceGetProcAddress(sym)."""
+    needle = sym + b'\x00'
+    pos = img.find(needle, text_end)
+    if pos < 0 or img.find(needle, pos + 1) >= 0:
+        raise MatchError(f'Anvil: expected unique {sym.decode()} string')
+    refs = [4 * i for i in range(len(text) - 1)
+            if (text[i] & 0x9f000000) == 0x90000000 and adrp_add_target(img, 4 * i) == pos]
+    if len(refs) != 1:
+        raise MatchError(f'Anvil: expected 1 reference to {sym.decode()}, found {len(refs)}')
+    ri = refs[0] // 4
+    # Advance past the first call (nvnDeviceGetProcAddress) and capture its store before the next call.
+    call_i = next((j for j in range(ri + 1, min(len(text) - 2, ri + 10))
+                   if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000), None)
+    if call_i is None:
+        raise MatchError(f'Anvil: no GetProcAddress call after {sym.decode()}')
+    stores = []
+    for j in range(call_i + 1, min(len(text) - 1, call_i + 10)):
+        if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000:
+            break
+        p = adrp(text[j], 4 * j)
+        if p is None:
+            continue
+        rd, page = p
+        for k in range(j + 1, min(len(text), j + 6)):
+            u = text[k]
+            if (u & 0xffc0001f) == 0xf9000000 and ((u >> 5) & 31) == rd:  # str x0, [xR, #lo]
+                stores.append(page + ((u >> 10) & 0xfff) * 8)
+                break
+    if len(stores) != 1:
+        raise MatchError(f'Anvil: expected 1 global store for {sym.decode()}, found {len(stores)}')
+    return stores[0]
+
+
+def _anvil_loads_global(words, fn_start, target_addr, idx):
+    """If words[idx] is adrp + ldr xR, [xR, #lo] loading target_addr, return (lo_idx, rd), else None."""
+    p = adrp(words[idx], fn_start + 4 * idx)
+    if p is None or p[1] != (target_addr & ~0xfff):
+        return None
+    rd, lo = p[0], (target_addr & 0xfff) // 8
+    for j in range(idx + 1, min(len(words), idx + 6)):
+        u = words[j]
+        if (u & 0xffc00000) == 0xf9400000 and ((u >> 5) & 31) == rd and ((u >> 10) & 0xfff) == lo:
+            return j, u & 31
+        if (u & 0x7c000000) == 0x14000000 or (u & 0xfe000000) == 0xd6000000:
+            break
+    return None
+
+
+def _anvil_1d_dispatch_info(fn, disp_g, bar_g):
+    """Verify an Anvil 1D compute binder (w2=1, w3=1) with conditional nvnCommandBufferBarrier; return (ctx_reg, cmd_off, cbuf_off) or None."""
+    words, start = fn.words, fn.start
+    hits = []
+    for i in range(6, len(words) - 6):
+        res = _anvil_loads_global(words, start, disp_g, i)
+        if res is None:
+            continue
+        lo_j, fn_reg = res
+        win = words[i:min(len(words), lo_j + 6)]
+        if not ((0x320003e2 in win or 0x52800022 in win) and (0x320003e3 in win or 0x52800023 in win)):
+            continue
+        if (0xd63f0000 | (fn_reg << 5)) not in win:  # blr x<fn_reg>
+            continue
+        # Command buffer load `ldr x0, [xW, #cbuf_off]` in the dispatch window.
+        cbuf_loads = [u for u in win if (u & 0xffc0001f) == 0xf9400000 and ((u >> 5) & 31) != fn_reg]
+        if len(cbuf_loads) != 1:
+            continue
+        wrap_reg = (cbuf_loads[0] >> 5) & 31
+        cbuf_off = ((cbuf_loads[0] >> 10) & 0xfff) * 8
+        # Preceding `ldr xT, [xCtx, #cmd_off]; ldr xW, [xT]; ... ldp wA, wB, [xW, #0x20]; orr w1, wA, wB; cbnz w1, bar; str xzr, [xW, #0x20]`.
+        if words[i - 1] != (0xf900101f | (wrap_reg << 5)):  # str xzr, [xW, #0x20]
+            continue
+        cbnz_w = words[i - 2]
+        if (cbnz_w & 0xff00001f) != 0x35000001:  # cbnz w1, bar_target
+            continue
+        bar_i = (i - 2) + _signed((cbnz_w >> 5) & 0x7ffff, 19)
+        if not (0 <= bar_i <= len(words) - 4):
+            continue
+        # Verify barrier path loads bar_g and x0 = [xW, #cbuf_off] and calls blr.
+        bar_res = _anvil_loads_global(words, start, bar_g, bar_i)
+        if bar_res is None:
+            continue
+        bar_lo, bar_reg = bar_res
+        bar_win = words[bar_i:min(len(words), bar_lo + 3)]
+        if (0xf9400000 | ((cbuf_off // 8) << 10) | (wrap_reg << 5)) not in bar_win:
+            continue
+        if (0xd63f0000 | (bar_reg << 5)) not in bar_win:
+            continue
+        # Locate `ldr xT, [xCtx, #cmd_off]; ldr xW, [xT]` before `ldp [xW, #0x20]`.
+        pre = words[max(0, i - 9):i - 3]
+        wrap_ldr = next((k for k, u in enumerate(pre) if (u & 0xfffffc1f) == (0xf9400000 | wrap_reg)), None)
+        if wrap_ldr is None or wrap_ldr == 0:
+            continue
+        t_reg = (pre[wrap_ldr] >> 5) & 31
+        cmd_ldr = pre[wrap_ldr - 1]
+        if (cmd_ldr & 0xffc0001f) != (0xf9400000 | t_reg):
+            continue
+        ctx_reg = (cmd_ldr >> 5) & 31
+        cmd_off = ((cmd_ldr >> 10) & 0xfff) * 8
+        hits.append((ctx_reg, cmd_off, cbuf_off))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _locate_anvil_indirect_count_barrier(module):
+    """Locate Anvil's indirect culling pass (clear + cull binders and NVN barrier pointer) structurally."""
+    img, text_end, text = module.image, module.text_end, module.text
+    layout_needle = b'FillBatchInstanceBufferLayout\x00'
+    layout_pos = img.find(layout_needle, text_end)
+    if layout_pos < 0 or img.find(layout_needle, layout_pos + 1) >= 0:
+        raise MatchError('Anvil: FillBatchInstanceBufferLayout string not found uniquely')
+
+    bar_g = _anvil_nvn_global(img, text, text_end, b'nvnCommandBufferBarrier')
+    disp_g = _anvil_nvn_global(img, text, text_end, b'nvnCommandBufferDispatchCompute')
+
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        pos = bisect.bisect_right(starts, addr) - 1
+        if pos >= 0:
+            s = starts[pos]
+            if s <= addr < module.functions[s]:
+                return s
+        return None
+
+    # 1. Locate FillBatchInstanceBufferLayout constructor.
+    layout_refs = [4 * i for i in range(len(text) - 1)
+                   if (text[i] & 0x9f000000) == 0x90000000 and adrp_add_target(img, 4 * i) == layout_pos]
+    if len(layout_refs) != 1:
+        raise MatchError(f'Anvil: expected 1 FillBatchInstanceBufferLayout reference, found {len(layout_refs)}')
+    ctor = fn_of(layout_refs[0])
+    if ctor is None:
+        raise MatchError('Anvil: FillBatchInstanceBufferLayout reference outside unwind function')
+
+    # 2. Among callers of ctor, find the unique 1D compute clear binder taking graphics context in x1.
+    ctor_caller_fns = sorted({s for i, w in enumerate(text)
+                              if (w & 0xfc000000) == 0x94000000
+                              and 4 * (i + _signed(w & 0x3ffffff, 26)) == ctor
+                              and (s := fn_of(4 * i)) is not None})
+    clear_hits = []
+    for s in ctor_caller_fns:
+        fn = Function(module, s, [])
+        info = _anvil_1d_dispatch_info(fn, disp_g, bar_g)
+        if info is None:
+            continue
+        binder_ctx, cmd_off, cbuf_off = info
+        # Confirm x1 (the clear binder's second argument) is saved into binder_ctx in the prologue.
+        if not (19 <= binder_ctx <= 28) or (0xaa0103e0 | binder_ctx) not in fn.words[:24]:
+            continue
+        clear_hits.append((s, cmd_off, cbuf_off))
+    if len(clear_hits) != 1:
+        raise MatchError(f'Anvil: expected 1 clear compute binder, found {len(clear_hits)}')
+    (clear_start, cmd_off, cbuf_off), = clear_hits
+
+    # 3. Among callers of clear, find the unique culling pass calling clear (x5=x6=0) then a second 1D cull binder with no barrier between.
+    pass_hits = []
+    for i, w in enumerate(text):
+        if (w & 0xfc000000) != 0x94000000 or 4 * (i + _signed(w & 0x3ffffff, 26)) != clear_start:
+            continue
+        caller_start = fn_of(4 * i)
+        if caller_start is None:
+            continue
+        cfn = Function(module, caller_start, [])
+        ci = (4 * i - caller_start) // 4
+        pre = cfn.words[max(0, ci - 8):ci]
+        if 0xaa1f03e5 not in pre or 0xaa1f03e6 not in pre:  # mov x5, xzr; mov x6, xzr
+            continue
+        ctx_moves = [(u >> 16) & 31 for u in pre if (u & 0xffe0ffff) == 0xaa0003e1 and 19 <= ((u >> 16) & 31) <= 28]
+        if len(ctx_moves) != 1:
+            continue
+        ctx_reg = ctx_moves[0]
+        # Verify clear_call + 4 does not consume a return value in x0 or trampoline scratch (x1, x8).
+        if ci + 1 >= len(cfn.words):
+            continue
+        post_w = cfn.words[ci + 1]
+        if (post_w & 0x7e00001f) in (0x34000000, 0x36000000):  # cbz/cbnz/tbz/tbnz x0/w0
+            continue
+        md = getattr(module, 'md', None)
+        if md is not None:
+            post_ins = list(md.disasm(struct.pack('<I', post_w), caller_start + 4 * (ci + 1)))
+            if len(post_ins) != 1:
+                continue
+            post_rd = {post_ins[0].reg_name(r) for r in post_ins[0].regs_access()[0]}
+            if post_rd & {'x0', 'w0', 'x1', 'w1', 'x8', 'w8'}:
+                continue
+        # Scan forward within 24 instructions for the cull 1D compute binder call passing x2 = x<ctx_reg>.
+        cull_matches = []
+        for k in range(ci + 1, min(len(cfn.words), ci + 24)):
+            if _anvil_loads_global(cfn.words, caller_start, bar_g, k) is not None:
+                break  # An existing barrier between clear and cull means this pass is already ordered.
+            wk = cfn.words[k]
+            if (wk & 0xfc000000) != 0x94000000:
+                continue
+            tgt = caller_start + 4 * k + 4 * _signed(wk & 0x3ffffff, 26)
+            if tgt == clear_start or tgt not in module.functions:
+                continue
+            if (0xaa0003e2 | (ctx_reg << 16)) not in cfn.words[max(ci + 1, k - 6):k]:  # mov x2, x<ctx_reg>
+                continue
+            cinfo = _anvil_1d_dispatch_info(Function(module, tgt, []), disp_g, bar_g)
+            if cinfo is not None and cinfo[1:] == (cmd_off, cbuf_off):
+                cull_matches.append((4 * k, tgt))
+        if len(cull_matches) == 1:
+            cull_call_off, cull_start = cull_matches[0]
+            pass_hits.append((
+                caller_start,
+                {
+                    'clear_call': 4 * ci,
+                    'cull_call': cull_call_off,
+                    'ctx_reg': ctx_reg,
+                    'cmd_off': cmd_off,
+                    'cbuf_off': cbuf_off,
+                    'barrier': bar_g - caller_start,
+                },
+                {'clear': clear_start, 'cull': cull_start},
+            ))
+    if len(pass_hits) != 1:
+        raise MatchError(f'Anvil: expected 1 indirect culling pass, found {len(pass_hits)}')
+    return pass_hits[0]
+
+
 def anvil_indirect_count_barrier(ctx):
     clear = ctx.others['clear']
     cull = ctx.others['cull']
     if clear is None or cull is None:
         return
-    clear_call = ctx.base + 0x4c
-    cull_call = ctx.base + 0x7c
-    barrier_path = clear + 0x7a0
-    ctx.site(clear_call - 0x10, 'e10313aae5031faae6031faaf70300aa')  # x19 holds the clear binder's second argument
+    f = ctx.found
+    clear_call = ctx.base + f['clear_call']
+    cull_call = ctx.base + f['cull_call']
+    ctx_reg, cmd_off, cbuf_off = f['ctx_reg'], f['cmd_off'], f['cbuf_off']
+    barrier = ctx.base + f['barrier']
     ctx.site(clear_call, nso_asm.BL(clear_call, clear).to_bytes(4, 'little').hex())
     ctx.site(cull_call, nso_asm.BL(cull_call, cull).to_bytes(4, 'little').hex())
-    ctx.site(clear + 0x590, '682e41f9150140f9')  # the binder takes x21 from *[x19 + 0x258]
-    ctx.site(barrier_path + 4, 'a00e40f908cd47f900013fd6')  # x0 = [x21 + 0x18], then load and call the barrier entry
-    barrier = ctx.address(barrier_path, barrier_path + 8)
     entry = ctx.here()
     ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
     ctx.emit(nso_asm.BL(ctx.here(), clear))
-    ctx.emit(nso_asm.LDRX(8, 19, 0x258 // 8))
+    ctx.emit(nso_asm.LDRX(8, ctx_reg, cmd_off // 8))
     ctx.emit(nso_asm.LDRX(8, 8))
-    ctx.emit(nso_asm.LDRX(0, 8, 0x18 // 8))
+    ctx.emit(nso_asm.LDRX(0, 8, cbuf_off // 8))
     ctx.emit(0x52800221)  # mov w1, #0x11 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE)
     ctx.emit(nso_asm.ADRP(8, ctx.here(), barrier))
     ctx.emit(nso_asm.LDRX(8, 8, (barrier & 0xfff) // 8))
@@ -3403,7 +3852,27 @@ def idtech_immediate_tick_scale(ctx):
     ctx.put(site, [fmov_one], 'id Tech: replace 0.96f scale with 1.0f in immediate adaptive tick')
 
 
+def unreal_movie_end_marker(ctx):
+    # UE4's Switch player uses a shared frame interval to join loops. A zero-time end
+    # marker after the last picture makes that interval negative, so the next movie's
+    # first timestamp wraps. Keep the SDK marker and queue it through the existing
+    # raw-timestamp path, without running the video timing code (reference/movies.md).
+    site = ctx.base + 0x78
+    ctx.site(site - 8, 'f80b40f91d000014a9da5439')  # ldr x24,[sp,#16]; b enqueue; ldrb w9,[x21,#0x536]
+    start = ctx.here()
+    ctx.emit(0xb9400fe9)  # ldr w9,[sp,#12] (AcquireOutputBufferIndex flags)
+    ctx.emit(0x37100069)  # tbnz w9,#2,+12 (end of stream)
+    ctx.emit(0x3954daa9)  # displaced ldrb
+    ctx.emit(nso_asm.B(ctx.here(), site + 4))
+    ctx.emit(nso_asm.B(ctx.here(), site - 8))
+    ctx.put(site, [nso_asm.B(site, start)], 'Unreal movie player: exclude end markers from video frame timing')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'Unreal movie end marker timing',
+     'size': 0x154,
+     'fingerprints': ['e1d23726d7c4c231d2f78d24d6bb901ff9ab4d2c4c0de3cb6680f6f40810ea8e'],
+     'stub': unreal_movie_end_marker},
     {'name': 'Saber visibility barrier',
      'anchor': 'Saber visibility pass-6/0/2/3 dispatches and NVN command-buffer barrier GOT',
      'locate': _locate_saber_visibility_barrier,
@@ -3467,13 +3936,13 @@ MATCH_STUBS = {'main': [
          {'render_call_off': 0x14, 'arr_off': 0x10138, 'cnt_off': 0x10148},  # Fitness Boxing 2 1.0.0 & 1.2.0 (2019.3.2f1), Cultist Simulator (2019.3.15f1)
      ]},
     {'name': 'Anvil indirect culling count barrier',
-     'size': 0x184,
-     'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],
+     'anchor': 'FillBatchInstanceBufferLayout clear binder and cull binder in Anvil culling pass',
+     'locate': _locate_anvil_indirect_count_barrier,
      'stub': anvil_indirect_count_barrier,
-     'others': {
-         'clear': {'size': 0xba0, 'fingerprints': ['0a537a1205bc70d5bd9701778ee0b03935d24db8434c40e7f8b6b94ae603c5f4']},
-         'cull': {'size': 0xdd8, 'fingerprints': ['58e0b10bebc2b59cfe1b78381ecb87aa306b8d34fdc3098d964181a2ed669ba7']},
-     }},
+     'others': ('clear', 'cull'),
+     'reviewed': [
+         {'clear_call': 0x4c, 'cull_call': 0x7c, 'ctx_reg': 19, 'cmd_off': 0x258, 'cbuf_off': 0x18, 'barrier': 0x8c53978},  # Immortals Fenyx Rising 1.3.4
+     ]},
     {'name': 'REDengine 3 luminance histogram clear barrier',
      'size': 0xbc,
      'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
@@ -3482,7 +3951,11 @@ MATCH_STUBS = {'main': [
          'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
      }},
     {'name': 'REDengine 3 luminance histogram clear barrier',
-     'size': 0xd42c,
-     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
-     'stub': redengine_histogram_clear_barrier_37},
+     'anchor': 'REDengine 3.x inlined histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)',
+     'locate': _locate_redengine_histogram_clear_barrier_3x,
+     'stub': redengine_histogram_clear_barrier_37,
+     'reviewed': [
+         {'fill_off': 0x6f4, 'dev_off': 0x708, 'lookup_off': 0x798, 'barrier_off': 0x7c0,
+          'lookup': (0x5286e309, 0x72a00029, 0x52845e0a, 0xb8696909, 0x51000529, 0x9baa2128, 0x529e6c09, 0x72a00ec9, 0xf8696908)},
+     ]},
 ]}
