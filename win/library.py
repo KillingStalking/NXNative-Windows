@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import time
+from typing import Any
 
 WIN = Path(__file__).resolve().parent
 ROOT = WIN.parent
@@ -400,7 +401,7 @@ def key(files, title_id=None):
     return tid or path_hash(files)
 
 
-def selection(files, prefs):
+def selection(files, prefs) -> dict[str, Any]:
     files = list(map(str, files))
     if not files:
         raise ValueError('Choose a game file first.')

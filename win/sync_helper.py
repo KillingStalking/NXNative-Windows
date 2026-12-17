@@ -230,6 +230,8 @@ def _expected_shas(repo: Path) -> tuple[str, str]:
 
     want_xl = dmsh_chain.xlate_source_sha()
     spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_sha', repo / 'scripts/build_ipa_from_nsp.py')
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'Cannot load {repo / "scripts/build_ipa_from_nsp.py"}')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     want_nx = mod.nx_extract_source_sha(repo)

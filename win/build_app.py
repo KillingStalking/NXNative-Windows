@@ -9,6 +9,7 @@
 #   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d, opus, spirv-cross)
 import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
+from typing import NoReturn
 
 WIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(WIN))
@@ -26,7 +27,7 @@ from tool_inputs import ARM32_OUTPUT_EXTS
 
 
 def t(msg): print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
-def die(msg): t(f'FAIL: {msg}'); sys.exit(1)
+def die(msg) -> NoReturn: t(f'FAIL: {msg}'); sys.exit(1)
 
 
 def shim_env(env=None):
@@ -51,7 +52,7 @@ def build_host_msl(out_h):
     if not msl_srcs: die('no dm/gfx/msl/*.metal sources found')
     out_h = Path(out_h)
     out_h.parent.mkdir(parents=True, exist_ok=True)
-    ios_min = tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+    ios_min = str(tc.setting('ios_deployment', tc.IOS_DEPLOYMENT) or tc.IOS_DEPLOYMENT)
     r = subprocess.run([sys.executable, str(DM / 'gfx/tools/host_msl.py'), '--sdk', 'iphoneos', '--min', ios_min, str(out_h), *map(str, msl_srcs)],
                        capture_output=True, text=True, env=dict(shim_env(), NXW_HOST_MSL_CACHE=str(out_h.parent / 'cache')))
     if r.returncode:
@@ -286,7 +287,7 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None
         use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, ex_resolved)
         key_src = csig + '\0' + str(f) + '\0' + '\0'.join(flags)
         key = hashlib.sha256(key_src.encode()).hexdigest()[:12]
-        out_dir = shared_obj_dir if use_shared else obj_dir
+        out_dir = shared_obj_dir if (use_shared and shared_obj_dir is not None) else obj_dir
         o = out_dir / f'{f.stem}-{key}.o'
         objs.append(o)
         if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o, mtime_cache):
@@ -441,7 +442,7 @@ def make_icons(src, app):
             return True
     except OSError:
         cdir = None
-    try: from PIL import Image
+    try: from PIL import Image  # pyright: ignore[reportMissingImports]  # optional Pillow dependency
     except ImportError: t('no app icon: Pillow is not installed (pip install pillow); the home-screen icon stays blank'); return False
     try:
         im = Image.open(src).convert('RGB')
@@ -831,7 +832,7 @@ def main():
             t(f'pipeline archive for {gpus} (metal-tt, iOS {pso_osmin}; minutes when its inputs changed)')
             r = subprocess.run(
                 [sys.executable, str(DM / 'gfx/tools/pso_offline.py'), '--game', game, '--msl', str(msl_ios0 / msldir0),
-                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus, '--os-min', pso_osmin],
+                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus, '--os-min', str(pso_osmin)],
                 env=shim_env()
             )
             if r.returncode:
@@ -878,7 +879,7 @@ def main():
     if rt:
         rt.parent.mkdir(parents=True, exist_ok=True)
         rt_src = WIN / 'ios/compat_rt.c'
-        rt_sig = _clang_sig(clang, sdk) + '\0' + tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+        rt_sig = _clang_sig(clang, sdk) + '\0' + str(tc.setting('ios_deployment', tc.IOS_DEPLOYMENT) or tc.IOS_DEPLOYMENT)
         rt_stamp = rt.with_suffix('.sig')
         if not (rt.is_file() and rt.stat().st_mtime >= rt_src.stat().st_mtime and rt_stamp.is_file() and rt_stamp.read_text(encoding='utf-8').strip() == rt_sig):
             r = subprocess.run([str(clang), '-target', f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}',
@@ -927,7 +928,7 @@ def main():
             f'{P}/romfs.img', f'{P}/romfs.id', f'{P}/html', f'{P}/jit', f'{P}/romfs_programs', f'{P}/pso', f'{P}/mods']
     mod_overlays = mod_overlay_maps(env.get('DM_IOS_ROMFS_OVERLAY'))
     has_aoc = bool(aoc and aoc.is_dir() and any(aoc.iterdir()))
-    if has_aoc: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
+    if has_aoc and aoc is not None: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
 
     maps = []
     if programs:

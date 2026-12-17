@@ -45,7 +45,7 @@ def blocks(lua):
             out['VERSION'] = {t: {False: n, True: es} for t, n, es in re.findall(r'(\w+)\s*=\s*\{\s*\[false\]\s*=\s*"([^"]*)"\s*,\s*\[true\]\s*=\s*"([^"]*)"', body)}
             continue
         while True:   # the table's entries one by one: its long strings may hold lines starting with "}"
-            ws = re.compile(r'(?:\s|,|--[^\n]*)*').match(lua, pos); pos = ws.end()
+            ws = re.compile(r'(?:\s|,|--[^\n]*)*').match(lua, pos); assert ws is not None; pos = ws.end()
             if lua.startswith('}', pos): break
             e = LONG.match(lua, pos)
             if not e: raise ValueError(f'unexpected Lua in table {name} at {lua[pos:pos + 40]!r}')

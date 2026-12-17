@@ -9,16 +9,17 @@
 # It also makes ctypes.CDLL(None) (macOS's "the process itself", used to look up clonefile) return an empty library instead of raising, so the
 # modules that probe for APFS clones import and fall back to plain copies.
 import os, sys
+from typing import Any
 # On Linux the driver sets NXW_LINUX: the same mappings hold there (no xcrun, no Xcode, a Mach-O translator apphost), with the Metal tools run under Wine (toolchain.cmd)
 if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_SHIM_OFF'):
     import ctypes, shutil, subprocess, types
     from pathlib import Path
     if os.name == 'nt' and 'fcntl' not in sys.modules:
         _fcntl = types.ModuleType('fcntl')
-        _fcntl.LOCK_SH, _fcntl.LOCK_EX, _fcntl.LOCK_NB, _fcntl.LOCK_UN = 1, 2, 4, 8
+        _fcntl.LOCK_SH, _fcntl.LOCK_EX, _fcntl.LOCK_NB, _fcntl.LOCK_UN = 1, 2, 4, 8  # pyright: ignore[reportAttributeAccessIssue]  # synthetic fcntl shim on Windows
         def _flock(fd, op):
             pass   # single-build local PC: cooperative flock no-op on Windows (msvcrt has no shared lock)
-        _fcntl.flock = _flock
+        _fcntl.flock = _flock  # pyright: ignore[reportAttributeAccessIssue]  # synthetic fcntl shim on Windows
         sys.modules['fcntl'] = _fcntl
 
     # POSIX os.kill(pid, 0) checks whether pid is alive; on Windows signal 0 is CTRL_C_EVENT, which sends Ctrl-C!
@@ -27,7 +28,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         def _win_kill(pid, sig):
             if sig == 0:
                 if pid <= 0: raise ProcessLookupError(f'no such process {pid}')
-                k32 = ctypes.windll.kernel32
+                k32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only ctypes.windll (stdlib stub bound on Darwin)
                 h = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
                 if not h: raise ProcessLookupError(f'no such process {pid}')
                 try:
@@ -44,7 +45,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     # Use Win32 ReadFile with OVERLAPPED offset (1 syscall, kernel-synchronized, no Python lock or 3x lseek).
     if os.name == 'nt' and not hasattr(os, 'pread'):
         import msvcrt as _msvcrt, threading as _threading
-        _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        _k32 = ctypes.WinDLL('kernel32', use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only ctypes.WinDLL (stdlib stub bound on Darwin)
         class _OVERLAPPED(ctypes.Structure):
             _fields_ = [('Internal', ctypes.c_size_t), ('InternalHigh', ctypes.c_size_t),
                         ('Offset', ctypes.c_uint32), ('OffsetHigh', ctypes.c_uint32), ('hEvent', ctypes.c_void_p)]
@@ -62,7 +63,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                 return lk
         def _win_pread(fd, count, offset):
             if count <= 0: return b''
-            h = _msvcrt.get_osfhandle(fd)
+            h = _msvcrt.get_osfhandle(fd)  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only msvcrt.get_osfhandle (stdlib stub bound on Darwin)
             buf = (ctypes.c_char * count)()
             got = 0
             ov = _OVERLAPPED()
@@ -75,7 +76,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                 chunk = min(count - got, 0x7FFFFFFF)
                 ok = _ReadFile(h, ctypes.byref(buf, got), chunk, ctypes.byref(nread), ctypes.byref(ov))
                 if not ok:
-                    err = ctypes.get_last_error()
+                    err = ctypes.get_last_error()  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only ctypes.get_last_error (stdlib stub bound on Darwin)
                     if err == 38: break   # ERROR_HANDLE_EOF
                     # Fallback to lseek+read on unexpected error
                     with _fd_lock(fd):
@@ -109,7 +110,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         _orig_os_open = os.open
         _o_text = getattr(os, 'O_TEXT', 0)
         def _win_os_open(path, flags, *a, **k):
-            if not (flags & _o_text): flags |= os.O_BINARY
+            if not (flags & _o_text): flags |= os.O_BINARY  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only os.O_BINARY (stdlib stub bound on Darwin)
             return _orig_os_open(path, flags, *a, **k)
         os.open = _win_os_open
     _WIN = Path(__file__).resolve().parent.parent
@@ -146,7 +147,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     class _CCCrypt:
         """CommonCrypto's CCCrypt (dm/tools/aes.py decrypts Unreal paks and archives with AES-128/192/256 ECB/CBC through it) on Windows CNG (bcrypt.dll) or Linux OpenSSL (libcrypto)."""
         restype = argtypes = None
-        _libcrypto = None
+        _libcrypto: Any = None
 
         @classmethod
         def _load_libcrypto(cls):
@@ -182,14 +183,14 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
             if hasattr(moved, '_obj'): moved._obj.value = n
             else: moved.value = n
 
-        _bc = None
-        _bc_tls = None
+        _bc: Any = None
+        _bc_tls: Any = None
 
         @classmethod
         def _get_bcrypt(cls):
             if cls._bc is None:
                 import threading as _th
-                bc = ctypes.WinDLL('bcrypt')
+                bc = ctypes.WinDLL('bcrypt')  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only ctypes.WinDLL (stdlib stub bound on Darwin)
                 vp, ul, wp = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p
                 bc.BCryptOpenAlgorithmProvider.argtypes = [ctypes.POINTER(vp), wp, wp, ul]
                 bc.BCryptOpenAlgorithmProvider.restype = ctypes.c_long
@@ -269,7 +270,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
 
         def _py_crypto(self, op, options, k, iv, src, out, outlen, moved):
             try:
-                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # pyright: ignore[reportMissingImports]  # optional fallback dependency
             except ImportError:
                 return -4305
             mode = modes.ECB() if options == 2 else modes.CBC(bytes(iv)[:16] if iv is not None else b'\0' * 16)
@@ -382,18 +383,18 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         def _spec_from_file_location(name, location=None, *a, **k):
             spec = _sffl(name, location, *a, **k)
             loc = os.fspath(location).replace(chr(92), '/') if location else ''
-            if spec and name.startswith('patches_') and loc.endswith(('dm/tools/sdk_patches.py', '/patches.py')):
+            if spec and spec.loader and name.startswith('patches_') and loc.endswith(('dm/tools/sdk_patches.py', '/patches.py')):
                 load = spec.loader.exec_module
-                def exec_module(m):
-                    load(m)
-                    if not hasattr(m, 'CUTS'): m.CUTS = {}
+                def exec_module(module):
+                    load(module)
+                    if not hasattr(module, 'CUTS'): module.CUTS = {}
                     mods = _json('NXW_MOD_CUTS')
                     if loc.endswith('dm/tools/sdk_patches.py'):
-                        for bid, cuts in _json('NXW_AUTO_SDK_CUTS').items(): m.CUTS.setdefault(bid, [tuple(c) for c in cuts])
-                        for bid, cuts in mods.get('new', {}).items(): m.CUTS.setdefault(bid, [tuple(c) for c in cuts])
+                        for bid, cuts in _json('NXW_AUTO_SDK_CUTS').items(): module.CUTS.setdefault(bid, [tuple(c) for c in cuts])
+                        for bid, cuts in mods.get('new', {}).items(): module.CUTS.setdefault(bid, [tuple(c) for c in cuts])
                     for bid, cuts in mods.get('extend', {}).items():
-                        if bid in m.CUTS: m.CUTS[bid] = list(m.CUTS[bid]) + [tuple(c) for c in cuts]
-                spec.loader.exec_module = exec_module
+                        if bid in module.CUTS: module.CUTS[bid] = list(module.CUTS[bid]) + [tuple(c) for c in cuts]
+                spec.loader.exec_module = exec_module  # pyright: ignore[reportAttributeAccessIssue]  # runtime patch hook on importlib loader
             return spec
         importlib.util.spec_from_file_location = _spec_from_file_location
 

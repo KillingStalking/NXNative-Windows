@@ -214,17 +214,19 @@ def check_detailed(root=None):
     """Check for updates and return an UpdateInfo with release asset URLs and self-update eligibility."""
     base = Path(root).resolve() if root is not None else ROOT.resolve()
     local = installed(base)
-    if version(local):
+    local_v = version(local)
+    if local_v is not None:
         releases = [
             r for r in fetch('releases?per_page=100')
             if isinstance(r, dict)
             and not r.get('draft')
             and not r.get('prerelease')
-            and version(r.get('tag_name', ''))
+            and version(r.get('tag_name', '')) is not None
         ]
-        latest_rel = max(releases, key=lambda r: version(r['tag_name']), default=None)
+        latest_rel = max(releases, key=lambda r: version(r['tag_name']) or (), default=None)
         latest = latest_rel['tag_name'] if latest_rel else local
-        if latest_rel and version(latest) > version(local):
+        latest_v = version(latest)
+        if latest_rel and latest_v is not None and latest_v > local_v:
             zip_name, zip_url, zip_size, sha_name, sha_url = _release_assets(latest_rel, latest)
             can_replace, reason = can_replace_in_place(base)
             if can_replace and (not zip_url or not sha_url):

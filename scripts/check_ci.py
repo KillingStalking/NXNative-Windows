@@ -54,6 +54,7 @@ VALID_JOBS = ('docs', *ALL_JOBS)
 
 LINT_PY_PATTERNS = (
     '*.py',
+    '*.pyw',
     'pyproject.toml',
     '.github/requirements/lint.txt',
     '.github/workflows/lint-python.yml',

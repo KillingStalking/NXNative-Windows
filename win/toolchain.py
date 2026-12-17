@@ -136,10 +136,10 @@ def setting(key, default=None):
 if not WINDOWS:
     os.environ.setdefault('WINEDEBUG', '-all')   # Wine's own fixme / err lines would fill the shader build's logs
     try:
-        _wp = setting('wineprefix')
+        _wineprefix = setting('wineprefix')
     except ToolchainConfigError:
-        _wp = None
-    if _wp: os.environ.setdefault('WINEPREFIX', os.path.expanduser(_wp))   # a prefix of its own keeps the Metal compiler's module cache apart
+        _wineprefix = None
+    if _wineprefix: os.environ.setdefault('WINEPREFIX', os.path.expanduser(str(_wineprefix)))   # a prefix of its own keeps the Metal compiler's module cache apart
 
 
 def wine():
