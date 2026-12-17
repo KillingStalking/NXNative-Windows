@@ -157,6 +157,30 @@ class JobSelection(unittest.TestCase):
     def test_gui_only_change_runs_gui_only(self):
         self.assertEqual(check_ci.select_jobs(['gui/build_app.sh', 'gui/Sources/App.swift']), ['gui'])
 
+    def test_win_changes_select_win_tests_only(self):
+        self.assertIn('win-tests', check_ci.ALL_JOBS)
+        self.assertIn('win-tests', check_ci.VALID_JOBS)
+        for path in (
+            'win/build_ipa_windows.py',
+            'win/gui.pyw',
+            'win/tests/test_win.py',
+            '.github/workflows/win-tests.yml',
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(check_ci.select_jobs([path]), ['win-tests'])
+                self.assertEqual(check_ci.select_tool_tests([path]).mode, 'none')
+                self.assertEqual(check_ci.select_tool_tests([path], full=True).mode, 'none')
+                self.assertFalse(check_ci.is_tool_tests_path(path))
+
+        self.assertEqual(
+            check_ci.select_jobs(['win/build_ipa_windows.py', 'scripts/check_ci.py']),
+            ['lint-python', 'tool-tests', 'win-tests'],
+        )
+        self.assertEqual(
+            check_ci.select_jobs(['win/gui.pyw', 'AGENTS.md']),
+            ['docs', 'win-tests'],
+        )
+
     def test_game_profile_selection(self):
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/game.tsv']), ['tool-tests', 'build'])
         self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/game.tsv']), ['tool-tests'])
@@ -263,6 +287,20 @@ class WorkflowParsing(unittest.TestCase):
         self.assertTrue(set(cpu_gfx).issubset(set(all_targets)))
 
     def test_job_steps_match_ci_expectations(self):
+        win_steps = check_ci.build_job_steps(
+            'win-tests',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+        )
+        self.assertEqual(len(win_steps), 1)
+        self.assertEqual(win_steps[0].cmd, ['/venv/bin/python3', '-m', 'unittest', 'discover', '-s', 'win/tests', '-v'])
+
         steps = check_ci.build_job_steps(
             'gui',
             game=check_ci.DEFAULT_GAME,
