@@ -66,6 +66,77 @@ def title_id(files):
     return next((m.group(1).upper() for f in files if (m := re.search(r'\[([0-9A-Fa-f]{16})\]', Path(f).name))), None)
 
 
+def format_prebuild_mods_status(mods_enabled, explicit_path, active_dir, info=None):
+    """Format pre-build mod status text and foreground color in plain language."""
+    if not mods_enabled:
+        return 'Mods are disabled for this build.', MUTED
+    if explicit_path and not active_dir:
+        return f'Caution: mods folder not found: {explicit_path}', WARN
+    if not active_dir:
+        return 'Mods: none detected (auto-detects a mods/ folder beside your game files)', FAINT
+    if info is None:
+        return f'Mods folder: {active_dir}', MUTED
+    pfs = info.get('patches') or []
+    rds = info.get('romfs') or []
+    names = info.get('names') or []
+    issues = info.get('issues') or []
+    if issues:
+        counts = []
+        if pfs: counts.append(f'{len(pfs)} code patch(es)')
+        if rds: counts.append(f'{len(rds)} RomFS folder(s)')
+        found_str = f' ({", ".join(counts)})' if counts else ''
+        lines = [f'Caution: {len(issues)} mod issue(s) found in {active_dir}{found_str}']
+        for it in issues[:2]:
+            lines.append(f'  • {it["file"]}: {it["message"]}')
+        if len(issues) > 2:
+            lines.append(f'  • +{len(issues) - 2} more issue(s)')
+        return '\n'.join(lines), WARN
+    if pfs:
+        summary = f'{len(pfs)} code patch(es), {len(rds)} RomFS folder(s)' if rds else f'{len(pfs)} code patch(es)'
+        return f'Mods found in {active_dir}: {", ".join(names)} ({summary}) — build IDs will be verified during build', TEXT
+    if rds:
+        return f'RomFS mods found in {active_dir}: {", ".join(names)} ({len(rds)} RomFS folder(s))', TEXT
+    return f'Mods folder {active_dir} contains no .ips (in exefs/), .pchtxt, or romfs/ mods yet', MUTED
+
+
+def format_postbuild_mods_summary(report):
+    """Format a concise post-build mod summary block for the Ready result card, or None if no mods were used."""
+    if not isinstance(report, dict):
+        return None
+    items = report.get('items') or []
+    romfs_dirs = int(report.get('romfs_dirs') or 0)
+    if not items and not romfs_dirs:
+        return None
+    applied_files = int(report.get('applied_files') or 0)
+    skipped_files = int(report.get('skipped_files') or 0)
+    partial_files = int(report.get('partial_files') or 0)
+    applied_patches = int(report.get('applied_patches') or 0)
+    skipped_patches = int(report.get('skipped_patches') or 0)
+    issue_items = [it for it in items if it.get('status') in ('skipped', 'partial') or it.get('reasons')]
+    if issue_items or skipped_files or partial_files or skipped_patches:
+        n_issue = len(issue_items) or (skipped_files + partial_files)
+        parts = [f'{applied_patches} code patch(es) applied' + (f' ({applied_files} file(s))' if applied_files else '')]
+        parts.append(f'{n_issue} mod file(s) skipped' if not partial_files else f'{n_issue} mod file(s) skipped/partial')
+        if romfs_dirs:
+            parts.append(f'{romfs_dirs} RomFS folder(s)')
+        lines = ['Mods: ' + '  ·  '.join(parts)]
+        for it in issue_items[:3]:
+            reasons = it.get('reasons') or []
+            r_text = '; '.join(r.get('message') or r.get('code') or 'skipped' for r in reasons[:2]) or 'skipped'
+            lines.append(f'  • {it.get("file", "mod")}: {r_text}')
+        if len(issue_items) > 3:
+            lines.append(f'  • +{len(issue_items) - 3} more — open Show details for the full log')
+        return '\n'.join(lines), WARN
+    parts = []
+    if applied_files or applied_patches:
+        parts.append(f'{applied_patches} code patch(es) applied ({applied_files} file(s))')
+    if romfs_dirs:
+        parts.append(f'{romfs_dirs} RomFS folder(s)')
+    if not parts:
+        return None
+    return 'Mods applied: ' + '  ·  '.join(parts), OK
+
+
 def dark_title_bar(win):
     """Windows 11: a dark caption on the window's black, with a pink border (DWM attributes); ignored elsewhere"""
     if os.name != 'nt': return
@@ -929,6 +1000,7 @@ class App(tk.Tk):
         self.active_stage, self.build_folder = '', ''
         self.err_logs_dir, self._last_failure = None, None
         self.out_romfs, self.out_romfs_size, self.build_split, self.build_iml = None, None, None, None
+        self.mod_report = None
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         if self.files and (game := self.library.games.get(library.key(self.files))):
             self._apply_options(game['options'])
@@ -1125,8 +1197,10 @@ class App(tk.Tk):
         tk.Label(rt, text='Your IPA is ready', bg=RES_BG, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
         self.res_path = tk.Label(rt, text='', bg=RES_BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
         self.res_hint = tk.Label(rt, text='', bg=RES_BG, fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x', pady=(4, 0))
+        self.res_mods = tk.Label(rt, text='', bg=RES_BG, fg=WARN, font=(FONT, 9), anchor='w', justify='left', wraplength=480)
         bind_wrap(rt, self.res_path)
         bind_wrap(rt, self.res_hint)
+        bind_wrap(rt, self.res_mods)
 
         # capture IPA result (runtime-compiled shaders)
         self.cap_card = Surface(wrap, fill=CAP_BG, outline=PINK)
@@ -1304,6 +1378,7 @@ class App(tk.Tk):
         self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
         bind_wrap(parent, self.mods_lbl)
+        self.mods_var.trace_add('write', lambda *_args: self._update_mods_summary())
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
             ck = tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, disabledforeground=DISABLED_FG, selectcolor=FIELD,
@@ -1447,19 +1522,20 @@ class App(tk.Tk):
 
     def _update_mods_summary(self):
         if not hasattr(self, 'mods_lbl'): return
-        if not self.mods_enabled_var.get():
-            self.mods_lbl.configure(text='Mods are disabled for this build.', fg=MUTED)
-            return
+        enabled = bool(self.mods_enabled_var.get())
+        explicit = self.mods_var.get().strip()
         md = self._active_mods_dir()
-        if not md:
-            self.mods_lbl.configure(text='Mods: none detected (auto-detects a mods/ folder beside your game files)', fg=FAINT)
-            return
-        try:
-            import mods as mods_mod
-            discovered = mods_mod.discover(md)
-            if not discovered:
-                self.mods_lbl.configure(text=f'Mods folder {md} contains no .ips / .pchtxt / romfs mods yet', fg=MUTED)
-                return
+        info = None
+        discovered = None
+        if enabled and md:
+            try:
+                import mods as mods_mod
+                info = mods_mod.inspect(md)
+                if not info.get('issues'):
+                    discovered = mods_mod.discover(md)
+            except Exception:
+                info = None
+        if enabled and md and discovered:
             total = len(discovered)
             if self.mods_selected is None:
                 enabled_entries = discovered
@@ -1470,12 +1546,18 @@ class App(tk.Tk):
             p_cnt = sum(m['patch_count'] for m in enabled_entries)
             r_cnt = sum(len(m['romfs']) for m in enabled_entries)
             noun = 'mod' if total == 1 else 'mods'
-            self.mods_lbl.configure(
-                text=f'{enabled_count} of {total} {noun} enabled ({p_cnt} code patch(es), {r_cnt} RomFS folder(s)) in {md.name}',
-                fg=OK if enabled_count else MUTED,
-            )
-        except Exception:
-            self.mods_lbl.configure(text=f'Mods folder: {md}', fg=MUTED)
+            text = f'{enabled_count} of {total} {noun} enabled ({p_cnt} code patch(es), {r_cnt} RomFS folder(s)) in {md.name}'
+            if p_cnt:
+                text += ' — code patch build IDs verified during build'
+                color = MUTED
+            else:
+                color = OK if enabled_count else MUTED
+            self.mods_lbl.configure(text=text, fg=color)
+        else:
+            text, color = format_prebuild_mods_status(enabled, explicit, md, info)
+            self.mods_lbl.configure(text=text, fg=color)
+        if self.adv_open:
+            self.after_idle(self._fit_all)
 
     def _is_busy(self):
         return bool(self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning)
@@ -3697,7 +3779,7 @@ class App(tk.Tk):
         self._clear_log()
         self._write(f'Game input  {folder}\n', 'dim')
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
-        self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
+        self.out_ipa, self.cap_info, self.started, self.warn, self.mod_report = None, None, time.time(), [], None
         self.red_errors, self.generic_errors = [], []
         self.active_stage, self.build_folder = '', str(folder)
         self.err_logs_dir, self._last_failure = None, None
@@ -3953,6 +4035,8 @@ class App(tk.Tk):
             self._write(f'{"✓" if ok else "✗"}  {ev.get("name", "")}', 'ok' if ok else 'red')
             self._write(f'   {ev.get("elapsed", 0):.0f} s' + (f' · {ev["summary"]}' if ev.get('summary') else '') + '\n', 'dim')
             self.btn.set('running', frac=ev.get('k', 0) / self.n)
+        elif e == 'mods':
+            self.mod_report = ev
         elif e == 'say':
             msg = ev.get('msg', '')
             if self.current is not None and msg.startswith('work folder (') and '): ' in msg:
@@ -4018,6 +4102,13 @@ class App(tk.Tk):
                 self.res_romfs_btn.pack(anchor='e', pady=(6, 0))
             else:
                 self.res_romfs_btn.pack_forget()
+            mod_summary = format_postbuild_mods_summary(self.mod_report)
+            if mod_summary:
+                m_text, m_fg = mod_summary
+                self.res_mods.configure(text=m_text, fg=m_fg)
+                self.res_mods.pack(fill='x', pady=(6, 0))
+            else:
+                self.res_mods.pack_forget()
             self.result.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nIPA ready  →  {self.out_ipa}\n', 'ok')
             if self.out_romfs:

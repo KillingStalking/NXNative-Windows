@@ -150,15 +150,66 @@ def _parse_mods_selection(raw=None, log=print):
     return [str(x) for x in data]
 
 
+def _mods_event_payload(items, romfs_dirs=0):
+    """Build a structured JSON payload for the 'mods' progress event."""
+    applied_files = sum(1 for it in items if it.get('applied', 0) > 0)
+    skipped_files = sum(1 for it in items if it.get('status') == 'skipped')
+    partial_files = sum(1 for it in items if it.get('status') == 'partial')
+    applied_patches = sum(int(it.get('applied', 0)) for it in items)
+    skipped_patches = sum(int(it.get('skipped', 0)) for it in items)
+    return {
+        'applied_files': applied_files,
+        'skipped_files': skipped_files,
+        'partial_files': partial_files,
+        'applied_patches': applied_patches,
+        'skipped_patches': skipped_patches,
+        'romfs_dirs': int(romfs_dirs),
+        'items': items,
+    }
+
+
+def _emit_mods_event(up, summary):
+    if summary and hasattr(up, 'PROG') and hasattr(up.PROG, 'event'):
+        up.PROG.event('mods', **summary)
+
+
 def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_json, log=print, selected_mods=None):
-    """Convert .ips / .pchtxt mods into NXW_MOD_CUTS JSON ({extend, new}) without overriding registered profile cuts."""
-    if not mods_dir: return None
+    """Convert .ips / .pchtxt mods into NXW_MOD_CUTS JSON ({extend, new}) without overriding registered profile cuts.
+    Returns (out_json_or_None, mods_event_payload_or_None)."""
+    if not mods_dir: return None, None
     import mods as mods_mod
-    patch_fs, _ = mods_mod.find(mods_dir, selected=selected_mods)
-    if not patch_fs: return None
-    registered = _registered_cuts_from_files(existing_patch_files)
-    by_bid = mods_mod.cuts_for(patch_fs, exe_dir, mod_names, registered=registered, log=log)
-    if not by_bid: return None
+    if selected_mods is not None:
+        patch_fs, romfs_dirs = mods_mod.find(mods_dir, selected=selected_mods)
+        misplaced_ips = []
+    else:
+        info = mods_mod.inspect(mods_dir)
+        patch_fs = info['patches']
+        misplaced_ips = info['misplaced_ips']
+        romfs_dirs = info['romfs']
+    if not patch_fs and not misplaced_ips and not romfs_dirs:
+        return None, None
+    diagnostics = []
+    for mp in misplaced_ips:
+        label, mod_name = mods_mod._mod_label(mp, mods_dir)
+        log(f'[RED] mod {label}: .ips file must be placed inside an exefs/ subfolder; skipped')
+        diagnostics.append({
+            'file': label,
+            'mod': mod_name,
+            'status': 'skipped',
+            'applied': 0,
+            'skipped': 1,
+            'reasons': [{'code': 'misplaced_ips', 'message': 'place .ips files inside an exefs/ subfolder', 'count': 1}],
+        })
+    by_bid = {}
+    registered = {}
+    if patch_fs:
+        registered = _registered_cuts_from_files(existing_patch_files)
+        res = mods_mod.cuts_for(patch_fs, exe_dir, mod_names, registered=registered, log=log, mods_dir=mods_dir)
+        by_bid, cut_diags = res if isinstance(res, tuple) else (res, [])
+        diagnostics.extend(cut_diags)
+    summary = _mods_event_payload(diagnostics, romfs_dirs=len(romfs_dirs))
+    if not by_bid:
+        return None, summary
     payload = {'extend': {}, 'new': {}}
     for bid, cuts in by_bid.items():
         bucket = 'extend' if bid in registered else 'new'
@@ -166,7 +217,7 @@ def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_js
     out_json = Path(out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=1) + '\n', encoding='utf-8')
-    return out_json
+    return out_json, summary
 
 
 def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=None, mods_dir=None, selected_mods=None):
@@ -212,6 +263,29 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
         # AArch64 SDK and mod cuts are consumed by patch_nso.py only.
         if hasattr(up, 'pg') and not up.pg.aarch64(exe_dir / 'main.npdm'):
+            if mods_dir:
+                import mods as mods_mod
+                info = mods_mod.inspect(mods_dir)
+                diagnostics = []
+                for mp in info['misplaced_ips']:
+                    label, mod_name = mods_mod._mod_label(mp, mods_dir)
+                    up.say(f'[RED] mod {label}: .ips file is outside exefs/ and code mods are not supported for 32-bit (ARM32) games; skipped')
+                    diagnostics.append({
+                        'file': label, 'mod': mod_name, 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                        'reasons': [
+                            {'code': 'misplaced_ips', 'message': 'place .ips files inside an exefs/ subfolder', 'count': 1},
+                            {'code': 'arm32_unsupported', 'message': 'code mods are not supported for 32-bit (ARM32) games', 'count': 1},
+                        ],
+                    })
+                for pf in info['patches']:
+                    label, mod_name = mods_mod._mod_label(pf, mods_dir)
+                    up.say(f'[RED] mod {label}: code mods are not supported for 32-bit (ARM32) games; skipped')
+                    diagnostics.append({
+                        'file': label, 'mod': mod_name, 'status': 'skipped', 'applied': 0, 'skipped': 1,
+                        'reasons': [{'code': 'arm32_unsupported', 'message': 'code mods are not supported for 32-bit (ARM32) games', 'count': 1}],
+                    })
+                if diagnostics or info['romfs']:
+                    _emit_mods_event(up, _mods_event_payload(diagnostics, romfs_dirs=len(info['romfs'])))
             return orig_rewrite(py, repo, exe_dir, out, env, logs, g, provisional=provisional, romfs=romfs, dlc_roms=dlc_roms)
         env2 = dict(env)
         tmp_dir = Path(out).parent / 'tmp'
@@ -220,7 +294,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         prev_mod = os.environ.get('NXW_MOD_CUTS')
         prev_sdk = os.environ.get('NXW_AUTO_SDK_CUTS')
         try:
-            mod_json = _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_pf, tmp_dir / 'mod_cuts.json', log=up.say, selected_mods=selected_mods)
+            mod_json, mod_summary = _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_pf, tmp_dir / 'mod_cuts.json', log=up.say, selected_mods=selected_mods)
+            _emit_mods_event(up, mod_summary)
             if mod_json:
                 env2['NXW_MOD_CUTS'] = str(mod_json)
                 os.environ['NXW_MOD_CUTS'] = str(mod_json)
@@ -460,9 +535,17 @@ def main():
         selected_mods = _parse_mods_selection(log=up.say)
         if mods_dir:
             import mods as mods_mod
-            pfs, rds, mnames = mods_mod.summarize(mods_dir, selected=selected_mods)
+            if selected_mods is not None:
+                pfs, rds, mnames = mods_mod.summarize(mods_dir, selected=selected_mods)
+                misplaced = []
+            else:
+                info = mods_mod.inspect(mods_dir)
+                pfs, rds, mnames = info['patches'], info['romfs'], info['names']
+                misplaced = info['misplaced_ips']
             if pfs or rds:
                 up.say(f'mods: found {", ".join(mnames)} ({len(pfs)} code patch file(s), {len(rds)} RomFS folder(s)) in {mods_dir}')
+            elif misplaced:
+                up.say(f'mods: found {len(misplaced)} misplaced .ips file(s) outside exefs/ in {mods_dir}')
         install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir, selected_mods=selected_mods)
 
         sys.argv[0] = str(REPO / 'scripts/build_ipa_from_nsp.py')
