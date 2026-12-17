@@ -1016,6 +1016,8 @@ print('signatures ok')
             try:
                 found = biw._discover_mods_dir(['-k', 'prod.keys', str(nsp)])
                 self.assertEqual(found, (root / 'mods').resolve())
+                found_br = biw._discover_mods_dir(['--build-root', str(root / 'builds'), '-k', 'prod.keys', str(nsp)])
+                self.assertEqual(found_br, (root / 'mods').resolve())
             finally:
                 if prev is not None: os.environ['NXW_MODS_DIR'] = prev
 
@@ -1335,11 +1337,13 @@ class DoctorAndGui(unittest.TestCase):
             'D:/Games/Test', keys='D:/keys/prod.keys', out='D:/out.ipa', split=True, iml=False,
             app_name='My Game', lang='ja', bundle_id='org.me.game', show_fps=False,
             icon='D:/icon.png', mods_dir='D:/Games/Test/mods', pso_ios_min='26.0', clean_obj=True,
+            build_root='D:/NXBuilds', shader_files=True, aoc_dir='D:/DLC', program='1', package='v327680',
         )
         for tok in ('-k', 'D:/keys/prod.keys', '-o', 'D:/out.ipa', '--romfs', 'separate',
-                    '--no-entitlements', '--app-name', 'My Game', '-l', 'ja', '--bundle-id', 'org.me.game',
-                    '--no-show-fps', '--icon', 'D:/icon.png', '--mods', 'D:/Games/Test/mods',
-                    '--pso-ios-min', '26.0', '--clean-obj'):
+                    '--shader-files', '--no-entitlements', '--app-name', 'My Game', '-l', 'ja',
+                    '--bundle-id', 'org.me.game', '--no-show-fps', '--icon', 'D:/icon.png',
+                    '--mods', 'D:/Games/Test/mods', '--pso-ios-min', '26.0', '--build-root', 'D:/NXBuilds',
+                    '--aoc-dir', 'D:/DLC', '--program', '1', '-p', 'v327680', '--clean-obj'):
             self.assertIn(tok, cmd)
         cap = gui.parse_capture_ipa(
             '[RED] this game compiles shaders only at run time; capture them on your iPhone: '

@@ -41,11 +41,11 @@ def _discover_mods_dir(argv_rest):
         return p if p.is_dir() else None
     # Scan positional arguments (skipping known value-taking options)
     skip_next = False
-    value_opts = {'-k', '--keys', '--aoc-dir', '--title-id', '-p', '--package', '-o', '--out',
+    value_opts = {'-k', '--keys', '--aoc-dir', '--title-id', '--expect-title-id', '-p', '--package', '-o', '--out',
                   '--app-name', '--bundle-id', '--romfs', '--platform', '--icon', '--fallback-icon',
                   '--mac-sign', '--team-id', '--xcode-workspace', '-l', '--language', '--work-dir',
-                  '--env-file', '--gpu', '--glslc-play', '--nvn-runtime-python', '--program',
-                  '--profile-out', '--progress', '--acnh-speedfix', '--exefs-patches'}
+                  '--build-root', '--env-file', '--gpu', '--default-gpu', '--glslc-play', '--nvn-runtime-python',
+                  '--program', '--profile-out', '--progress', '--acnh-speedfix', '--exefs-patches', '--romfs-overlay'}
     pos = []
     for a in argv_rest:
         if skip_next: skip_next = False; continue

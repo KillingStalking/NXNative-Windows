@@ -2060,4 +2060,209 @@ class Builder(unittest.TestCase):
         self.assertFalse(app.iml)
         self.assertEqual(app.lang_var.get(), 'ja')
 
+    def test_dump_and_build_folder_detection_selection_staging_and_cache(self):
+        # Extracted dump folders (base/exefs, flat exefs/main.npdm, updates-only) and existing build folder
+        dump_base = self.root / 'Switch2Dump'
+        (dump_base / 'base/exefs').mkdir(parents=True)
+        dump_flat = self.root / 'FlatDump'
+        (dump_flat / 'exefs').mkdir(parents=True)
+        (dump_flat / 'exefs/main.npdm').write_bytes(b'META')
+        dump_upd = self.root / 'UpdateOnlyDump'
+        (dump_upd / 'updates/65536/exefs').mkdir(parents=True)
+        (dump_upd / 'updates/65536/exefs/main.npdm').write_bytes(b'META')
+        existing_build = self.root / '0100000000000000_build'
+        (existing_build / 'extract/v0/ExeFS').mkdir(parents=True)
+        (existing_build / 'extract/v0/ExeFS/main.npdm').write_bytes(b'META')
+
+        for folder in (dump_base, dump_flat, dump_upd):
+            self.assertTrue(library.is_dump_folder(folder), folder)
+            self.assertTrue(library.is_game_folder(folder), folder)
+            self.assertFalse(library.is_mods_folder(folder), folder)
+            self.assertFalse(library.requires_keys([str(folder)]), folder)
+        self.assertTrue(library.is_existing_build_folder(existing_build))
+        self.assertTrue(library.is_game_folder(existing_build))
+        self.assertFalse(library.is_mods_folder(existing_build))
+        self.assertFalse(library.requires_keys([str(existing_build)]))
+
+        # Switch mods folders must still be classified as mods, not game dumps
+        mods_named = self.root / 'mods'; mods_named.mkdir()
+        mods_romfs = self.root / 'my_romfs_mod'; (mods_romfs / 'romfs').mkdir(parents=True)
+        mods_ips = self.root / 'my_ips_mod'; (mods_ips / 'exefs').mkdir(parents=True); (mods_ips / 'exefs/a.ips').write_bytes(b'PATCHEOF')
+        mods_pchtxt = self.root / 'my_pchtxt'; mods_pchtxt.mkdir(); (mods_pchtxt / '1.0.0.pchtxt').write_text('@enabled\n')
+        for mf in (mods_named, mods_romfs, mods_ips, mods_pchtxt):
+            self.assertFalse(library.is_game_folder(mf), mf)
+            self.assertTrue(library.is_mods_folder(mf), mf)
+
+        # Selection, option persistence, direct stage_folder passthrough, and legacy library.json compatibility
+        builds_root = self.root / 'ExternalBuilds'; builds_root.mkdir()
+        prefs = dict(build_root=str(builds_root), work_dir='', shader_files=True, aoc_dir='', program='0', package='v65536')
+        game = self.lib.remember(library.selection([existing_build], prefs))
+        self.assertEqual(game['title_id'], '0100000000000000')
+        self.assertEqual(game['options']['build_root'], str(builds_root))
+        self.assertTrue(game['options']['shader_files'])
+        self.assertEqual(game['options']['program'], '0')
+        self.assertEqual(game['options']['package'], 'v65536')
+        self.assertEqual(library.stage_folder([dump_base]), (dump_base.resolve(), None))
+        self.assertEqual(library.stage_folder([existing_build]), (existing_build.resolve(), None))
+
+        # Cache discovery inside custom Builds Folder and Work Dir
+        game_br = library.selection([self.base], {'build_root': str(builds_root)})
+        game_br['build'] = str(builds_root / (game_br['title_id'] + '_build'))
+        db_br = Path(game_br['build']) / 'shader/cache/cas-112233445566.db'
+        db_br.parent.mkdir(parents=True)
+        db_br.touch()
+        found_br = [p for _, files in library.cache_groups([game_br], self.root) for p in files]
+        self.assertIn(db_br, found_br)
+
+        custom_wd = self.root / 'CustomWorkDir'
+        game_wd = library.selection([self.base], {'work_dir': str(custom_wd)})
+        game_wd['build'] = str(custom_wd)
+        db_wd = custom_wd / 'shader/cache/cas-aabbccddeeff.db'
+        db_wd.parent.mkdir(parents=True)
+        db_wd.touch()
+        found_wd = [p for _, files in library.cache_groups([game_wd], self.root) for p in files]
+        self.assertIn(db_wd, found_wd)
+
+        # Legacy library.json entry missing new keys loads cleanly
+        legacy_path = self.root / 'legacy_library.json'
+        legacy_data = {
+            'games': {'abc': {'id': 'abc', 'files': [str(self.base)], 'title_id': '0100000000000000',
+                              'name': 'Legacy', 'version': '', 'options': {'split': False, 'lang': 'Auto'}}},
+            'queue': [], 'history': [],
+        }
+        library.save(legacy_path, legacy_data)
+        legacy_lib = library.Library(legacy_path)
+        self.assertIn('abc', legacy_lib.games)
+
+    def test_gui_build_cli_args_and_launch_validation(self):
+        spec = importlib.util.spec_from_loader('gui_cli_test', SourceFileLoader('gui_cli_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+
+        # --build-root emitted when work_dir is empty; --work-dir overrides --build-root
+        cmd1 = gui.build_cli_args(
+            self.root / 'Dump', keys=self.root / 'prod.keys', needs_keys=False,
+            split=True, shader_files=True, build_root='D:/NXBuilds',
+            aoc_dir='D:/DLC', program=0, package='v65536',
+        )
+        self.assertNotIn('-k', cmd1)
+        self.assertIn('--build-root', cmd1)
+        self.assertEqual(cmd1[cmd1.index('--build-root') + 1], 'D:/NXBuilds')
+        self.assertNotIn('--work-dir', cmd1)
+        self.assertIn('--shader-files', cmd1)
+        self.assertIn('--aoc-dir', cmd1)
+        self.assertEqual(cmd1[cmd1.index('--aoc-dir') + 1], 'D:/DLC')
+        self.assertIn('--program', cmd1)
+        self.assertEqual(cmd1[cmd1.index('--program') + 1], '0')
+        self.assertIn('-p', cmd1)
+        self.assertEqual(cmd1[cmd1.index('-p') + 1], 'v65536')
+
+        cmd2 = gui.build_cli_args(
+            self.root / 'Game', build_root='D:/NXBuilds', work_dir='E:/Work/Custom',
+        )
+        self.assertIn('--work-dir', cmd2)
+        self.assertEqual(cmd2[cmd2.index('--work-dir') + 1], 'E:/Work/Custom')
+        self.assertNotIn('--build-root', cmd2)
+
+        # Validation guards
+        missing = self.root / 'DisconnectedDrive'
+        self.assertIsNotNone(gui.validate_launch_options(build_root=str(missing)))
+        self.assertIsNotNone(gui.validate_launch_options(work_dir=str(missing / 'sub')))
+        file_as_wd = self.root / 'not_a_dir.txt'; file_as_wd.write_text('x')
+        self.assertIsNotNone(gui.validate_launch_options(work_dir=str(file_as_wd)))
+        dlc_dir = self.root / 'dlc'; dlc_dir.mkdir()
+        self.assertIsNotNone(gui.validate_launch_options(is_nup=False, aoc_dir=str(dlc_dir)))
+        self.assertIsNone(gui.validate_launch_options(is_nup=True, aoc_dir=str(dlc_dir)))
+        self.assertIsNotNone(gui.validate_launch_options(is_nup=True, aoc_dir=str(missing)))
+        self.assertIsNotNone(gui.validate_launch_options(program='-1'))
+        self.assertIsNotNone(gui.validate_launch_options(program='abc'))
+        self.assertIsNone(gui.validate_launch_options(build_root=str(self.root), work_dir='', program='0'))
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_folder_picker_drop_and_disconnected_drive_guard(self):
+        gui, app = self._make_gui_app()
+        dump = self.root / 'GameDump'
+        (dump / 'base/exefs').mkdir(parents=True)
+        existing_build = self.root / '010015100B514000_build'
+        (existing_build / 'extract/v0/ExeFS').mkdir(parents=True)
+        mods_dir = self.root / 'my_mod'
+        (mods_dir / 'romfs').mkdir(parents=True)
+        builds_root = self.root / 'BuildsRoot'
+        builds_root.mkdir()
+
+        # 1. Choose folder accepts extracted dump without warning and enables Build IPA without prod.keys
+        with mock.patch.object(gui.filedialog, 'askdirectory', return_value=str(dump)), \
+             mock.patch.object(gui.messagebox, 'showwarning') as warn:
+            app._add_folder()
+            warn.assert_not_called()
+        self.assertEqual(app.files, [str(dump)])
+        self.assertEqual(app.btn.state, 'ready')
+
+        # 2. Drag-and-drop distinguishes existing build folder vs Switch mods folder
+        app._on_drop([str(existing_build), str(mods_dir)])
+        self.assertEqual(app.files, [str(existing_build)])
+        self.assertEqual(app.mods_var.get(), str(mods_dir))
+        self.assertEqual(app.btn.state, 'ready')
+
+        # 3. Missing / disconnected Builds Folder blocks launch with warning and never spawns Popen
+        app.build_root_var.set(str(self.root / 'UnpluggedDrive'))
+        with mock.patch.object(gui.messagebox, 'showwarning') as warn, \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            self.assertIsNone(app._start())
+            warn.assert_called_once()
+            self.assertIn('Builds Folder', warn.call_args[0][1])
+            popen_mock.assert_not_called()
+
+        # 4. Invalid --program and non-NUP --aoc-dir block launch before spawning Popen
+        app.build_root_var.set(str(builds_root))
+        app.program_var.set('-2')
+        with mock.patch.object(gui.messagebox, 'showwarning') as warn, \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            self.assertIsNone(app._start())
+            warn.assert_called_once()
+            popen_mock.assert_not_called()
+
+        app.program_var.set('')
+        dlc_dir = self.root / 'dlc'; dlc_dir.mkdir()
+        app.aoc_dir_var.set(str(dlc_dir))
+        with mock.patch.object(gui.messagebox, 'showwarning') as warn, \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            self.assertIsNone(app._start())
+            warn.assert_called_once()
+            self.assertIn('--aoc-dir', warn.call_args[0][1])
+            popen_mock.assert_not_called()
+
+        # 5. Valid dump folder build passes folder directly with --build-root, --shader-files, -p and no -k
+        app.aoc_dir_var.set('')
+        app.shader_files_var.set(True)
+        app.package_var.set('v0')
+        popen_cmds = []
+        def fake_popen(cmd, **kwargs):
+            popen_cmds.append(cmd)
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: out.ipa'))]
+            proc.wait.return_value = 0
+            return proc
+        with mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen):
+            self.assertTrue(app._start())
+            deadline = time.monotonic() + 5
+            while not app.library.history and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+        self.assertEqual(len(popen_cmds), 1)
+        cmd = popen_cmds[0]
+        self.assertIn(str(existing_build), cmd)
+        self.assertNotIn('-k', cmd)
+        self.assertIn('--build-root', cmd)
+        self.assertEqual(cmd[cmd.index('--build-root') + 1], str(builds_root))
+        self.assertIn('--shader-files', cmd)
+        self.assertIn('-p', cmd)
+        self.assertEqual(cmd[cmd.index('-p') + 1], 'v0')
+
+        # 6. Settings persist across restart
+        saved = json.loads((self.root / 'settings.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['build_root'], str(builds_root))
+        self.assertTrue(saved['shader_files'])
+        self.assertEqual(saved['package'], 'v0')
+
 
