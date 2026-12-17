@@ -151,10 +151,16 @@ class HostSources(unittest.TestCase):
             flags = build_app.py(script, '--tag', 'p1', root, asm, 'main')
             text = asm.read_text(encoding='utf-8')
             self.assertEqual(flags, '-Wl,-segprot,__DMp1mainW,rw,rw')
-            for section, ext in (('__TEXT,__dmp1maintr', 'tr.bin'), ('__DMp1mainW,__img', 'bin'), ('__DATA,__dmp1mainix', 'tr.idx')):
+            for section, ext, align in (
+                ('__TEXT,__dmp1maintr', 'tr.bin', '.p2align 14'),
+                ('__DMp1mainW,__img', 'bin', '.p2align 14'),
+                ('__DATA,__dmp1mainix', 'tr.idx', '.p2align 3'),
+            ):
                 part = text.split('.section ' + section)[1].split('.section')[0]
                 self.assertIn(f'main.{ext}"', part)
-                self.assertIn('.p2align 14', part)
+                self.assertIn(align, part)
+                if ext == 'tr.idx':
+                    self.assertNotIn('.space', part)
             fixups.write_text('# TEXT_END 4000\n# PATCH_OFF c000\n# KEY_PAGE_OFF 8000\n# KEY_PAGE_SIZE 4000\n', encoding='utf-8')
             (root / 'main.patched.bin').write_bytes(bytes(0x10000))
             build_app.py(script, root, asm, 'main')
