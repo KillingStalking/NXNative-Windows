@@ -163,6 +163,83 @@ def focus_style(bg=BG, thickness=FOCUS_THICKNESS):
     return dict(highlightthickness=thickness, highlightbackground=bg, highlightcolor=FOCUS_COLOR)
 
 
+def scroll_into_view_fraction(widget_top, widget_bottom, content_height, view_top_frac, view_bottom_frac, pad=16):
+    """Return a Canvas.yview_moveto fraction to bring [widget_top, widget_bottom] into view, or None if already visible."""
+    if content_height <= 0 or (view_top_frac <= 0.0 and view_bottom_frac >= 1.0):
+        return None
+    view_top = view_top_frac * content_height
+    view_bottom = view_bottom_frac * content_height
+    view_height = view_bottom - view_top
+    if view_height <= 0 or content_height <= view_height:
+        return None
+    max_top = max(0.0, content_height - view_height)
+    if widget_top - pad < view_top:
+        target_top = max(0.0, widget_top - pad)
+    elif widget_bottom + pad > view_bottom:
+        target_top = min(widget_top - pad, widget_bottom + pad - view_height)
+        target_top = max(0.0, min(max_top, target_top))
+    else:
+        return None
+    if abs(target_top - view_top) < 1e-6:
+        return None
+    return max(0.0, min(1.0, target_top / content_height))
+
+
+class AccessibleDialog(tk.Toplevel):
+    """Transient secondary dialog with Escape dismissal, initial focus, and opener focus restoration."""
+    def __init__(self, master, title='', geometry=None, minsize=None, bg=BG, on_close=None):
+        opener = None
+        try:
+            opener = master.focus_get()
+        except (KeyError, tk.TclError):
+            opener = None
+        super().__init__(master)
+        self._opener = opener
+        self._on_close_cb = on_close
+        self._closed = False
+        self.transient(master)
+        if title:
+            self.title(title)
+        if bg is not None:
+            self.configure(bg=bg)
+        if geometry:
+            self.geometry(geometry)
+        if minsize:
+            self.minsize(*minsize)
+        dark_title_bar(self)
+        self.bind('<Escape>', self.close)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+
+    def set_initial_focus(self, widget):
+        def _focus():
+            if not self._closed and self.winfo_exists() and widget is not None and widget.winfo_exists():
+                try:
+                    widget.focus_set()
+                except tk.TclError:
+                    pass
+        self.after_idle(_focus)
+
+    def close(self, event=None):
+        if self._closed:
+            return 'break'
+        self._closed = True
+        if self._on_close_cb is not None:
+            try:
+                self._on_close_cb()
+            except Exception:
+                pass
+        if self.winfo_exists():
+            self.destroy()
+        opener = self._opener
+        if opener is not None:
+            try:
+                if opener.winfo_exists():
+                    opener.focus_set()
+            except tk.TclError:
+                pass
+        return 'break'
+
+
 def rounded(c, x1, y1, x2, y2, r, **kw):
     r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
@@ -427,6 +504,9 @@ class App(tk.Tk):
         self._canvas.bind('<Configure>', _on_canvas_cfg)
         inner.bind('<Configure>', lambda e: self._sync_scroll())
         self.bind_all('<MouseWheel>', _on_wheel)
+        self.bind('<FocusIn>', self._on_focus_in, add='+')
+        for key in ('<Prior>', '<Next>', '<Up>', '<Down>'):
+            self.bind(key, self._on_key_scroll)
 
         hdr = tk.Frame(wrap, bg=BG); hdr.pack(fill='x', pady=(0, 18))
         logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
@@ -447,9 +527,11 @@ class App(tk.Tk):
         self.queue_link = Link(nav, 'Queue', lambda: self._browse('Queue'), bg=BG, size=10)
         self.queue_link.pack(side='left', padx=16)
         Link(nav, 'History', lambda: self._browse('History'), bg=BG, size=10).pack(side='left')
-        Link(nav, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='right')
-        self.update_link = Link(nav, 'Updates', self._updates, bg=BG, color=MUTED)
-        self.update_link.pack(side='right', padx=16)
+        nav_right = tk.Frame(nav, bg=BG)
+        nav_right.pack(side='right')
+        self.update_link = Link(nav_right, 'Updates', self._updates, bg=BG, color=MUTED)
+        self.update_link.pack(side='left', padx=(0, 16))
+        Link(nav_right, 'Cache', self._cache, bg=BG, color=MUTED).pack(side='left')
         self.live = tk.Label(wrap, text='', bg=BG, fg=PINK_HI, font=(FONT, 10, 'bold'), anchor='w')
         self.live.pack(fill='x')
 
@@ -472,8 +554,10 @@ class App(tk.Tk):
         actions = tk.Frame(b, bg=CARD)
         actions.pack(fill='x', pady=(10, 0))
         Link(actions, 'New game', self._new_game, color=MUTED).pack(side='left')
-        Link(actions, 'Save to library', self._remember).pack(side='right')
-        Link(actions, 'Add to queue', lambda: self._remember(True)).pack(side='right', padx=18)
+        actions_right = tk.Frame(actions, bg=CARD)
+        actions_right.pack(side='right')
+        Link(actions_right, 'Add to queue', lambda: self._remember(True)).pack(side='left', padx=(0, 18))
+        Link(actions_right, 'Save to library', self._remember).pack(side='left')
 
         # 2. prod.keys
         self.c2 = Surface(wrap); self.c2.pack(fill='x', pady=(0, 12))
@@ -540,7 +624,7 @@ class App(tk.Tk):
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
         self.log = tk.Text(self.det, height=12, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
-                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, bd=0, **focus_style(BORDER))
+                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, bd=0, takefocus=1, **focus_style(BORDER))
         sb = ttk.Scrollbar(self.det, command=self.log.yview, style='Dark.Vertical.TScrollbar'); self.log.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); self.log.pack(fill='both', expand=True)
         for tag, col in (('red', BAD), ('ok', OK), ('dim', FAINT), ('pink', PINK_HI)): self.log.tag_configure(tag, foreground=col)
@@ -827,6 +911,53 @@ class App(tk.Tk):
         if bbox:
             self._canvas.configure(scrollregion=bbox)
 
+    def _on_focus_in(self, event):
+        w = event.widget
+        if not isinstance(w, tk.Misc):
+            return
+        inner_prefix = str(self._inner) + '.'
+        if not str(w).startswith(inner_prefix):
+            return
+        self._scroll_into_view(w)
+
+    def _scroll_into_view(self, widget):
+        try:
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
+                return
+            bbox = self._canvas.bbox('all')
+            if not bbox:
+                return
+            content_height = bbox[3] - bbox[1]
+            top_frac, bot_frac = self._canvas.yview()
+            widget_top = widget.winfo_rooty() - self._inner.winfo_rooty()
+            widget_bottom = widget_top + widget.winfo_height()
+            frac = scroll_into_view_fraction(widget_top, widget_bottom, content_height, top_frac, bot_frac)
+            if frac is not None:
+                self._canvas.yview_moveto(frac)
+        except tk.TclError:
+            pass
+
+    def _on_key_scroll(self, event):
+        w = event.widget
+        if not isinstance(w, tk.Misc):
+            return
+        try:
+            if w.winfo_toplevel() != self or self._canvas.yview() == (0.0, 1.0):
+                return
+            cls = w.winfo_class()
+        except tk.TclError:
+            return
+        if event.keysym in ('Prior', 'Next'):
+            if cls in ('Text', 'Listbox', 'TCombobox', 'Treeview'):
+                return
+            self._canvas.yview_scroll(-1 if event.keysym == 'Prior' else 1, 'pages')
+            return 'break'
+        if event.keysym in ('Up', 'Down'):
+            if cls in ('Entry', 'TEntry', 'Text', 'Listbox', 'TCombobox', 'Treeview'):
+                return
+            self._canvas.yview_scroll(-1 if event.keysym == 'Up' else 1, 'units')
+            return 'break'
+
     def _fit_all(self):
         Surface.fit_all(self)
         self._sync_scroll()
@@ -899,23 +1030,38 @@ class App(tk.Tk):
         self.after(1000, self._tick)
 
     def _browse(self, tab):
-        if self.browser and self.browser.winfo_exists(): self.browser.destroy()
-        win = self.browser = tk.Toplevel(self)
-        win.title('NXNative  ·  ' + tab); win.configure(bg=BG); win.geometry('930x555'); win.minsize(750, 440)
-        dark_title_bar(win)
+        if self.browser and self.browser.winfo_exists():
+            try:
+                cur = self.focus_get()
+                if cur is not None and cur.winfo_toplevel() == self:
+                    self.browser._opener = cur
+            except (KeyError, tk.TclError):
+                pass
+            self.browser.lift()
+            self.browser.set_tab(tab, focus_target='table')
+            return self.browser
+        win = self.browser = AccessibleDialog(
+            self, title='NXNative  ·  ' + tab, geometry='930x555', minsize=(750, 440), bg=BG,
+            on_close=lambda: setattr(self, 'browser', None),
+        )
+        state = {'tab': tab}
         head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=18)
+        tabs = {}
         for label in ('Library', 'Queue', 'History'):
-            active = label == tab
             tf = tk.Frame(head, bg=BG); tf.pack(side='left', padx=(0, 20))
-            Link(tf, label, lambda page=label: self._browse(page), bg=BG, size=12,
-                 color=PINK_HI if active else MUTED, weight='bold' if active else 'normal').pack(side='top')
-            tk.Frame(tf, height=2, bg=PINK_HI if active else BG).pack(side='top', fill='x', pady=(2, 0))
+            lnk = Link(tf, label, lambda page=label: set_tab(page, focus_target='tab'), bg=BG, size=12,
+                       color=MUTED, weight='normal')
+            lnk.pack(side='top')
+            bar_f = tk.Frame(tf, height=2, bg=BG)
+            bar_f.pack(side='top', fill='x', pady=(2, 0))
+            tabs[label] = (lnk, bar_f)
         query = tk.StringVar(win)
-        if tab != 'Queue':
-            self._entry(head, query).pack(side='right', ipady=5)
-            tk.Label(head, text='Search', bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='right', padx=10)
-        footer = tk.Frame(win, bg=BG); footer.pack(side='bottom', fill='x', padx=20, pady=16)
+        search_f = tk.Frame(head, bg=BG)
+        tk.Label(search_f, text='Search', bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='left', padx=(0, 10))
+        self._entry(search_f, query).pack(side='left', ipady=5)
+
         body = tk.Frame(win, bg=BG); body.pack(fill='both', expand=True, padx=20)
+        footer = tk.Frame(win, bg=BG); footer.pack(side='bottom', fill='x', padx=20, pady=16, before=body)
         right = tk.Frame(body, bg=CARD, width=252)
         right.pack(side='right', fill='y', padx=(14, 0)); right.pack_propagate(False)
         sty = ttk.Style(self)
@@ -924,12 +1070,7 @@ class App(tk.Tk):
         sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)],
                 bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         sty.configure('Games.Treeview.Heading', background=FIELD, foreground=MUTED, relief='flat', font=(FONT, 9))
-        columns = ('Game', 'Version', 'Status', 'Duration' if tab != 'History' else 'Built')
-        table = ttk.Treeview(body, columns=columns, show='headings', style='Games.Treeview',
-                             selectmode='extended' if tab == 'Library' else 'browse')
-        for col, width in zip(columns, (220, 84, 98, 116 if tab == 'History' else 80)):
-            table.heading(col, text=col, anchor='w')
-            table.column(col, width=width, minwidth=56, stretch=col == 'Game', anchor='w')
+        table = ttk.Treeview(body, show='headings', style='Games.Treeview')
         bar = ttk.Scrollbar(body, command=table.yview, style='Dark.Vertical.TScrollbar')
         table.configure(yscrollcommand=bar.set)
         bar.pack(side='right', fill='y'); table.pack(fill='both', expand=True)
@@ -940,6 +1081,7 @@ class App(tk.Tk):
             return [rows[k] for k in table.selection() if k in rows]
 
         def details(event=None):
+            cur_tab = state['tab']
             for widget in right.winfo_children(): widget.destroy()
             games = selected()
             def line(text, color=TEXT, size=10):
@@ -948,7 +1090,7 @@ class App(tk.Tk):
             if not games:
                 line({'Library': 'Choose game files in the builder, then save them to your library.',
                       'Queue': 'Add a game from the builder or library to begin.',
-                      'History': 'Finished builds will appear here.'}[tab] if not rows else 'Select a game.', MUTED)
+                      'History': 'Finished builds will appear here.'}[cur_tab] if not rows else 'Select a game.', MUTED)
                 return
             if len(games) > 1:
                 line(f'{len(games)} games selected', PINK_HI, 13)
@@ -972,34 +1114,37 @@ class App(tk.Tk):
             line(('App + data' if opt['split'] else 'Single IPA') + '  ·  ' + opt['lang'], PINK_HI)
             count = len(g['files'])
             line(f'{count} {"file" if count == 1 else "files"} in {Path(g["files"][0]).parent}', MUTED, 9)
-            if tab == 'History':
+            if cur_tab == 'History':
                 stages = g.get('stages', [])
                 reused = sum(s['reused'] for s in stages)
                 line(f'{duration(g["elapsed"])} elapsed  ·  {reused} stages reused', MUTED, 9)
                 if g.get('error'): line(g['error'][:140], BAD, 9)
                 for stage in sorted(stages, key=lambda s: -s['seconds'])[:3]:
                     line(f'{stage["name"]}   {stage["seconds"]:.1f} s', TEXT, 9)
-            elif tab == 'Library':
+            elif cur_tab == 'Library':
                 line('Ctrl-click to select multiple games.', MUTED, 9)
 
         def redraw(*_):
+            cur_tab = state['tab']
             old = table.selection()
             table.delete(*table.get_children()); rows.clear()
-            items = (list(lib.games.values()) if tab == 'Library' else lib.queue if tab == 'Queue' else lib.history)
+            items = (list(lib.games.values()) if cur_tab == 'Library' else lib.queue if cur_tab == 'Queue' else lib.history)
+            q_text = '' if cur_tab == 'Queue' else query.get().casefold()
             for i, g in enumerate(items):
-                if query.get().casefold() not in (g['name'] + ' ' + g['title_id']).casefold(): continue
+                if q_text and q_text not in (g['name'] + ' ' + g['title_id']).casefold(): continue
                 status = g.get('status', 'Saved')
-                if tab == 'Queue': status = 'Running' if i == 0 and self.queued_job else 'Waiting'
-                elif tab == 'Library' and not all(Path(f).is_file() for f in g['files']): status = 'Missing files'
-                when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if tab == 'History' else duration(g.get('elapsed'))
+                if cur_tab == 'Queue': status = 'Running' if i == 0 and self.queued_job else 'Waiting'
+                elif cur_tab == 'Library' and not all(Path(f).is_file() for f in g['files']): status = 'Missing files'
+                when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if cur_tab == 'History' else duration(g.get('elapsed'))
                 rows[str(i)] = g
                 table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when))
             if rows: table.selection_set([k for k in old if k in rows] or [next(iter(rows))])
             details()
 
         def open_game(*_):
+            if state['tab'] == 'Queue': return
             if self.proc or self.staging or self.running_queue or len(selected()) != 1: return
-            self._load_game(selected()[0]); win.destroy()
+            self._load_game(selected()[0]); win.close()
             self._canvas.yview_moveto(0)
 
         def add():
@@ -1009,11 +1154,11 @@ class App(tk.Tk):
                     lib.enqueue(game)
             except (ValueError, OSError) as e: messagebox.showwarning('Queue', str(e), parent=win)
             self._queue_label()
-            if lib.queue: self._browse('Queue')
+            if lib.queue: set_tab('Queue', focus_target='table')
 
         def remove():
             if not selected(): return
-            if tab == 'Queue':
+            if state['tab'] == 'Queue':
                 if self.running_queue or self.queued_job: return
                 lib.queue.remove(selected()[0])
             else:
@@ -1024,9 +1169,9 @@ class App(tk.Tk):
         def run():
             if self.running_queue:
                 self.running_queue = False
-                self._browse('Queue')
+                set_tab('Queue', focus_target='table')
             elif lib.queue and not self.proc and not self.staging and not self.maintenance:
-                win.destroy(); self.running_queue = True; self._next()
+                win.close(); self.running_queue = True; self._next()
 
         def reveal():
             if not selected(): return
@@ -1045,33 +1190,73 @@ class App(tk.Tk):
                       activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
                       font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
                       **focus_style(BG)).pack(side='left', padx=(0, 10))
-        if tab == 'Queue':
-            action('Pause after current' if self.running_queue else 'Run queue', run, True)
-            action('Remove from queue', remove)
-        else:
-            action('Load in builder', open_game, True)
-            action('Add to queue', add)
-            action('Show IPA', reveal)
-            if tab == 'History': action('Show logs', logs)
-            if tab == 'Library': action('Forget', remove)
+
+        def set_tab(new_tab, focus_target='table'):
+            state['tab'] = new_tab
+            win.current_tab = new_tab
+            win.title('NXNative  ·  ' + new_tab)
+            for label, (lnk, bar_f) in tabs.items():
+                active = label == new_tab
+                lnk.base = PINK_HI if active else MUTED
+                lnk.configure(fg=PINK_HI if (active or lnk._focused) else MUTED,
+                              font=(FONT, 12, 'bold underline' if active else 'underline'))
+                bar_f.configure(bg=PINK_HI if active else BG)
+            if new_tab != 'Queue':
+                if not search_f.winfo_manager():
+                    search_f.pack(side='right')
+            else:
+                search_f.pack_forget()
+            columns = ('Game', 'Version', 'Status', 'Duration' if new_tab != 'History' else 'Built')
+            table.configure(columns=columns, selectmode='extended' if new_tab == 'Library' else 'browse')
+            for col, width in zip(columns, (220, 84, 98, 116 if new_tab == 'History' else 80)):
+                table.heading(col, text=col, anchor='w')
+                table.column(col, width=width, minwidth=56, stretch=col == 'Game', anchor='w')
+            for wdg in footer.winfo_children(): wdg.destroy()
+            if new_tab == 'Queue':
+                action('Pause after current' if self.running_queue else 'Run queue', run, True)
+                action('Remove from queue', remove)
+            else:
+                action('Load in builder', open_game, True)
+                action('Add to queue', add)
+                action('Show IPA', reveal)
+                if new_tab == 'History': action('Show logs', logs)
+                if new_tab == 'Library': action('Forget', remove)
+            redraw()
+            target = tabs[new_tab][0] if focus_target == 'tab' else table
+            if win.winfo_ismapped():
+                try:
+                    target.focus_set()
+                except tk.TclError:
+                    pass
+            else:
+                win.set_initial_focus(target)
+
         table.bind('<<TreeviewSelect>>', details)
-        if tab != 'Queue':
-            table.bind('<Double-1>', open_game); table.bind('<Return>', open_game)
-        win.bind('<Escape>', lambda e: win.destroy())
+        table.bind('<Double-1>', open_game)
+        table.bind('<Return>', open_game)
         query.trace_add('write', redraw)
         win.redraw = redraw
-        redraw()
+        win.set_tab = set_tab
+        win.tabs = tabs
+        win.table = table
+        win.footer = footer
+        win.body = body
+        set_tab(tab, focus_target='table')
+        return win
 
     def _cache(self):
-        win = tk.Toplevel(self); win.configure(bg=BG); win.title('Build cache'); dark_title_bar(win)
-        win.geometry('660x440')
+        win = AccessibleDialog(self, title='Build cache', geometry='660x440', bg=BG)
         tk.Label(win, text='Build cache', bg=BG, fg=TEXT, font=(FONT_D, 17, 'bold')).pack(anchor='w', padx=18, pady=(18, 4))
         tk.Label(win, text='Only regenerated compiler files are listed. Games, saves, tools and IPAs stay in place.',
                  bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
-        choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
+        list_f = tk.Frame(win, bg=BG); list_f.pack(fill='both', expand=True, padx=18, pady=10)
+        choices = tk.Listbox(list_f, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
                              relief='flat', **focus_style(BORDER))
-        choices.pack(fill='both', expand=True, padx=18, pady=10)
+        sb = ttk.Scrollbar(list_f, orient='vertical', command=choices.yview, style='Dark.Vertical.TScrollbar')
+        choices.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        choices.pack(side='left', fill='both', expand=True)
         info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10)); info.pack(anchor='w', padx=18)
         groups = []
         busy = False
@@ -1140,6 +1325,7 @@ class App(tk.Tk):
                 threading.Thread(target=remove, daemon=True).start()
         choices.bind('<<ListboxSelect>>', display)
         Ghost(win, 'Clear selected', clear, bg=BG).pack(anchor='e', padx=18, pady=12)
+        win.set_initial_focus(choices)
         populate()
         return win
 
@@ -1150,9 +1336,14 @@ class App(tk.Tk):
         path = REPO / 'dm/games' / tid / 'achievements.tsv'
         if not re.fullmatch('[0-9A-Fa-f]{16}', tid) or not path.is_file():
             messagebox.showinfo('Achievements', 'No bundled catalog for this selection. Automatic achievement hooks can still run.'); return
-        win = tk.Toplevel(self); win.title(game['name'] + ' · Achievements'); dark_title_bar(win)
-        box = tk.Text(win, bg=CARD, fg=TEXT, font=(FONT, 11), wrap='word', padx=18, pady=16)
-        box.pack(fill='both', expand=True)
+        win = AccessibleDialog(self, title=game['name'] + ' · Achievements', bg=BG)
+        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True)
+        box = tk.Text(box_f, bg=CARD, fg=TEXT, font=(FONT, 11), wrap='word', relief='flat', bd=0,
+                      padx=18, pady=16, takefocus=1, **focus_style(BORDER))
+        sb = ttk.Scrollbar(box_f, orient='vertical', command=box.yview, style='Dark.Vertical.TScrollbar')
+        box.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        box.pack(side='left', fill='both', expand=True)
         box.tag_configure('title', foreground=PINK_HI, font=(FONT, 12, 'bold'))
         for row in path.read_text(encoding='utf-8').splitlines():
             if row.startswith(('#', 'id\t')): continue
@@ -1161,6 +1352,8 @@ class App(tk.Tk):
                 box.insert('end', fields[1] + '\n', 'title')
                 box.insert('end', fields[2] + '\n\n')
         box.configure(state='disabled')
+        win.set_initial_focus(box)
+        return win
 
     def _updates(self, automatic=False):
         if getattr(self, 'checking', False): return
@@ -1194,7 +1387,7 @@ class App(tk.Tk):
         if self.proc or self.staging or self.maintenance or self.running_queue: return
         self.maintenance = True
         self._pill('Setting up tools…', MUTED)
-        if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.destroy()
+        if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.close()
         if not self.details: self._toggle_details()
         self.after_idle(lambda: self._canvas.yview_moveto(1))
         def task():
@@ -1224,35 +1417,42 @@ class App(tk.Tk):
 
     def _open_doctor(self):
         if self._doctor_win and self._doctor_win.winfo_exists():
-            self._doctor_win.lift(); self._render_doctor_dialog(); return
-        win = tk.Toplevel(self)
-        win.title('NXNative Toolchain Check'); win.configure(bg=BG); win.geometry('820x540'); win.minsize(700, 380)
+            self._doctor_win.lift(); self._render_doctor_dialog()
+            if self._doctor_box and self._doctor_box.winfo_exists():
+                self._doctor_win.set_initial_focus(self._doctor_box)
+            return self._doctor_win
+        win = AccessibleDialog(
+            self, title='NXNative Toolchain Check', geometry='820x540', minsize=(700, 380), bg=BG,
+            on_close=lambda: (setattr(self, '_doctor_win', None), setattr(self, '_doctor_box', None)),
+        )
         self._doctor_win = win
-        dark_title_bar(win)
         top = tk.Frame(win, bg=BG); top.pack(fill='x', padx=18, pady=(16, 10))
         tk.Label(top, text='Toolchain & Dependencies', bg=BG, fg=TEXT, font=(FONT_D, 14, 'bold')).pack(side='left')
         btns = tk.Frame(top, bg=BG); btns.pack(side='right')
         if os.name == 'nt':
             Ghost(btns, 'Install missing', self._setup, bg=BG, height=30).pack(side='left', padx=(0, 8))
+        Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
+        Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
+
+        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
+        txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
+                      padx=12, pady=10, bd=0, takefocus=1, **focus_style(BORDER))
+        sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
+        for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
+            txt.tag_configure(tag, foreground=col)
+        self._doctor_box = txt
+
         automatic = tk.BooleanVar(win, self.s.get('check_updates', True))
         def toggle():
             self.s['check_updates'] = automatic.get()
             save_settings(self.s)
         tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
                        bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
-                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
-        Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
-        Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
-
-        box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
-        txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg=LOG_BG, fg='#cfccd8',
-                      padx=12, pady=10, bd=0, **focus_style(BORDER))
-        sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
-        sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
-        for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
-            txt.tag_configure(tag, foreground=col)
-        self._doctor_box = txt
+                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12), before=box_f)
         self._render_doctor_dialog()
+        win.set_initial_focus(txt)
+        return win
 
     def _render_doctor_dialog(self):
         if not self._doctor_box or not self._doctor_box.winfo_exists(): return
