@@ -9,7 +9,7 @@
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
-#include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <stdatomic.h>   // g_screen_hz, g_display_w/h: read on the main thread, used from other threads (front_screen_max_fps, front_display_pixels)
 #include <unistd.h>
 #include "front.h"
 #include "session_events.h"
@@ -43,6 +43,7 @@ static CAMetalLayer *g_layer;
 static void front_ios_notify_setup(void);
 static void front_ios_notify_ask(void);
 static void front_ios_power_watch(void);
+static UIScreen *active_screen(void);
 static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static void front_ios_audio_mute_changed(void);
@@ -438,8 +439,12 @@ int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
-    g_brightness = UIScreen.mainScreen.brightness;
-    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; }];
+    UIScreen *s = active_screen();
+    if (s) g_brightness = s.brightness;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        UIScreen *changed = [n.object isKindOfClass:UIScreen.class] ? (UIScreen *)n.object : active_screen();
+        if (changed) g_brightness = changed.brightness;
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
@@ -498,26 +503,41 @@ void front_progress(const char *title, long done, long total) {
     });
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
-int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); UIScreen's sizes may be read from any thread
-    CGRect b = UIScreen.mainScreen.nativeBounds; int a = (int)b.size.width, c = (int)b.size.height;
-    if (a <= 0 || c <= 0) return 0;
-    *w = a > c ? a : c; *h = a > c ? c : a; return 1;
-}
-// The highest frame rate of the screen the game is shown on (front.h), which the 120 fps path needs at 120: hle_nvn.c high_cap_tick caps at 60 on a screen below 120 Hz,
+// The highest frame rate and pixel size of the screen the game is shown on (front.h), which the 120 fps path needs at 120: hle_nvn.c high_cap_tick caps at 60 on a screen below 120 Hz,
 // and the display link follows it (nvn_mtl.m link_range, link_sync). Read on the main thread, as the Mac front end does (front_mac.m screen_refresh), whenever it can change:
 // at launch, when the game view moves to a window (the phone's, or a TV's: its own rate, as the picture is there) or lays out (an iPad window moved to another display),
 // when the screen's mode changes and when Low Power Mode is turned on or off. Low Power Mode holds a ProMotion screen at 60 Hz, so the rate is 60 then, whatever
 // maximumFramesPerSecond says. Before the game view has a window: the app's own scene (UIScreen.mainScreen is deprecated in iOS 26). 0 until read
-static _Atomic int g_screen_hz;
+static _Atomic int g_screen_hz, g_display_w, g_display_h;
+int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); cached on the main thread by screen_refresh
+    int dw = atomic_load_explicit(&g_display_w, memory_order_relaxed), dh = atomic_load_explicit(&g_display_h, memory_order_relaxed);
+    if (dw <= 0 || dh <= 0) return 0;
+    *w = dw; *h = dh; return 1;
+}
 int front_screen_max_fps(void) { return atomic_load_explicit(&g_screen_hz, memory_order_relaxed); }
+static UIScreen *active_screen(void) {
+    UIScreen *screen = (g_root.game ?: g_root.view).window.windowScene.screen;
+    if (screen) return screen;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+            screen = ((UIWindowScene *)s).screen;
+            if (screen) return screen;
+        }
+    return nil;
+}
 static void hdr_screen_for(UIScreen *s);
 static void screen_refresh(void) {
-    UIWindowScene *ws = (g_root.game ?: g_root.view).window.windowScene;
-    if (!ws) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { ws = (UIWindowScene *)s; break; }
-    if (ws) hdr_screen_for(ws.screen);
-    int hz = ws ? (int)ws.screen.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
-    if (hz <= 0) return;   // no screen yet: keep what was read
+    UIScreen *s = active_screen();
+    if (!s) return;   // no screen yet: keep what was read
+    CGRect b = s.nativeBounds; int a = (int)b.size.width, c = (int)b.size.height;
+    if (a > 0 && c > 0) {
+        atomic_store_explicit(&g_display_w, a > c ? a : c, memory_order_relaxed);
+        atomic_store_explicit(&g_display_h, a > c ? c : a, memory_order_relaxed);
+    }
+    if (g_brightness < 0) g_brightness = s.brightness;
+    hdr_screen_for(s);
+    int hz = (int)s.maximumFramesPerSecond, lpm = dm_low_power_now();
+    if (hz <= 0) return;   // no refresh rate yet: keep what was read
     if (lpm && hz > 60) hz = 60;
     int was = atomic_exchange_explicit(&g_screen_hz, hz, memory_order_relaxed);
     if (was && was != hz) LOG("front end: screen %d Hz → %d Hz%s", was, hz, lpm ? " (Low Power Mode)" : "");
