@@ -15,7 +15,7 @@ EXCLUDE = ('dm/gfx/tests/', 'dm/tools/tests/', 'dm/host/tests/', 'dm/ios/tests/'
            'dm/tools/nx_extract_bin/', 'dm/gfx/tools/spirv_cross_bin/', 'dm/gfx/tools/dmsh_xlate_bin/',
            'win/build/', 'win/sdk/out/', 'win/toolchain.json', 'win/gui_settings.json', 'win/VERSION')
 ENTRY_POINTS = ('Setup-Windows.bat', 'Build-IPA-GUI.bat', 'scripts/setup_windows.py', 'scripts/package_windows.py',
-                'scripts/benchmark_windows.py', 'win/updates.py', 'win/library.py', 'win/tests/test_builder.py')
+                'scripts/benchmark_windows.py', 'win/updates.py', 'win/library.py', 'win/freshness.py', 'win/tests/test_builder.py')
 
 
 def files():

@@ -12,8 +12,6 @@
 // DM_PAD_MERGE=1 merges every controller into player 1 instead, DM_KBD_PLAYER=own makes the keyboard player 1 on its own, with the controllers from player 2 on,
 // DM_KBD_PLAYER=separate lets all keyboards share one player slot claimed on first mapped key press, and DM_KBD_PLAYER=each gives each physical keyboard a player of its own (kbd_hid_mac.h).
 #import <Cocoa/Cocoa.h>
-#import <ImageIO/ImageIO.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <IOKit/graphics/IOGraphicsTypes.h>
@@ -23,6 +21,7 @@
 #include "front_mac_present.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
+#import "shot_apple.h"
 #include "dm_input.h"
 #include "stick_deadzone.h"
 #include "front.h"
@@ -1654,58 +1653,37 @@ static void shot_save_image(CGImageRef img) {
         return;
     }
     NSString *tmp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@".dm-shot-%@.tmp.png", NSUUID.UUID.UUIDString]];
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
-    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
-    if (dst) CGImageDestinationAddImage(dst, img, NULL);
-    BOOL wrote = dst && CGImageDestinationFinalize(dst);
-    if (dst) CFRelease(dst); if (url) CFRelease(url);
-    if (!wrote) {
-        unlink(tmp.fileSystemRepresentation);
+    const char *src = tmp.fileSystemRepresentation;
+    if (dm_shot_write_png(src, img) != DM_SHOT_PNG_OK) {
+        unlink(src);
         LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
         shot_toast_main(@"Screenshot not saved", 0);
         return;
     }
-    NSDateFormatter *df = [NSDateFormatter new];
-    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
-    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    NSString *stamp = [df stringFromDate:NSDate.date];
-    const char *src = tmp.fileSystemRepresentation;
-    NSString *saved = nil;
-    for (int n = 1; n <= 999; n++) {
-        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
-        NSString *path = [dir stringByAppendingPathComponent:name];
-        if (link(src, path.fileSystemRepresentation) == 0) { saved = path; break; }
-        if (errno == EEXIST) continue;
-        break;
-    }
-    unlink(src);
-    if (saved) LOG("front end: screenshot (%zux%zu) → %s", w, h, saved.fileSystemRepresentation);
+    NSString *stamp = dm_shot_timestamp();
+    char saved[PATH_MAX];
+    dm_shot_publish_opts opts = {
+        .suffix_style = DM_SHOT_SUFFIX_DASH,
+        .seq_start = 1,
+        .seq_end = 999,
+        .flags = 0,
+    };
+    int published = dm_shot_publish_unique(src, dir.fileSystemRepresentation, stamp.UTF8String, &opts, saved, sizeof saved, NULL) == 0;
+    if (!published) unlink(src);
+    if (published) LOG("front end: screenshot (%zux%zu) → %s", w, h, saved);
     else LOG("[RED] front end: screenshot failed to publish in %s", dir.fileSystemRepresentation);
-    shot_toast_main(saved ? @"Screenshot saved" : @"Screenshot not saved", 0);
+    shot_toast_main(published ? @"Screenshot saved" : @"Screenshot not saved", 0);
 }
+static void shot_fail_toast(void) { shot_toast(@"Screenshot not saved", 0); }
 static void shot_capture_cb(void *cgimage, void *ctx) {
-    uint64_t seq = (uint64_t)(uintptr_t)ctx;
-    if (!cgimage) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
-        });
-        return;
-    }
-    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        shot_save_image(img);
-        CGImageRelease(img);
-    });
+    dm_shot_capture_handle(cgimage, (uint64_t)(uintptr_t)ctx, &g_shot_seq, shot_save_image, shot_fail_toast);
 }
 static void shot_take(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ shot_take(); }); return; }
     if (!g_win) return;
     uint64_t seq = ++g_shot_seq;
     shot_toast(@"Saving screenshot…", 1);
-    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
-    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        dm_gfx_capture_cancel(cap);
-    });
+    (void)dm_shot_capture_begin(dm_gfx_capture_next, dm_gfx_capture_cancel, shot_capture_cb, (void *)(uintptr_t)seq);
 }
 @interface DmShotTarget : NSObject @end
 @implementation DmShotTarget
@@ -2923,23 +2901,51 @@ static void mac_ach_show_next(void) {
         [st.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
     ]];
 
-    pill.alphaValue = 0;
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.28;
-        pill.animator.alphaValue = 1;
-    } completionHandler:^{
+    NSMutableArray<NSString *> *a11yParts = [NSMutableArray array];
+    NSString *eyebrowStr = item[@"eyebrow"];
+    NSString *titleStr = item[@"title"];
+    NSString *descStr = item[@"desc"];
+    if (eyebrowStr.length) [a11yParts addObject:eyebrowStr];
+    if (titleStr.length) [a11yParts addObject:titleStr];
+    if (descStr.length) [a11yParts addObject:descStr];
+    if (a11yParts.count) {
+        NSAccessibilityPostNotificationWithUserInfo(
+            NSApp,
+            NSAccessibilityAnnouncementRequestedNotification,
+            @{
+                NSAccessibilityAnnouncementKey: [a11yParts componentsJoinedByString:@". "],
+                NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium),
+            }
+        );
+    }
+
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        pill.alphaValue = 1;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = 0.25;
-                pill.animator.alphaValue = 0;
-            } completionHandler:^{
-                [pill removeFromSuperview];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    mac_ach_show_next();
-                });
-            }];
+            [pill removeFromSuperview];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                mac_ach_show_next();
+            });
         });
-    }];
+    } else {
+        pill.alphaValue = 0;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.28;
+            pill.animator.alphaValue = 1;
+        } completionHandler:^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = 0.25;
+                    pill.animator.alphaValue = 0;
+                } completionHandler:^{
+                    [pill removeFromSuperview];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        mac_ach_show_next();
+                    });
+                }];
+            });
+        }];
+    }
 }
 
 void front_achievement_unlocked(const char *id, const char *title, const char *desc, float global_pct) {

@@ -42,7 +42,19 @@
 #define CV_NONE CV_R(3604)          // no buffer to acquire / no picture in the buffer yet
 
 typedef struct { uint16_t w, h; uint32_t fmt, mode, magic; uint32_t pad[2]; } cv_pref;   // VideoDecoderImagePreference as the host fills it (returned in x8)
-typedef struct { uint32_t magic; uint16_t w, h; uint32_t fmt, count; vpx_image_t **img; uint8_t *mem; uint64_t size; int slot; _Atomic int native; } cv_pool;   // mem, size: the game's pool memory; native: a handle was asked for (RGBA kept in mem); slot: its place in g_cv_pools + 1
+enum { CV_FMT_I420, CV_FMT_NV12 };
+typedef struct {
+    uint8_t *y, *u, *v;          // I420: y, u, v; NV12: y, u (= interleaved uv), v = NULL (all inside one allocation after this header)
+    size_t ystride, ustride, vstride;
+    uint32_t w, h;
+    int fmt;                     // CV_FMT_I420 or CV_FMT_NV12
+    vpx_color_space_t cs;
+    vpx_color_range_t range;
+} cv_frame;
+typedef struct {
+    uint32_t magic; uint16_t w, h; uint32_t fmt, count; cv_frame **img; uint8_t *mem; uint64_t size; int slot; _Atomic int native;
+    pthread_mutex_t mu; pthread_cond_t done; int writes, dying;   // guards in-flight unlocked pool_native_write against FinalizeDecoderImagePool
+} cv_pool;   // mem, size: the game's pool memory; native: a handle was asked for (RGBA kept in mem); slot: its place in g_cv_pools + 1
 typedef struct { uint32_t magic, dec, idx, gen; } cv_sync;   // nn::gs::NativeSyncHandle (16 bytes)
 typedef struct { uint64_t n, ns, max, late; } cv_times;   // packets decoded, their time in all and the longest; late: pictures whose buffer was released before they were decoded
 enum { CV_VP8, CV_VP9, CV_H264, CV_AV1 };
@@ -55,11 +67,11 @@ typedef struct {
     struct { cv_pool *pool; uint32_t pidx; int reg, filled; uint32_t gen, filled_gen; uint16_t w, h; int64_t ts; uint8_t eos; } buf[CV_BUFS];
     uint32_t fifo[8], fhead, fcount;          // acquirable indices
     uint32_t pend[CV_BUFS], phead, pcount;    // registered or released, waiting for a picture
-    vpx_image_t *held[CV_HOLD]; int64_t held_ts[CV_HOLD]; uint8_t held_eos[CV_HOLD]; int nheld;
+    cv_frame *held[CV_HOLD]; int64_t held_ts[CV_HOLD]; uint8_t held_eos[CV_HOLD]; int nheld;
     int eos_pending;
     // The decoder's thread (cv_worker). The codec state above (vpx, avc, av1) is its own from Initialize to Finalize: it decodes outside mu
     pthread_t th; pthread_cond_t work;         // work: a packet was queued, room for pictures came back, a Stop / Flush or Finalize came
-    int quit, busy, reopen;                    // busy: the thread decodes a packet; reopen: a Stop / Flush came, so it makes a new codec state before its next packet
+    int quit, busy, reopen;                    // busy: the thread decodes a packet or finishes an unlocked fill; reopen: a Stop / Flush came, so it makes a new codec state before its next packet
     uint32_t epoch;                            // counts Stop / Flush: the pictures of a packet taken before one are dropped
     struct { uint8_t *data; uint64_t size; int64_t ts; uint8_t eos; } q[CV_HOLD]; uint32_t qhead, qcount;   // the packets taken and not yet decoded, in order (copies)
     cv_times st, all;                          // decode times of the current run of CV_STAT packets and of the runs before it
@@ -67,21 +79,71 @@ typedef struct {
 } cv_dec;
 
 static cv_dec *g_cv[16];
-static pthread_mutex_t g_cv_mu = PTHREAD_MUTEX_INITIALIZER;   // lock order: g_cv_mu, then a decoder's mu, then g_spt_mu. A decoder's thread holds its mu while it writes a picture into a buffer
-                                                              // (a conversion to RGBA for a native image), so the client's threads take both with dm_host_mutex_lock: waiting, they are blocked
+static pthread_mutex_t g_cv_mu = PTHREAD_MUTEX_INITIALIZER;   // lock order: g_cv_mu, then a decoder's mu, then a pool's mu or g_spt_mu. pool_native_write runs outside d->mu with pool->writes pinned.
 
 static cv_dec *cv_of(void *t) { cv_dec *d = t ? *(cv_dec **)t : NULL; return d && d->magic == CV_MAGIC ? d : NULL; }
 static cv_pool *pool_of(const void *t) { cv_pool *p = t ? *(cv_pool *const *)t : NULL; return p && p->magic == CV_MAGIC ? p : NULL; }
 
-static vpx_image_t *img_copy(const vpx_image_t *im) {   // an owned I420 copy of a libvpx picture (its buffers are reused by the next decode)
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, im->d_w, im->d_h, 1);
-    if (!c) return NULL;
-    c->cs = im->cs; c->range = im->range;
-    for (int p = 0; p < 3; p++) {
-        unsigned w = p ? (im->d_w + 1) / 2 : im->d_w, h = p ? (im->d_h + 1) / 2 : im->d_h;
-        for (unsigned y = 0; y < h; y++) memcpy(c->planes[p] + (size_t)y * c->stride[p], im->planes[p] + (size_t)y * im->stride[p], w);
+static void cv_frame_free(cv_frame *f) { free(f); }
+static vpx_color_space_t cv_matrix_to_cs(int matrix) {
+    return matrix == 2 ? VPX_CS_BT_709 : matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601;
+}
+static cv_frame *cv_frame_from_i420(const uint8_t *py, const uint8_t *pu, const uint8_t *pv,
+                                    size_t ys, size_t us, size_t vs, int w, int h,
+                                    vpx_color_space_t cs, vpx_color_range_t range) {
+    if (w <= 0 || h <= 0) return NULL;
+    size_t uw = (size_t)w, uh = (size_t)h, cw = (uw + 1) / 2, ch = (uh + 1) / 2;
+    size_t ybytes = uw * uh, cbytes = cw * ch;
+    cv_frame *f = malloc(sizeof *f + ybytes + cbytes * 2);
+    if (!f) return NULL;
+    f->y = (uint8_t *)(f + 1); f->u = f->y + ybytes; f->v = f->u + cbytes;
+    f->ystride = uw; f->ustride = cw; f->vstride = cw;
+    f->w = (uint32_t)w; f->h = (uint32_t)h; f->fmt = CV_FMT_I420; f->cs = cs; f->range = range;
+    for (size_t y = 0; y < uh; y++) memcpy(f->y + y * uw, py + y * ys, uw);
+    for (size_t y = 0; y < ch; y++) {
+        memcpy(f->u + y * cw, pu + y * us, cw);
+        memcpy(f->v + y * cw, pv + y * vs, cw);
     }
-    return c;
+    return f;
+}
+static cv_frame *cv_frame_from_vpx(const vpx_image_t *im) {   // an owned I420 copy of a libvpx picture (its buffers are reused by the next decode)
+    return cv_frame_from_i420(im->planes[0], im->planes[1], im->planes[2],
+                              (size_t)im->stride[0], (size_t)im->stride[1], (size_t)im->stride[2],
+                              (int)im->d_w, (int)im->d_h, im->cs, im->range);
+}
+static cv_frame *cv_frame_from_nv12(const uint8_t *py, const uint8_t *puv, size_t ys, size_t uvs,
+                                    int w, int h, int matrix, int full_range) {
+    if (w <= 0 || h <= 0) return NULL;
+    size_t uw = (size_t)w, uh = (size_t)h, cw = (uw + 1) / 2, ch = (uh + 1) / 2, uvrow = cw * 2;
+    size_t ybytes = uw * uh, uvbytes = uvrow * ch;
+    cv_frame *f = malloc(sizeof *f + ybytes + uvbytes);
+    if (!f) return NULL;
+    f->y = (uint8_t *)(f + 1); f->u = f->y + ybytes; f->v = NULL;
+    f->ystride = uw; f->ustride = uvrow; f->vstride = 0;
+    f->w = (uint32_t)w; f->h = (uint32_t)h; f->fmt = CV_FMT_NV12;
+    f->cs = cv_matrix_to_cs(matrix); f->range = full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
+    for (size_t y = 0; y < uh; y++) memcpy(f->y + y * uw, py + y * ys, uw);
+    for (size_t y = 0; y < ch; y++) memcpy(f->u + y * uvrow, puv + y * uvs, uvrow);
+    return f;
+}
+static cv_frame *cv_frame_from_av1(const mav1_picture *pic) {
+    if (pic->fmt == MAV1_FMT_I420)
+        return cv_frame_from_i420(pic->y, pic->uv, pic->v, pic->ystride, pic->uvstride, pic->vstride,
+                                  pic->w, pic->h, cv_matrix_to_cs(pic->matrix),
+                                  pic->full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE);
+    return cv_frame_from_nv12(pic->y, pic->uv, pic->ystride, pic->uvstride, pic->w, pic->h, pic->matrix, pic->full_range);
+}
+static void cv_frame_to_nv12(const cv_frame *f, uint8_t *ydst, size_t ystride, uint8_t *uvdst, size_t uvstride, int w, int h) {
+    if (f->fmt == CV_FMT_NV12)
+        md_nv12_to_nv12(f->y, f->u, f->ystride, f->ustride, (int)f->w, (int)f->h, ydst, ystride, uvdst, uvstride, w, h);
+    else
+        md_i420_to_nv12(f->y, f->u, f->v, f->ystride, f->ustride, f->vstride, (int)f->w, (int)f->h, ydst, ystride, uvdst, uvstride, w, h);
+}
+static void cv_frame_to_rgba(const cv_frame *f, uint8_t *dst, size_t stride, int w, int h) {
+    if (f->fmt == CV_FMT_NV12)
+        md_nv12_to_rgba(f->y, f->u, f->ystride, f->ustride, (int)f->w, (int)f->h, f->cs, f->range, dst, stride, w, h);
+    else
+        md_i420_to_rgba(f->y, f->u, f->v, f->ystride, f->ustride, f->vstride, (int)f->w, (int)f->h, f->cs, f->range, dst, stride, w, h);
 }
 
 // Sync point events (nn::syncpt::sdk): the player's worker waits on one (in a MultiWait) for the sync handle of the picture it expects. Their library is set up by the graphics
@@ -104,31 +166,67 @@ static void spt_unarm(void *e) { pthread_mutex_lock(&g_spt_mu); for (int k = 0; 
 #define CV_NATIVE_ALIGN 0x4000ull
 static uint32_t native_stride(uint32_t w) { return (w * 4 + 63) & ~63u; }
 static uint64_t native_size(uint32_t w, uint32_t h) { return ((uint64_t)native_stride(w) * h + CV_NATIVE_ALIGN - 1) & ~(CV_NATIVE_ALIGN - 1); }
-static void pool_native_write(cv_pool *p, uint32_t i, const vpx_image_t *im) {
+static void pool_native_write(cv_pool *p, uint32_t i, const cv_frame *im) {
     if (!p->native || !p->mem || (i + 1) * native_size(p->w, p->h) > p->size) return;
     uint8_t *dst = p->mem + i * native_size(p->w, p->h);
     uint32_t stride = native_stride(p->w);
-    if (stride == (uint32_t)p->w * 4) { md_rgba(im, dst, p->w, p->h); return; }
-    uint8_t *tmp = malloc((size_t)p->w * p->h * 4);
-    if (!tmp) return;
-    md_rgba(im, tmp, p->w, p->h);
-    for (uint32_t y = 0; y < p->h; y++) memcpy(dst + (size_t)y * stride, tmp + (size_t)y * p->w * 4, (size_t)p->w * 4);
-    free(tmp);
+    cv_frame_to_rgba(im, dst, stride, p->w, p->h);
+}
+static void pool_write_end(cv_pool *p) {
+    pthread_mutex_lock(&p->mu);
+    if (!--p->writes && p->dying) pthread_cond_signal(&p->done);
+    pthread_mutex_unlock(&p->mu);
 }
 static int cv_pending(const cv_dec *d) { return d->nheld + (int)d->qcount + d->busy; }   // what the decoder holds for the client: packets not yet decoded and pictures no released buffer has taken (decoder lock held)
-// Pictures and end of stream into the released buffers, in order (decoder lock held). decoded: the decoder's thread calls, with the pictures of the packet it has just decoded:
-// a buffer they go into was waiting for them
+// Pictures and end of stream into the released buffers, in order (decoder lock held on entry and exit; unlocked during pool_native_write).
+// decoded: the decoder's thread calls, with the pictures of the packet it has just decoded: a buffer they go into was waiting for them
 static void fill(cv_dec *d, int decoded) {
-    int had = d->nheld;
-    while (d->pcount && (d->nheld || d->eos_pending)) {
+    while (!d->quit && d->pcount && (d->nheld || d->eos_pending)) {
         uint32_t i = d->pend[d->phead]; d->phead = (d->phead + 1) % CV_BUFS; d->pcount--;
         typeof(d->buf[0]) *b = &d->buf[i];
         if (d->nheld) {
-            vpx_image_t *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
+            int prev_nheld = d->nheld;
+            cv_frame *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
             memmove(d->held, d->held + 1, sizeof d->held[0] * (CV_HOLD - 1)); memmove(d->held_ts, d->held_ts + 1, sizeof d->held_ts[0] * (CV_HOLD - 1));
             memmove(d->held_eos, d->held_eos + 1, CV_HOLD - 1); d->nheld--;
-            b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
-            if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) vpx_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else vpx_img_free(im);
+            if (prev_nheld >= CV_HOLD && d->nheld < CV_HOLD) pthread_cond_signal(&d->work);   // the decoder's thread waited for room for its next packet's pictures
+            cv_pool *p = b->pool; uint32_t pidx = b->pidx;
+            int do_native = p && pidx < p->count && p->native;
+            if (do_native) {
+                pthread_mutex_lock(&p->mu);
+                if (p->dying) { do_native = 0; p = NULL; } else p->writes++;
+                pthread_mutex_unlock(&p->mu);
+            }
+            if (do_native) {
+                uint32_t epoch = d->epoch, gen = b->gen, fw = im->w, fh = im->h;
+                pthread_mutex_unlock(&d->mu);
+                pool_native_write(p, pidx, im);
+                dm_host_mutex_lock(&d->mu);
+                int valid = !d->quit && d->epoch == epoch && b->reg && b->gen == gen;
+                cv_frame *old = NULL;
+                if (valid && b->pool == p && pidx < p->count) {
+                    pthread_mutex_lock(&p->mu);
+                    if (!p->dying) { old = p->img[pidx]; p->img[pidx] = im; im = NULL; }
+                    if (!--p->writes && p->dying) pthread_cond_signal(&p->done);
+                    pthread_mutex_unlock(&p->mu);
+                } else {
+                    pool_write_end(p);
+                }
+                if (old) cv_frame_free(old);
+                if (im) cv_frame_free(im);
+                if (!valid) {
+                    // Stop/Flush changed epoch while unlocked: restore this still-registered unfilled buffer to pend[] so the next stream can fill it
+                    if (!d->quit && b->reg && b->gen == gen && !b->filled && d->pcount < CV_BUFS) {
+                        d->phead = (d->phead + CV_BUFS - 1) % CV_BUFS; d->pend[d->phead] = i; d->pcount++;
+                    }
+                    if (d->quit) break;
+                    continue;
+                }
+                b->w = (uint16_t)fw; b->h = (uint16_t)fh; b->ts = ts; b->eos = eos;
+            } else {
+                b->w = (uint16_t)im->w; b->h = (uint16_t)im->h; b->ts = ts; b->eos = eos;
+                if (p && pidx < p->count) { if (p->img[pidx]) cv_frame_free(p->img[pidx]); p->img[pidx] = im; } else cv_frame_free(im);
+            }
             if (!d->pictures++) LOG("[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
             dm_movie_picture(d, "nn::codec", ts, 0, decoded ? d->dec_ns : 0);   // the frame step follows its rate (hle_movie.c); its times are in ns
             if (decoded) d->st.late++;
@@ -137,7 +235,6 @@ static void fill(cv_dec *d, int decoded) {
         b->filled = 1; b->filled_gen = b->gen;
         spt_fire(d, i);
     }
-    if (had >= CV_HOLD && d->nheld < CV_HOLD) pthread_cond_signal(&d->work);   // the decoder's thread waited for room for its next packet's pictures
 }
 // The event says a packet can come: it rises when one was taken (took) or room came back (before: cv_pending before the change), not at every release (decoder lock held).
 // Mario Tennis Fever's player counts each signal as one packet it may send: raised at every release, its count grew while a seek held back the samples (a skipped cutscene),
@@ -185,6 +282,7 @@ HLE_FORCE("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecod
 static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
 static Result cv_pool_init(void *t, void *mem, uint64_t size, const cv_pref *p, uint32_t n) {
     cv_pool *o = calloc(1, sizeof *o); o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = calloc(o->count, sizeof *o->img); o->mem = mem; o->size = size;
+    pthread_mutex_init(&o->mu, NULL); pthread_cond_init(&o->done, NULL);
     *(cv_pool **)t = o;
     static int once; if (!once++) LOG("[codec] image pool %ux%u format %u, tiling or mode %u, %u picture(s): the host keeps the decoded pictures", p->w, p->h, p->fmt, p->mode, o->count);
     return 0;
@@ -198,8 +296,18 @@ HLE_FORCE("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTy
     dm_host_mutex_lock(&g_cv_mu);   // a decoder still holding a buffer of this pool keeps it, with no pool to write its picture into
     for (int k = 0; k < 16; k++) if (g_cv[k]) { dm_host_mutex_lock(&g_cv[k]->mu); for (int i = 0; i < CV_BUFS; i++) if (g_cv[k]->buf[i].pool == p) g_cv[k]->buf[i].pool = NULL; pthread_mutex_unlock(&g_cv[k]->mu); }
     if (p->slot) g_cv_pools[p->slot - 1] = NULL;
+    pthread_mutex_lock(&p->mu); p->dying = 1; pthread_mutex_unlock(&p->mu);
     pthread_mutex_unlock(&g_cv_mu);
-    for (uint32_t i = 0; i < p->count; i++) if (p->img[i]) vpx_img_free(p->img[i]);
+    // Wait for any unlocked pool_native_write on this pool to finish before freeing p or letting the caller free p->mem
+    dm_host_mutex_lock(&p->mu);
+    if (p->writes > 0) {
+        dm_host_work++;
+        while (p->writes > 0) pthread_cond_wait(&p->done, &p->mu);
+        dm_host_work--;
+    }
+    pthread_mutex_unlock(&p->mu);
+    pthread_cond_destroy(&p->done); pthread_mutex_destroy(&p->mu);
+    for (uint32_t i = 0; i < p->count; i++) if (p->img[i]) cv_frame_free(p->img[i]);
     free(p->img); p->magic = 0; free(p); *(cv_pool **)t = NULL;
 }
 HLE_FORCE("_ZN2nn5codec36GetDecoderImagePoolNativeImageHandleEPKNS0_25VideoDecoderImagePoolTypeEj", "a handle the host's nvnNativeImage knows; the pool keeps its pictures as RGBA from now on",
@@ -259,22 +367,20 @@ HLE_FORCE("_ZN2nn5codec29ReadDecoderOutputImageRgbaHdrEPKNS0_25VideoDecoderImage
     memset(dst, 0, size); return 0;
 }
 // The picture of pool image i (the region x, y, w, h; Bananza reads it whole) as RGBA or as NV12
-HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoolTypeEjttttPvmm", "converts the host's picture (md_rgba)",
+HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoolTypeEjttttPvmm", "converts the host's picture (NEON RGBA)",
           Result, h_cv_rgba, const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w, uint16_t h, void *dst, uint64_t stride, uint64_t size) {
-    cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
+    cv_pool *p = pool_of(t); const cv_frame *im = p && i < p->count ? p->img[i] : NULL;
     if (!im) { memset(dst, 0, size); return 0; }
-    if (x || y || stride != (uint64_t)w * 4 || size < (uint64_t)w * h * 4) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageRgba: region %u,%u stride %llu: only whole tight pictures are served", x, y, (unsigned long long)stride); return 0; }
-    md_rgba(im, dst, w, h);
+    if (x || y || stride < (uint64_t)w * 4 || size < stride * h) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageRgba: region %u,%u stride %llu: only whole pictures are served", x, y, (unsigned long long)stride); return 0; }
+    cv_frame_to_rgba(im, dst, (size_t)stride, w, h);
     return 0;
 }
-HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjttttPvmmS4_mm", "converts the host's picture (md_nv12)",
+HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjttttPvmmS4_mm", "converts or copies the host's picture into separate Y and UV planes",
           Result, h_cv_nv12, const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w, uint16_t h, void *ydst, uint64_t ystride, uint64_t ysize, void *uvdst, uint64_t uvstride, uint64_t uvsize) {
-    cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
-    if (x || y || ystride != w || uvstride != w || ysize < (uint64_t)w * h || uvsize < (uint64_t)w * h / 2) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole tight pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
+    cv_pool *p = pool_of(t); const cv_frame *im = p && i < p->count ? p->img[i] : NULL;
+    if (x || y || ystride < w || uvstride < w || ysize < ystride * h || uvsize < uvstride * (h / 2)) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
     if (!im) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
-    if ((uint8_t *)uvdst == (uint8_t *)ydst + (size_t)w * h) { md_nv12(im, ydst, w, h); return 0; }
-    uint8_t *tmp = malloc((size_t)w * h * 3 / 2); md_nv12(im, tmp, w, h);
-    memcpy(ydst, tmp, (size_t)w * h); memcpy(uvdst, tmp + (size_t)w * h, (size_t)w * h / 2); free(tmp);
+    cv_frame_to_nv12(im, ydst, (size_t)ystride, uvdst, (size_t)uvstride, w, h);
     return 0;
 }
 
@@ -323,7 +429,7 @@ static Result cv_dec_fin(void *t) {
     if (d->codec != CV_H264 && d->codec != CV_AV1 && d->vpx_ok) vpx_codec_destroy(&d->vpx);
     if (d->avc) mavc_free(d->avc);
     if (d->av1) mav1_free(d->av1);
-    for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
+    for (int i = 0; i < d->nheld; i++) cv_frame_free(d->held[i]);
     for (uint32_t k = 0; k < d->qcount; k++) free(d->q[(d->qhead + k) % CV_HOLD].data);
     free(d->csd); d->magic = 0;
     // The submission-ready event goes with the decoder, as in the SDK. Kept, it stayed in the host's bound-event table, so the next decoder initialised in the same memory found its
@@ -368,7 +474,7 @@ static Result cv_dec_reset(void *t, int stop) {
     if (stop) dm_movie_stopped(d);   // its movie ends now (under the lock fill holds, so no picture of it renews it); a Flush (a seek, a loop) keeps the movie playing
     for (uint32_t k = 0; k < d->qcount; k++) free(d->q[(d->qhead + k) % CV_HOLD].data);
     d->qhead = d->qcount = 0;
-    for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
+    for (int i = 0; i < d->nheld; i++) cv_frame_free(d->held[i]);
     d->nheld = 0; d->eos_pending = 0;
     d->epoch++; d->reopen = 1;
     movie_vt_cancel(&d->vt);
@@ -388,19 +494,8 @@ static Result cv_dec_start(void *t) {
     return 0;
 }
 static Result cv_dec_event(void **out, void *t) { cv_dec *d = cv_of(t); *out = d ? d->event : NULL; return d ? 0 : CV_R(2004); }
-static vpx_image_t *nv12_to_i420(const uint8_t *py, const uint8_t *puv, size_t ystride, size_t uvstride, int w, int h, int matrix, int full_range) {   // NV12 planes at their strides as the I420 the pool keeps
-    if (w <= 0 || h <= 0) return NULL;
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, (unsigned)w, (unsigned)h, 1); if (!c) return NULL;
-    c->cs = matrix == 2 ? VPX_CS_BT_709 : matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601; c->range = full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
-    for (int y = 0; y < h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], py + (size_t)y * ystride, (size_t)w);
-    for (int y = 0; y < (h + 1) / 2; y++) {
-        const uint8_t *uv = puv + (size_t)y * uvstride; uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
-        for (int x = 0; x < (w + 1) / 2; x++) { u[x] = uv[2 * x]; v[x] = uv[2 * x + 1]; }
-    }
-    return c;
-}
 // A packet's pictures on their way from the codec to the pictures waiting (held). The packet's last one is kept back until the packet ends, as it carries an end of stream
-typedef struct { cv_dec *d; uint32_t epoch; vpx_image_t *last; int64_t last_ts; int stop; uint64_t waited; } cv_out;   // stop: a Stop / Flush or Finalize came; waited: time spent waiting for room
+typedef struct { cv_dec *d; uint32_t epoch; cv_frame *last; int64_t last_ts; int stop; uint64_t waited; } cv_out;   // stop: a Stop / Flush or Finalize came; waited: time spent waiting for room
 // Room for one more waiting picture (decoder lock held, on the decoder's thread): a release makes some (fill). 0 when a Stop / Flush or Finalize came instead
 static int cv_room(cv_dec *d, cv_out *o) {
     if (d->nheld >= CV_HOLD && !d->quit && o->epoch == d->epoch) {
@@ -410,17 +505,17 @@ static int cv_room(cv_dec *d, cv_out *o) {
     }
     return !d->quit && o->epoch == d->epoch;
 }
-static void cv_hold(cv_dec *d, vpx_image_t *c, int64_t ts, int eos) {   // decoder lock held, with room
+static void cv_hold(cv_dec *d, cv_frame *c, int64_t ts, int eos) {   // decoder lock held, with room
     d->held[d->nheld] = c; d->held_ts[d->nheld] = ts; d->held_eos[d->nheld] = (uint8_t)eos; d->nheld++;
 }
 // A picture of the packet being decoded (the decoder's thread, outside the lock). The one before it, now known not to be the packet's last, joins the waiting pictures; the
 // submission-ready event is left to the packet's end, which counts the packet out and its pictures in at once (a client counts its signals)
-static void cv_put(cv_out *o, vpx_image_t *c, int64_t ts) {
+static void cv_put(cv_out *o, cv_frame *c, int64_t ts) {
     if (!c) return;
     if (o->last) {
         cv_dec *d = o->d;
         pthread_mutex_lock(&d->mu);
-        if (cv_room(d, o)) { cv_hold(d, o->last, o->last_ts, 0); fill(d, 1); } else { vpx_img_free(o->last); o->stop = 1; }
+        if (cv_room(d, o)) { cv_hold(d, o->last, o->last_ts, 0); fill(d, 1); if (d->quit || o->epoch != d->epoch) o->stop = 1; } else { cv_frame_free(o->last); o->stop = 1; }
         pthread_mutex_unlock(&d->mu);
     }
     o->last = c; o->last_ts = ts;
@@ -436,19 +531,19 @@ static void cv_decode(cv_dec *d, const uint8_t *data, uint64_t size, int64_t ts,
         }
         mavc_picture pic;
         while (!o->stop && mavc_take_picture(d->avc, eos, &pic) == 1)
-            cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, 0), pic.pts_us * 1000);
+            cv_put(o, cv_frame_from_nv12(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, 0), pic.pts_us * 1000);
     } else if (d->codec == CV_AV1) {
         // dav1d decodes several frames at once, so a picture comes out some packets after its own went in. With a packet waiting behind this one that is what makes the decoder
         // fast, and it goes on to that packet. With none (a client that sends a packet and waits for its picture, or one the decoder is ahead of) the pictures still inside are
         // asked for, each waited for, as at the end of the stream; begun, that goes to its end whatever arrives meanwhile (mav1_next)
         mav1_picture pic;
         int r = size ? mav1_decode(d->av1, data, (size_t)size, ts, &pic) : 0;
-        while (r == 1 && !o->stop) { cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, pic.full_range), pic.ts); r = mav1_next(d->av1, 0, &pic); }
-        if (!o->stop && (eos || cv_idle(d))) while (mav1_next(d->av1, 1, &pic) == 1) if (!o->stop) cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, pic.full_range), pic.ts);
+        while (r == 1 && !o->stop) { cv_put(o, cv_frame_from_av1(&pic), pic.ts); r = mav1_next(d->av1, 0, &pic); }
+        if (!o->stop && (eos || cv_idle(d))) while (mav1_next(d->av1, 1, &pic) == 1) if (!o->stop) cv_put(o, cv_frame_from_av1(&pic), pic.ts);
     } else if (size && d->vpx_ok) {
         if (vpx_codec_decode(&d->vpx, data, (unsigned)size, NULL, 0) != VPX_CODEC_OK) { static int n; if (n++ < 4) LOG("[RED] nn::codec %s: %s (%s)", k_cv_name[d->codec], vpx_codec_error(&d->vpx), vpx_codec_error_detail(&d->vpx) ? vpx_codec_error_detail(&d->vpx) : ""); }
         vpx_codec_iter_t it = NULL; const vpx_image_t *im;
-        while ((im = vpx_codec_get_frame(&d->vpx, &it)) && !o->stop) cv_put(o, img_copy(im), ts);
+        while ((im = vpx_codec_get_frame(&d->vpx, &it)) && !o->stop) cv_put(o, cv_frame_from_vpx(im), ts);
     }
 }
 // The decoder's thread: the packets in the order they were taken, one at a time; a packet's pictures wait for released buffers (end of stream marks the last one, or comes as a
@@ -475,12 +570,13 @@ static void *cv_worker(void *arg) {
         pthread_mutex_lock(&d->mu);
         if (o.last) cv_room(d, &o);   // before the packet is counted out: the client finds the decoder full until then
         int before = cv_pending(d);
-        d->busy = 0;
         d->dec_ns = dt;
-        if (d->quit || o.epoch != d->epoch) { if (o.last) vpx_img_free(o.last); if (d->quit) break; }   // Finalize, or a Stop / Flush since the packet was taken: its pictures are dropped
+        if (d->quit || o.epoch != d->epoch) { d->busy = 0; if (o.last) cv_frame_free(o.last); if (d->quit) break; }   // Finalize, or a Stop / Flush since the packet was taken: its pictures are dropped
         else {
             if (o.last) cv_hold(d, o.last, o.last_ts, p.eos); else if (p.eos) d->eos_pending = 1;
             fill(d, 1);
+            d->busy = 0;
+            if (d->quit) break;
         }
         ready(d, before, 0);
         cv_stat(d, dt);

@@ -96,14 +96,6 @@ class Glslc:
         finally:
             m.call(self.fn['glslcFinalize'], obj)   # the heap is not reset: GLSLC keeps global state (NvOs objects made by the first glslcInitialize) on it
 
-    def options_word(self):
-        """The options bitfield glslcInitialize leaves (the defaults a game starts from)"""
-        m = self.m; mark = m.heap_mark()
-        try:
-            obj = m.malloc(OBJ_SIZE); m.write(obj, b'\0' * OBJ_SIZE); m.call(self.fn['glslcInitialize'], obj)
-            return struct.unpack('<Q', m.read(obj + 0x20, 8))[0]
-        finally: m.heap_reset(mark)
-
 
 def fnv(b):
     h = 0xcbf29ce484222325

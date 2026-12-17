@@ -142,17 +142,74 @@ class Images(unittest.TestCase):
     def test_changed_source_during_pack_preserves_previous_image(self):
         (self.src / 'a').write_bytes(b'old'); image.pack(self.src, self.dst)
         original = self.dst.read_bytes()
-        scan = image.entries
-        calls = 0
-        def changed(src):
-            nonlocal calls
-            calls += 1
-            if calls == 2: (self.src / 'a').write_bytes(b'changed during packing')
-            return scan(src)
-        with patch.object(image, 'entries', side_effect=changed), self.assertRaisesRegex(RuntimeError, 'changed while packing'):
+        real_copy = image._copy_verified
+        def changed_before_copy(path, out, expected):
+            (self.src / 'a').write_bytes(b'changed during packing')
+            return real_copy(path, out, expected)
+        with patch.object(image, '_copy_verified', side_effect=changed_before_copy), self.assertRaisesRegex(RuntimeError, 'changed while packing'):
             image.pack(self.src, self.dst)
         self.assertEqual(self.dst.read_bytes(), original)
         self.assertFalse(Path(str(self.dst) + '.part').exists())
+
+    def test_file_grown_or_truncated_mid_copy_preserves_previous_image(self):
+        target = self.src / 'a'
+        target.write_bytes(b'0123456789')
+        image.pack(self.src, self.dst)
+        original = self.dst.read_bytes()
+        real_copy_fd = image._copy_fd
+        for label, mutate in (
+            ('grown', lambda: target.write_bytes(b'0123456789extra')),
+            ('truncated', lambda: target.write_bytes(b'01')),
+        ):
+            with self.subTest(case=label):
+                target.write_bytes(b'0123456789')
+                def mutate_mid_copy(fd, out, size, fn=mutate):
+                    fn()
+                    return real_copy_fd(fd, out, size)
+                with patch.object(image, '_copy_fd', side_effect=mutate_mid_copy), self.assertRaisesRegex(RuntimeError, 'changed while packing'):
+                    image.pack(self.src, self.dst)
+                self.assertEqual(self.dst.read_bytes(), original)
+                self.assertFalse(Path(str(self.dst) + '.part').exists())
+
+    def test_directory_add_or_remove_during_pack_preserves_previous_image(self):
+        sub = self.src / 'sub'; sub.mkdir()
+        target = sub / 'a'; target.write_bytes(b'old')
+        image.pack(self.src, self.dst)
+        original = self.dst.read_bytes()
+        real_copy = image._copy_verified
+        for label, before, after in (
+            ('added', None, lambda: (sub / 'added').write_bytes(b'new')),
+            ('removed_after_copy', None, target.unlink),
+            ('removed_before_copy', target.unlink, None),
+        ):
+            with self.subTest(case=label):
+                for p in list(sub.iterdir()): p.unlink()
+                target.write_bytes(b'old')
+                os.utime(sub, ns=(1_000_000_000, 1_000_000_000))
+                def hook(path, out, expected, pre=before, post=after):
+                    if pre is not None: pre()
+                    n = real_copy(path, out, expected)
+                    if post is not None: post()
+                    return n
+                with patch.object(image, '_copy_verified', side_effect=hook), self.assertRaisesRegex(RuntimeError, 'changed while packing'):
+                    image.pack(self.src, self.dst)
+                self.assertEqual(self.dst.read_bytes(), original)
+                self.assertFalse(Path(str(self.dst) + '.part').exists())
+
+    def test_chunked_copy_and_source_digest_match_entries_fallback(self):
+        (self.src / 'empty.bin').write_bytes(b'')
+        (self.src / 'small.bin').write_bytes(b's' * 500)
+        (self.src / 'exact.bin').write_bytes(b'e' * 1024)
+        (self.src / 'large.bin').write_bytes(b'L' * 2500)
+        ents, stats = image._scan(str(self.src))
+        self.assertEqual(image.source_digest(self.src, ents, stats), image.source_digest(self.src, image.entries(self.src)))
+        with patch.object(image, '_CHUNK', 1024):
+            image.pack(self.src, self.dst)
+        self.assertTrue(self.valid())
+        self.assertEqual(self.content('empty.bin'), b'')
+        self.assertEqual(self.content('small.bin'), b's' * 500)
+        self.assertEqual(self.content('exact.bin'), b'e' * 1024)
+        self.assertEqual(self.content('large.bin'), b'L' * 2500)
 
     def test_failed_or_cancelled_pack_removes_part_and_preserves_previous_image_and_stamp(self):
         (self.src / 'a_first.bin').write_bytes(b'A' * (2 << 20))

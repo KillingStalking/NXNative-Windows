@@ -220,6 +220,7 @@ def _win_worker_noop():
 
 
 def _win_worker_fin(key, wb, job, err):
+    assert _WORKER_NS is not None
     return _WORKER_NS['fin_worker'](key, wb, job, err)
 
 
@@ -296,6 +297,7 @@ class _WinSpawnPool:
         main_mod = sys.modules.get('__main__')
         sys.modules['__main__'] = sys.modules[__name__]
         try:
+            assert self._real is not None
             return self._real.submit(fn, *args, **kwargs)
         finally:
             if main_mod is not None:

@@ -13,6 +13,7 @@ from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 import romfs, shader_cache, shader_lib   # the libraries of an earlier build may be one file (shader_lib.py), read in place
 STAMPS = 'metallib/filled.json'   # the earlier builds' folders already read
+FILL_BATCH_SIZE = 256   # bounded prefill chunk size for put_many / batch commits
 
 FORMAT = b'dmsh_mtlcache 2'   # earlier prefill could misclassify an unsampled library from another compiler
 OUTPUT = re.compile(r'[0-9a-f]{16}_b\.metal')   # a shader's MSL in dmsh_build.py's outputs: <key>_b.metal
@@ -175,14 +176,33 @@ class Cache:
             elif eligible: todo[target] = (d, eligible)
             stamps[key] = len(have)
         added = collections.Counter()
-        for stem in stems:
-            ts = [t for t, (d, have) in todo.items() if stem in have]
-            if not ts: continue
-            src = romfs.open(os.path.join(mac_dir, stem + '.metal'), 'rb').read()
-            for t in ts:
-                p = self.path(t, src)
-                if self.store.has(p): continue
-                self.store.put(p, romfs.open(os.path.join(todo[t][0], stem + '.metallib'), 'rb').read()); added[t] += 1
+        if todo:
+            existing = set(self.store.names('metallib/'))
+            pending = []
+
+            def flush():
+                nonlocal pending
+                if not pending: return
+                chunk, pending = pending, []
+                if hasattr(self.store, 'put_many'):
+                    self.store.put_many(chunk)
+                else:
+                    with self.store.batch():
+                        for path, data in chunk: self.store.put(path, data)
+
+            for stem in stems:
+                ts = [t for t, (d, have) in todo.items() if stem in have]
+                if not ts: continue
+                with romfs.open(os.path.join(mac_dir, stem + '.metal'), 'rb') as f: src = f.read()
+                for t in ts:
+                    p = self.path(t, src)
+                    if p in existing: continue
+                    existing.add(p)
+                    with romfs.open(os.path.join(todo[t][0], stem + '.metallib'), 'rb') as f: data = f.read()
+                    pending.append((p, data))
+                    added[t] += 1
+                    if len(pending) >= FILL_BATCH_SIZE: flush()
+            flush()
         for t, (d, have) in todo.items():
             self.count((t, 'filled'), added[t]); notes.append(f'Metal cache: {added[t]} {t} libraries added from {d} ({len(have)} there)')
         self.store.put(STAMPS, json.dumps(stamps, indent=1).encode())

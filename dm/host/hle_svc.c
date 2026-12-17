@@ -648,6 +648,11 @@ enum { SHARED_MEMORY_STATE = 6, PROCESS_MEMORY_STATE = 0xF };   // ProcessMemory
 static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_punch_cv = PTHREAD_COND_INITIALIZER;
+static uintptr_t g_punch_lo, g_punch_hi;   // host-page range [lo, hi) currently being punched outside g_map_lock (protected by g_map_lock)
+static int g_punch_waiters;                // threads waiting on g_punch_cv (protected by g_map_lock)
+static int g_sweep_active;                 // serializes guest_file_sweep passes (protected by g_map_lock)
+#define GUEST_FILE_PUNCH_CHUNK ((size_t)32 << 20)   // cap each unlocked F_PUNCHHOLE batch so an overlapping remap waits only briefly
 // In-flight stack placements handed out by dm_stack_alloc before the caller's svcMapMemory adds them to g_map:
 // prevents concurrent CreateThread / fiber setup from picking the same slot and hitting [RED] MapMemory refused.
 // Cleared on svcMapMemory (success or refusal) and used only as a pass-1 avoidance hint so a stale entry never causes OOM.
@@ -672,22 +677,77 @@ static void stack_pending_set(pthread_t tid, uint64_t base, uint64_t size) {
     if (slot < 0) slot = (int)(g_stack_pending_rr++ % STACK_PENDING_MAX);
     g_stack_pending[slot] = (typeof(g_stack_pending[0])){tid, base, size, 1};
 }
-// Punch the alias region's host pages that the game gave back before the last sweep and has not mapped again since (g_alias_aged), then age the ones given back since. Under g_map_lock,
-// so no MapPhysicalMemory opens a page while it is punched. Called by guest_file_thread every 10 s
+// Host pages of the alias region up to g_alias_hw, aligned up to pg and clamped to g_alias_cap (matching guest_file_dirty).
+static size_t alias_hw_pages(size_t pg) {
+    size_t max_hp = g_alias_cap / pg;
+    uint64_t hw = atomic_load(&g_alias_hw);
+    if (hw >= g_alias_cap) return max_hp;
+    size_t hp = (size_t)((hw + pg - 1) / pg);
+    return hp > max_hp ? max_hp : hp;
+}
+static uint64_t alias_word_mask(unsigned sh, unsigned n) {
+    return n >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << n) - 1) << sh;
+}
+// Punch the alias region's host pages that the game gave back before the last sweep and has not mapped again since (g_alias_aged), then age the ones given back since.
+// Bounds scans to g_alias_hw, coalesces contiguous runs across 64-bit word boundaries up to GUEST_FILE_PUNCH_CHUNK, and runs guest_file_punch outside g_map_lock while
+// pinning [g_punch_lo, g_punch_hi) so non-overlapping memory SVCs never block behind F_PUNCHHOLE I/O and overlapping Map/UnmapPhysicalMemory calls wait on g_punch_cv.
+// Called by guest_file_thread every 10 s.
 static void guest_file_sweep(void) {
-    if (!g_gf_punch) return;
-    size_t pg = (size_t)getpagesize(), nw = g_alias_cap / pg / 64 + 1;
+    if (!g_gf_punch || !g_gf_n) return;
+    size_t pg = (size_t)getpagesize();
+    size_t max_chunk_hp = GUEST_FILE_PUNCH_CHUNK / pg;
+    if (!max_chunk_hp) max_chunk_hp = 1;
     pthread_mutex_lock(&g_map_lock);
-    for (size_t w = 0; w < nw; w++) {
-        uint64_t a = g_alias_aged[w];
-        while (a) {   // runs of set bits in the word, each punched as one range
-            unsigned b = (unsigned)__builtin_ctzll(a), e = b; while (e < 64 && (a >> e & 1)) e++;
-            guest_file_punch((uintptr_t)g_alias + (w * 64 + b) * pg, (uintptr_t)g_alias + (w * 64 + e) * pg);
-            a &= e == 64 ? 0 : ~UINT64_C(0) << e;
-        }
-        g_alias_rel[w] &= ~g_alias_aged[w];
-        g_alias_aged[w] = g_alias_rel[w];
+    while (g_sweep_active) {
+        g_punch_waiters++;
+        pthread_cond_wait(&g_punch_cv, &g_map_lock);
+        g_punch_waiters--;
     }
+    g_sweep_active = 1;
+    size_t limit_hp = alias_hw_pages(pg);
+    for (size_t hp = 0; hp < limit_hp; ) {
+        size_t run_lo = limit_hp;
+        for (size_t p = hp; p < limit_hp; ) {
+            unsigned sh = (unsigned)(p & 63);
+            unsigned n = limit_hp - p < 64 - sh ? (unsigned)(limit_hp - p) : 64 - sh;
+            uint64_t bits = g_alias_aged[p >> 6] & alias_word_mask(sh, n);
+            if (bits) { run_lo = (p & ~((size_t)63)) + (size_t)__builtin_ctzll(bits); break; }
+            p += n;
+        }
+        if (run_lo >= limit_hp) break;
+        size_t run_hi = run_lo;
+        size_t cap_hi = limit_hp - run_lo > max_chunk_hp ? run_lo + max_chunk_hp : limit_hp;
+        while (run_hi < cap_hi) {
+            unsigned sh = (unsigned)(run_hi & 63);
+            unsigned n = cap_hi - run_hi < 64 - sh ? (unsigned)(cap_hi - run_hi) : 64 - sh;
+            uint64_t zeros = ~g_alias_aged[run_hi >> 6] & alias_word_mask(sh, n);
+            if (zeros) { run_hi = (run_hi & ~((size_t)63)) + (size_t)__builtin_ctzll(zeros); break; }
+            run_hi += n;
+        }
+        for (size_t p = run_lo; p < run_hi; ) {
+            unsigned sh = (unsigned)(p & 63);
+            unsigned n = run_hi - p < 64 - sh ? (unsigned)(run_hi - p) : 64 - sh;
+            uint64_t mask = alias_word_mask(sh, n);
+            g_alias_aged[p >> 6] &= ~mask;
+            g_alias_rel[p >> 6] &= ~mask;
+            p += n;
+        }
+        uintptr_t lo = (uintptr_t)g_alias + run_lo * pg;
+        uintptr_t hi = (uintptr_t)g_alias + run_hi * pg;
+        g_punch_lo = lo;
+        g_punch_hi = hi;
+        pthread_mutex_unlock(&g_map_lock);
+        guest_file_punch(lo, hi);
+        pthread_mutex_lock(&g_map_lock);
+        g_punch_lo = 0;
+        g_punch_hi = 0;
+        if (g_punch_waiters) pthread_cond_broadcast(&g_punch_cv);
+        hp = run_hi;
+    }
+    size_t age_nw = (alias_hw_pages(pg) + 63) / 64;
+    for (size_t w = 0; w < age_nw; w++) g_alias_aged[w] = g_alias_rel[w];
+    g_sweep_active = 0;
+    if (g_punch_waiters) pthread_cond_broadcast(&g_punch_cv);
     pthread_mutex_unlock(&g_map_lock);
 }
 // A hole-free read / write of guest heap bytes for the cheat VM (hle_cheats.c): under g_map_lock no concurrent SetHeapSize
@@ -1694,7 +1754,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (!size || ((a | size) & 0xfff) || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, size)) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
         }
+        // Host pages are 16 KB, Horizon pages 4 KB: a map is rounded out to host pages (the extra neighboring 4K pages are inside the alias region and merely become writable early, harmless);
+        // An edge host page is reclaimed only when no live logical neighbor remains.
+        uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
+        uintptr_t mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
         pthread_mutex_lock(&g_map_lock);
+        while (g_punch_lo < g_punch_hi && mlo < g_punch_hi && g_punch_lo < mhi) {
+            g_punch_waiters++;
+            pthread_cond_wait(&g_punch_cv, &g_map_lock);
+            g_punch_waiters--;
+        }
         // The SDK extends committed windows across borrowed stack sources
         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
         // only decommit can invalidate backing required for eventual copyback.
@@ -1714,10 +1783,6 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                 regs[0] = 0x10801; return 0;
             }
         }
-        // Host pages are 16 KB, Horizon pages 4 KB: a map is rounded out to host pages (the extra neighboring 4K pages are inside the alias region and merely become writable early, harmless);
-        // An edge host page is reclaimed only when no live logical neighbor remains.
-        uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
-        uintptr_t mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
         int commit = num == 0x2C;
         int64_t changed = commit ? need : (int64_t)size - need;
         if (!commit) {
