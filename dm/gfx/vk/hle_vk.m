@@ -399,13 +399,7 @@ static MTLCompileOptions *rt_compile_options(void) {
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion2_3;
     opts.preserveInvariance = YES;
-    if (@available(macOS 15.0, iOS 18.0, *)) opts.mathMode = MTLMathModeRelaxed;
-    else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-    }
+    opts.mathMode = MTLMathModeRelaxed;
     return opts;
 }
 static vk_rt_mod *rt_mod_find_locked(const char *key) {
@@ -3461,14 +3455,7 @@ static id<MTLComputePipelineState> conv_copy_pso(int pack) {
     NSError *err = nil;
     if (!lib) {
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        if (@available(macOS 15.0, iOS 18.0, *)) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-        }
+        opts.mathMode = MTLMathModeSafe;
         lib = [g_dev newLibraryWithSource:@(conv_msl) options:opts error:&err];
     }
     if (lib) {

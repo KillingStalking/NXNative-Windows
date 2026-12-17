@@ -14,13 +14,17 @@
 # Names are the guest names: a host name chosen on a case collision (.dm-case-N) is replaced by the one in its xattr, as hle_fs.c's guest_name does.
 # Usage: romfs_image.py [--reuse] <RomFS folder> <out image>   (written to <out>.part, renamed at the end)
 # --reuse checks the source tree's names and file metadata, the packer's version and the image's identity before keeping a previous image.
-import argparse, hashlib, json, mmap, os, struct, subprocess
+import argparse, hashlib, json, mmap, os, stat as _stat, struct, subprocess
 from pathlib import Path
 
 MAGIC = b'DMROMFS1'
 HEAD = struct.Struct('<8sQQQ')
 ENT = struct.Struct('<QQIHBB')
 GUEST_NAME = 'org.d2rmobile.guest-name'
+_CHUNK = 8 << 20
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0)
+_CHANGED_MSG = 'RomFS changed while packing; run the packer again when its files are stable'
+_SELF_SHA256 = None
 # Files a dump tool leaves in every folder of the game's tree, which are not game files: an FTP dump keeps the server's listing as .listing (as the NUP spec's §6.3 says a producer
 # may). Packed, a game that lists a folder sees one more entry: Nintendo Switch Sports Resort cuts each name at its first '.', loaded "Parameter/<folder>/" with an empty name, got
 # no resource and crashed at main+0x9d7c60. A folder's artifacts are left out of the image (and out of a NUP's, pack_nup.py), as they are of the survey's file list
@@ -31,6 +35,47 @@ def guest(parent, name):
     if not name.startswith('.dm-case-'): return name
     r = subprocess.run(['xattr', '-p', GUEST_NAME, os.path.join(parent, name)], capture_output=True, text=True)
     return r.stdout.rstrip('\n') if r.returncode == 0 else name
+
+
+def _stat_id(s):   # not st_dev: macOS numbers a volume when it mounts it, so a reboot moved the Data volume from 16777234 to 16777232 and a 24 GB image was packed again, 8 minutes over SMB
+    return (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def _self_sha256():
+    global _SELF_SHA256
+    if _SELF_SHA256 is None:
+        _SELF_SHA256 = hashlib.sha256(Path(__file__).read_bytes())
+    return _SELF_SHA256
+
+
+def _children_with_stats(path):
+    out = []
+    nt = os.name == 'nt'
+    with os.scandir(path) as it:
+        for e in it:
+            name = guest(path, e.name).encode()
+            if name in ARTIFACTS and not e.is_dir(follow_symlinks=True): continue
+            # On Windows, DirEntry.stat() uses WIN32_FIND_DATA which omits st_ino (0); os.stat() matches os.fstat().
+            s = os.stat(e.path) if nt else e.stat(follow_symlinks=True)
+            out.append((name, e.path, _stat.S_ISDIR(s.st_mode), _stat_id(s)))
+    out.sort()
+    return out
+
+
+def _scan(src):
+    ents = [[b'', src, True, 0, 0]]   # name, host path, is dir, a, b
+    stats = [_stat_id(os.stat(src))]
+    i = 0
+    while i < len(ents):   # breadth-first: each directory's children land as one consecutive run
+        _, path, isdir, _, _ = ents[i]
+        if isdir:
+            kids = _children_with_stats(path)
+            ents[i][3], ents[i][4] = len(ents), len(kids)
+            for n, p, d, st in kids:
+                ents.append([n, p, d, 0, 0])
+                stats.append(st)
+        i += 1
+    return ents, stats
 
 
 def children(path):
@@ -61,16 +106,21 @@ def file_identity(path):   # not st_dev: macOS numbers a volume when it mounts i
     return [s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
-def source_digest(src, ents):
-    h = hashlib.sha256(Path(__file__).read_bytes())
+def source_digest(src, ents, stats=None):
+    h = _self_sha256().copy()
     h.update(os.fsencode(os.path.realpath(src)) + b'\0')
     pack = struct.Struct('<I?').pack
-    stat = os.stat
     upd = h.update
-    for name, path, isdir, _, _ in ents:
-        upd(pack(len(name), isdir)); upd(name)
-        s = stat(path)
-        upd(f'[{s.st_ino}, {s.st_size}, {s.st_mtime_ns}, {s.st_ctime_ns}]\0'.encode('ascii'))
+    if stats is not None:
+        for (name, _, isdir, _, _), (ino, size, mtime, ctime) in zip(ents, stats, strict=True):
+            upd(pack(len(name), isdir)); upd(name)
+            upd(f'[{ino}, {size}, {mtime}, {ctime}]\0'.encode('ascii'))
+    else:
+        stat = os.stat
+        for name, path, isdir, _, _ in ents:
+            upd(pack(len(name), isdir)); upd(name)
+            s = stat(path)
+            upd(f'[{s.st_ino}, {s.st_size}, {s.st_mtime_ns}, {s.st_ctime_ns}]\0'.encode('ascii'))
     return h.hexdigest()
 
 
@@ -114,11 +164,54 @@ def publish(part, dst, digest):   # the written image in place, with its stamp
     stamp(dst, digest, file_identity(dst))
 
 
-def copy_file(path, out):
+def _copy_fd(fd, out, size):
+    if size == 0: return 0
+    if size < _CHUNK:
+        b = os.read(fd, size)
+        if len(b) == size:
+            out.write(b)
+            return size
+        n = len(b)
+        if n: out.write(b)
+        while n < size:
+            b = os.read(fd, size - n)
+            if not b: break
+            out.write(b); n += len(b)
+        return n
     n = 0
-    with open(path, 'rb') as f:
-        while b := f.read(8 << 20): out.write(b); n += len(b)
+    while n < size:
+        b = os.read(fd, min(_CHUNK, size - n))
+        if not b: break
+        out.write(b); n += len(b)
     return n
+
+
+def _copy_verified(path, out, expected):
+    try: fd = os.open(path, _OPEN_FLAGS)
+    except FileNotFoundError as e: raise RuntimeError(_CHANGED_MSG) from e
+    try:
+        if _stat_id(os.fstat(fd)) != expected: raise RuntimeError(_CHANGED_MSG)
+        size = expected[1]
+        n = _copy_fd(fd, out, size)
+        if n != size or _stat_id(os.fstat(fd)) != expected: raise RuntimeError(_CHANGED_MSG)
+        return n
+    finally:
+        os.close(fd)
+
+
+def copy_file(path, out):
+    fd = os.open(path, _OPEN_FLAGS)
+    try:
+        size = os.fstat(fd).st_size
+        if size < _CHUNK: return _copy_fd(fd, out, size)
+        n = 0
+        while b := os.read(fd, _CHUNK): out.write(b); n += len(b)
+        return n
+    finally:
+        os.close(fd)
+
+
+_DEFAULT_COPY_FILE = copy_file
 
 
 def replace_file(image, key, data):
@@ -193,15 +286,24 @@ def _add_entry(image, parent, name, data):
 
 def pack(src, dst, reuse=False):
     src, dst = os.fspath(src), os.fspath(dst)
-    ents = entries(src)
-    digest = source_digest(src, ents)
+    ents, stats = _scan(src)
+    digest = source_digest(src, ents, stats)
     if reuse and reusable(dst, digest): return len(ents)
     part = dst + '.part'
     try:
-        write(ents, dst, copy_file)
+        if copy_file is _DEFAULT_COPY_FILE:
+            file_stats = iter(st for e, st in zip(ents, stats) if not e[2])
+            copy = lambda path, out: _copy_verified(path, out, next(file_stats))
+        else:
+            copy = copy_file
+        write(ents, dst, copy)
         # A changing source must not publish a mixed image or a reuse stamp for stale data.
-        if source_digest(src, entries(src)) != digest:
-            raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
+        # Files were checked with os.fstat() during copy; re-stat scanned directories for added/removed/renamed entries.
+        for e, expected in zip(ents, stats):
+            if not e[2]: continue
+            try: current = _stat_id(os.stat(e[1]))
+            except OSError as err: raise RuntimeError(_CHANGED_MSG) from err
+            if current != expected: raise RuntimeError(_CHANGED_MSG)
         publish(part, dst, digest)
     except BaseException:
         try: Path(part).unlink(missing_ok=True)

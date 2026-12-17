@@ -542,8 +542,12 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     if not (gd / 'game.tsv').exists(): die(f'no game profile {gd}/game.tsv')
     if not (patched / 'main.fixups.tsv').exists(): die(f'no rewritten main in {patched} (run dm/tools/patch_nso.py first)')
     mods = py(DM / 'games/game.py', 'modules', game_id, patched).split()
-    exts = ARM32_OUTPUT_EXTS if prof.get('arch', '') == '32' else ('patched.bin', 'fixups.tsv')
     for m in mods:
+        fixups = patched / f'{m}.fixups.tsv'
+        if not fixups.is_file(): die(f'missing rewritten module file {fixups}')
+        is_arm32 = any(re.match(r'^# ARCH\s+(?:0x)?32(?:\s|$)', ln)
+                       for ln in fixups.read_text(encoding='utf-8', errors='replace').splitlines())
+        exts = ARM32_OUTPUT_EXTS if is_arm32 else ('patched.bin',)
         for ext in exts:
             module_file = patched / f'{m}.{ext}'
             if not module_file.is_file(): die(f'missing rewritten module file {module_file}')
@@ -618,7 +622,7 @@ def apply_launcher_defaults(path, spec):
 def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False, extra_patched=()):
     gd = prof.dir
     td.mkdir(parents=True, exist_ok=True)
-    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
+    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.exefs.tsv'):
         for f in patched.glob(pat): shutil.copy2(f, td)
     if (patched / 'nro.tsv').exists(): shutil.copy2(patched / 'nro.tsv', td)
     if gfx in ('vulkan', 'gl', 'none'):
@@ -646,6 +650,19 @@ def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=Fal
         apply_launcher_defaults(td / 'launcher.json', env['NXW_LAUNCHER_DEFAULTS'])
     if vnacp and Path(vnacp).is_file(): shutil.copy2(vnacp, td / 'control.nacp')
     else: t(f'[RED] no control data at {vnacp}: fs::GetCacheStorageMax fails in the app')
+
+
+def resolve_pso_gpus(env=None):
+    """Resolve offline pipeline archive GPU architectures from DM_PSO_GPUS via game.py pso-gpus."""
+    return py(DM / 'games/game.py', 'pso-gpus', env=env)
+
+
+def pso_skip_message(env, gpus, has_shader_pairs):
+    """Format the offline pipeline archive skip log message matching dm/ios/tools/build_ipa.sh."""
+    reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
+    if not has_shader_pairs:
+        reason += ', no shader_pairs.tsv'
+    return f'no pipeline archive ({reason})'
 
 
 def probe_metal_tt(gpus, osmin):
@@ -793,15 +810,9 @@ def main():
 
     # Offline Metal 4 pipeline archive (pso_offline.py with metal-tt)
     pso = None
-    p4 = prof0.get('pso_mtl4', 'off')
-    pg = prof0.get('pso_gpu', '')
-    pgk = 'g18p'
-    if p4 == 'on' and pg:
-        ws = pg.split()
-        if 1 <= len(ws) <= 4 and all(w != 'none' and re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w) for w in ws):
-            pgk = ','.join(ws)
-    gpus = env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else (pgk if p4 == 'on' else 'none')
-    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
+    gpus = resolve_pso_gpus(env)
+    has_shader_pairs = (prof0.dir / 'shader_pairs.tsv').exists()
+    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and has_shader_pairs:
         pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
         tt_err = probe_metal_tt(gpus, pso_osmin)
         if tt_err and not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower() and env.get('NXW_PSO_AUTO_FALLBACK', '1') != '0':
@@ -828,7 +839,7 @@ def main():
                 shutil.rmtree(pso, ignore_errors=True)
                 pso = None
     elif gfx0 == 'nvn':
-        t('no pipeline archive (' + (f'DM_PSO_GPUS={gpus}' if 'DM_PSO_GPUS' in env else 'profile does not set pso_mtl4 on') + ')')
+        t(pso_skip_message(env, gpus, has_shader_pairs))
 
     if env.get('DM_ENV_FILE'): shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
     if env.get('DM_IOS_VARIANT'):

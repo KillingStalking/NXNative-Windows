@@ -68,7 +68,7 @@ The detection rules are in `dm/games/profile_guess.py`. Most Switch titles (incl
 
 The [walkthrough](TUTORIAL.md) covers setup, the queue, per-game options and storage. Local settings and the last 200 builds live in `%LOCALAPPDATA%\NXNative`. They include local paths. The update check sends GitHub the installed commit ID for a checkout or requests the fork's release list for an archive. It never uploads game paths or keys.
 
-Run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `py -3.14 scripts/benchmark_windows.py` with the Metal tools and SDK installed to time a cold host shader build, an unchanged run and a one-source edit. It verifies the edited header against a clean build in a temporary directory. For an entire game, compare the stage timings in History on the first and second builds with the same options. Keep the work folder between runs to reuse extractions and compiled shaders.
+Install the pinned test dependencies with `py -3.14 -m pip install -r .github/requirements/win-tests.txt`, then run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `py -3.14 scripts/benchmark_windows.py` with the Metal tools and SDK installed to time a cold host shader build, an unchanged run and a one-source edit. It verifies the edited header against a clean build in a temporary directory. For an entire game, compare the stage timings in History on the first and second builds with the same options. Keep the work folder between runs to reuse extractions and compiled shaders.
 
 On the fork, enable GitHub Actions for the following workflows.
 

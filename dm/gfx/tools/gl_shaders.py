@@ -34,7 +34,7 @@ import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys,
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import mmap, os, open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import mvgl
+import metallib_build, mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
 
@@ -170,7 +170,7 @@ def sources(roots):
 #   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
 #     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
 #     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
-OLD_TEX = [(r'\btexture2DLod\s*\(', 'textureLod('), (r'\btextureCubeLod\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
+OLD_TEX = [(r'\btexture(?:2D|Cube)Lod(?:EXT)?\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
            (r'\btexture2DProj\s*\(', 'textureProj('), (r'\btexture3DProj\s*\(', 'textureProj('),
            (r'\btexture2D\s*\(', 'texture('), (r'\btexture3D\s*\(', 'texture('), (r'\btextureCube\s*\(', 'texture(')]
 OLD_SHADOW = {'shadow2D': 'texture', 'shadow2DProj': 'textureProj', 'shadow2DLod': 'textureLod', 'shadow2DProjLod': 'textureProjLod'}
@@ -270,8 +270,8 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
-METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# SPIRV-Cross keeps a shader's own function name, making calls ambiguous with Metal functions and sampling option types.
+METAL_CLASH = ('select', 'bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
 # Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
 NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
 
@@ -301,6 +301,11 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
         t = own_name(t, r'^[ \t]*in\s+vec4\s+gl_Color\s*;', 'gl_Color', 'dm_Color', 'in vec4 dm_Color;')
         t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FragColor\s*;', 'gl_FragColor', 'dm_FragColor', 'out vec4 dm_FragColor;')
     if re.match(r'#version[ \t]+\d+[ \t]+es\b', t):
+        # NVIDIA accepts a default precision for the desktop rectangle sampler in ES.
+        # glslang reserves the type. Drop the default only when nothing can use it.
+        if 'sampler2DRect' in t:
+            stripped = re.sub(r'\bprecision\s+(?:lowp|mediump|highp)\s+sampler2DRect\s*;', '', t)
+            if not re.search(r'\bsampler2DRect\b', stripped): t = stripped
         # Nintendo's GL driver also accepts the legacy output in ES 3 shaders that never declare it.
         if stage == 'frag' and re.search(r'\bgl_FragColor\b', t):
             t = rename_identifier(t, 'gl_FragColor', 'dm_FragColor', renamed)
@@ -535,6 +540,8 @@ def promote_legacy(t, stage, renamed=None, desktop=False):
     t = rename_identifier(t, 'sample', 'gm_sample', renamed)   # `sample` became a reserved word after ES 1.00 (GameMaker's sprite shaders use it as a variable)
     # `texture` became a built-in function after ES 1.00, and a name declared `texture` redefines it (Fate/hollow ataraxia REMASTERED: `uniform sampler2D texture;`); a call stays
     t = rename_identifier(t, 'texture', 'dm_texture', renamed, keep_calls=True)
+    # ES 1.00 can supply its own transpose overloads. ES 3.10 reserves the name for the built-in.
+    if not desktop: t = rename_user_functions(t, ('transpose',))
     return ('#version 450 core\n' if desktop else '#version 310 es\n') + t
 
 def lower_legacy_frag_color(t):
@@ -808,54 +815,17 @@ def one(item, tmp):
         else: errs.append(f'{st}: {r}')
     return out or [(key, None, errs, None, where)]
 
-def _link_metallib(sdk, airs, lib, cwd=None):
-    rels = [os.path.relpath(x, cwd) for x in airs] if cwd else list(airs)
-    if os.name == 'nt' and sum(len(x) + 1 for x in rels) > 26000 and len(rels) > 2:
-        parts = []
-        batch, blen = [], 0
-        for r in rels:
-            if batch and blen + len(r) + 1 > 24000:
-                p = f'{lib}.part{len(parts)}.metallib'
-                subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *batch, '-o', os.path.abspath(p)], check=True, cwd=cwd)
-                parts.append(os.path.abspath(p)); batch, blen = [], 0
-            batch.append(r); blen += len(r) + 1
-        if batch:
-            p = f'{lib}.part{len(parts)}.metallib'
-            subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *batch, '-o', os.path.abspath(p)], check=True, cwd=cwd)
-            parts.append(os.path.abspath(p))
-        try:
-            _link_metallib(sdk, parts, lib, cwd=None)
-        finally:
-            for p in parts:
-                try: os.unlink(p)
-                except OSError: pass
-        return
-    subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *rels, '-o', os.path.abspath(lib)], check=True, cwd=cwd)
-
-
 _ORIG_RUN = subprocess.run
 
 
 def metallib(msls, out, sdk, extra):
-    import dmsh_pch
-    os.makedirs(out, exist_ok=True)
-    metal_cmd = ['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fwrapv', *extra]
-    use_pch = subprocess.run is _ORIG_RUN
-    def comp(m):
-        a = m[:-6] + f'.{sdk}.air'
-        # -fwrapv: signed integer overflow wraps, as GLSL's (and SPIR-V's) integer arithmetic does; in MSL it is undefined and the compiler folds around it (dmsh_chain.py MAC_METAL)
-        if use_pch:
-            try: dmsh_pch.compile(metal_cmd, m, a)
-            except subprocess.CalledProcessError as e: red(f'{m}: metal compile failed: {(e.stderr or b"").decode("utf-8", "replace").strip()[:400]}')
-        else:
-            r = subprocess.run([*metal_cmd, m, '-o', a], capture_output=True, text=True)
-            if r.returncode: red(f'{m}: metal compile failed: {r.stderr.strip()[:400]}')
-        return a
-    with cf.ThreadPoolExecutor(os.cpu_count()) as ex: airs = list(ex.map(comp, msls))
-    lib = os.path.join(out, 'gl_shaders.metallib')
-    base = os.path.commonpath([os.path.dirname(x) for x in airs])
-    _link_metallib(sdk, airs, lib, cwd=base)
-    return lib
+    return metallib_build.build_metallib(
+        msls, out, sdk, extra,
+        lib_name='gl_shaders.metallib',
+        run=subprocess.run,
+        use_pch=(subprocess.run is _ORIG_RUN),
+        on_error=red,
+    )
 
 def capture_shader(stage, path, out):
     if stage not in ('vert', 'frag'):

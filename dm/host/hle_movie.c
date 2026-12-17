@@ -101,6 +101,7 @@ typedef struct {
     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
     AudioConverterRef aac; const uint8_t *aac_pkt; UInt32 aac_pkt_n; AudioStreamPacketDescription aac_desc;
     uint64_t dec_n, dec_ns, dec_max;            // decode timing (on the host thread, per packet)
+    _Atomic uint64_t dec_last;                  // last packet's decode time, for dm_movie_picture when no picture waits in outq
     unsigned long ncall[24];
 } mdec_t;
 
@@ -126,21 +127,37 @@ static struct {
     int native_color_keys;
 } G;
 
-// The movie signal of the frame step (hle_nvn.c fps_step_cap and high_cap_tick). The players of the games it steps take one picture per game frame rather than by the picture's time,
-// so the step must follow the movie's picture rate, whatever the cap: Breath of the Wild's movies (VP9 1080p, 30 pictures a second, nn::movie) went at twice their speed at 60 and left
-// their sound behind (GitHub issue #636: 3,507 pictures in about 3,300 presents); Ocarina of Time's title and opening movies (AV1, 60 a second, nn::codec in hle_codec_video.c) went at
-// half speed at a 30 fps cap (PR #2622: 2 s of movie in 4 s). Each video decoder handing out pictures has a slot with its rate, from its pictures' times; the movie's rate is the fastest
-// of the decoders that handed out a picture in the last MD_PLAYING_NS (a 30 fps movie gives one every 33 ms). Stopping or destroying a decoder ends its part at once. A decoder whose
-// times give no rate counts as its library's unknown_hz once it has handed out MD_RATE_AFTER pictures: 30 for nn::movie (the rule before rates were read), none for nn::codec.
-// Every MD_PACE_PICS pictures a decoder's line says how much of its stream it handed out in how much time: a movie at the wrong speed shows there
+// The movie signal of the frame step (hle_nvn.c fps_step_cap and high_cap_tick). Some games' movie players take one picture per game frame rather than by the picture's time,
+// so the step follows the movie's picture rate: Breath of the Wild's movies (VP9 1080p, 30 pictures a second, nn::movie) went at twice their speed at 60 and left their sound
+// behind (GitHub issue #636: 3,507 pictures in about 3,300 presents); Ocarina of Time's title and opening movies (AV1, 60 a second, nn::codec in hle_codec_video.c) went at half
+// speed at a 30 fps cap before its player cut (PR #2622: 2 s of movie in 4 s). Each video decoder handing out pictures has a slot with its rate, from its pictures' times; the
+// movie's rate is the fastest of the decoders that handed out a picture in the last MD_PLAYING_NS (a 30 fps movie gives one every 33 ms). Stopping or destroying a decoder ends
+// its part at once. A decoder whose times give no rate counts as its library's unknown_hz once it has handed out MD_RATE_AFTER pictures: 30 for nn::movie (the rule before rates
+// were read), none for nn::codec.
+// A 50+ fps video lifts a lower configured target (DM_FPS_TARGET=30 or 40, reported by dm_movie_present) only once the decoder is actually starved by the frame cap: over the
+// MD_RATE_PICS window (dropping the single longest wall gap so one hitch does not count), playback falls below 0.75× real time with at most ~1 picture per present while decode
+// wait time stays under half the wall span. Time-paced videos (such as Mario Kart World's 640x360 looping in-race screen, issue #4073, which pulls 60 pictures/s at 2 per present
+// under a 30 fps cap) never lift the cap. Every MD_PACE_PICS pictures a decoder's line says how much of its stream it handed out in how much time
 #define MD_PLAYING_NS 500000000ull
 #define MD_SLOTS 8
 #define MD_RATE_AFTER 3
 #define MD_PACE_PICS 600
 #define MD_RATE_PICS 8   // the rate is taken over the last 8 pictures: Ocarina of Time's times are whole milliseconds, 16 and 17 apart, 63 and 59 a picture alone
-typedef struct { const void *dec; const char *lib; uint64_t ns, base_ns; int64_t ts, base_ts, win[MD_RATE_PICS]; int hz, unknown_hz, logged_hz, nwin; uint32_t n, pace_n; } md_slot;
+typedef struct {
+    const void *dec; const char *lib;
+    uint64_t ns, base_ns, pres, win_ns[MD_RATE_PICS], win_pres[MD_RATE_PICS], win_dec[MD_RATE_PICS];
+    int64_t ts, base_ts, win[MD_RATE_PICS];
+    int hz, unknown_hz, logged_hz, nwin, starved;
+    uint32_t n, pace_n;
+} md_slot;
 static md_slot g_md_slots[MD_SLOTS];
 static pthread_mutex_t g_md_slots_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_md_presents;
+static _Atomic int g_md_target;
+void dm_movie_present(uint64_t presents, int target) {
+    atomic_store_explicit(&g_md_presents, presents, memory_order_relaxed);
+    atomic_store_explicit(&g_md_target, target, memory_order_relaxed);
+}
 // iOS can refuse hardware decoders while inactive. Keep the current packet on
 // its worker until activation; never consume the stream waiting for hardware.
 static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -166,9 +183,15 @@ int movie_vt_wait_unavailable(movie_vt_control *control) {
     while (!g_vt_active && !(control && control->cancelled)) pthread_cond_wait(&g_vt_cv, &g_vt_mu);
     int result = control && control->cancelled ? -1 : waited; pthread_mutex_unlock(&g_vt_mu); return result;
 }
-static int md_slot_hz(const md_slot *s, uint64_t now) { return !s->dec || now - s->ns >= MD_PLAYING_NS ? 0 : s->hz ? s->hz : s->n >= MD_RATE_AFTER ? s->unknown_hz : 0; }
-void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz) {
-    uint64_t now = now_ns();
+static int md_slot_hz(const md_slot *s, uint64_t now, int target) {
+    if (!s->dec || now - s->ns >= MD_PLAYING_NS) return 0;
+    int hz = s->hz ? s->hz : s->n >= MD_RATE_AFTER ? s->unknown_hz : 0;
+    if (target > 0 && target < 50 && hz >= 50 && !s->starved) return 0;
+    return hz;
+}
+void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz, uint64_t dec_ns) {
+    uint64_t now = now_ns(), pres = atomic_load_explicit(&g_md_presents, memory_order_relaxed);
+    int target = atomic_load_explicit(&g_md_target, memory_order_relaxed);
     pthread_mutex_lock(&g_md_slots_mu);
     md_slot *s = NULL, *spare = &g_md_slots[0];   // spare: a free slot, else one whose decoder handed out nothing for MD_PLAYING_NS, else the one idle longest
     for (int i = 0; i < MD_SLOTS && !s; i++) {
@@ -178,11 +201,38 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
     }
     if (!s) { s = spare; *s = (md_slot){ .dec = dec, .lib = lib, .unknown_hz = unknown_hz }; }
     int64_t dt = s->n ? ts_ns - s->ts : 0;
-    if (dt > 4000000 && dt < 200000000) {   // 250 to 5 pictures a second; a seek, a loop or a pause starts the window again and leaves the rate as it was
-        if (!s->nwin) s->win[s->nwin++] = s->ts;
-        if (s->nwin == MD_RATE_PICS) memmove(s->win, s->win + 1, sizeof s->win[0] * --s->nwin);
-        s->win[s->nwin++] = ts_ns;
+    if (dt > 4000000 && dt < 200000000 && now >= s->ns && now - s->ns < MD_PLAYING_NS) {   // 250 to 5 pictures a second; a seek, a loop or a pause starts the window again and leaves the rate as it was
+        if (!s->nwin) { s->win[0] = s->ts; s->win_ns[0] = s->ns; s->win_pres[0] = s->pres; s->win_dec[0] = 0; s->nwin = 1; }
+        if (s->nwin == MD_RATE_PICS) {
+            int keep = --s->nwin;
+            memmove(s->win, s->win + 1, sizeof s->win[0] * keep);
+            memmove(s->win_ns, s->win_ns + 1, sizeof s->win_ns[0] * keep);
+            memmove(s->win_pres, s->win_pres + 1, sizeof s->win_pres[0] * keep);
+            memmove(s->win_dec, s->win_dec + 1, sizeof s->win_dec[0] * keep);
+        }
+        s->win[s->nwin] = ts_ns; s->win_ns[s->nwin] = now; s->win_pres[s->nwin] = pres; s->win_dec[s->nwin] = dec_ns; s->nwin++;
         int64_t span = ts_ns - s->win[0], gaps = s->nwin - 1; s->hz = (int)((gaps * 1000000000 + span / 2) / span);
+        if (s->nwin == MD_RATE_PICS && target > 0 && target < 50 && s->hz >= 50 && !s->starved) {
+            int max_k = 1; uint64_t max_dt = s->win_ns[1] >= s->win_ns[0] ? s->win_ns[1] - s->win_ns[0] : 0;
+            for (int k = 2; k < s->nwin; k++) {
+                uint64_t wdt = s->win_ns[k] >= s->win_ns[k - 1] ? s->win_ns[k] - s->win_ns[k - 1] : 0;
+                if (wdt > max_dt) { max_dt = wdt; max_k = k; }
+            }
+            int64_t rem_ts = 0; uint64_t rem_ns = 0, rem_pres = 0, rem_dec = 0;
+            for (int k = 1; k < s->nwin; k++) {
+                if (k == max_k) continue;
+                rem_ts += s->win[k] - s->win[k - 1];
+                if (s->win_ns[k] >= s->win_ns[k - 1]) rem_ns += s->win_ns[k] - s->win_ns[k - 1];
+                if (s->win_pres[k] >= s->win_pres[k - 1]) rem_pres += s->win_pres[k] - s->win_pres[k - 1];
+                rem_dec += s->win_dec[k];
+            }
+            int rem_gaps = s->nwin - 2;
+            if (rem_ns > 0 && rem_pres > 0 && rem_gaps <= (int)rem_pres + 1 && rem_ts * 4 < (int64_t)rem_ns * 3 && rem_dec * 2 < rem_ns) {
+                s->starved = 1;
+                LOG("[movie] %s decoder %p: %d pictures a second playing at %.2f× (%d pictures in %llu presents): lifting the %d fps cap",
+                    lib, dec, s->hz, (double)rem_ts / (double)rem_ns, rem_gaps, (unsigned long long)rem_pres, target);
+            }
+        }
     } else s->nwin = 0;
     if (!s->n || dt < 0 || dt > 1000000000) { s->base_ts = ts_ns; s->base_ns = now; s->pace_n = 0; }   // the pace line counts from here
     else if (++s->pace_n >= MD_PACE_PICS) {
@@ -190,7 +240,7 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
         s->base_ts = ts_ns; s->base_ns = now; s->pace_n = 0;
     }
     if (s->nwin == MD_RATE_PICS && abs(s->hz - s->logged_hz) > 1) { LOG("[movie] %s decoder %p: %d pictures a second", lib, dec, s->hz); s->logged_hz = s->hz; }
-    s->ts = ts_ns; s->ns = now; s->n++;
+    s->ts = ts_ns; s->ns = now; s->pres = pres; s->n++;
     pthread_mutex_unlock(&g_md_slots_mu);
 }
 void dm_movie_stopped(const void *dec) {
@@ -199,9 +249,9 @@ void dm_movie_stopped(const void *dec) {
     pthread_mutex_unlock(&g_md_slots_mu);
 }
 int dm_movie_hz(void) {
-    uint64_t now = now_ns(); int hz = 0;
+    uint64_t now = now_ns(); int target = atomic_load_explicit(&g_md_target, memory_order_relaxed), hz = 0;
     pthread_mutex_lock(&g_md_slots_mu);
-    for (int i = 0; i < MD_SLOTS; i++) { int h = md_slot_hz(&g_md_slots[i], now); if (h > hz) hz = h; }
+    for (int i = 0; i < MD_SLOTS; i++) { int h = md_slot_hz(&g_md_slots[i], now, target); if (h > hz) hz = h; }
     pthread_mutex_unlock(&g_md_slots_mu);
     return hz;
 }
@@ -494,39 +544,172 @@ vpx_codec_err_t md_vpx_open(vpx_codec_ctx_t *ctx, int vp9, unsigned w, unsigned 
     if (!e && vp9) vpx_codec_control(ctx, VP9D_SET_ROW_MT, 1);
     return e;
 }
-// I420 → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
-void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < w || ch < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
-    for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], cw);
-    int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2;
-    for (int y = 0; y < ch2 && y < h / 2; y++) {
-        const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
-        uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
+// I420 → NV12 into separate Y and UV planes with caller-specified strides; a smaller picture is padded with black (Y=16, UV=128), a larger one cropped
+void md_i420_to_nv12(const uint8_t *sy, const uint8_t *su, const uint8_t *sv,
+                     size_t sys, size_t sus, size_t svs, int sw, int sh,
+                     uint8_t *dy, size_t dys, uint8_t *duv, size_t duvs, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) {
+        for (int y = 0; y < dh; y++) memset(dy + (size_t)y * dys, 16, (size_t)dw);
+        for (int y = 0; y < dh / 2; y++) memset(duv + (size_t)y * duvs, 128, (size_t)dw);
+    }
+    for (int y = 0; y < ch; y++) memcpy(dy + (size_t)y * dys, sy + (size_t)y * sys, (size_t)cw);
+    int npairs = (cw + 1) / 2;
+    if (npairs > dw / 2) npairs = dw / 2;
+    int ch2 = (ch + 1) / 2, dh2 = dh / 2;
+    for (int y = 0; y < ch2 && y < dh2; y++) {
+        const uint8_t *u = su + (size_t)y * sus, *v = sv + (size_t)y * svs;
+        uint8_t *o = duv + (size_t)y * duvs;
         int x = 0;
-        for (; x + 16 <= cw2; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
-        for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= npairs; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
+#endif
+        for (; x < npairs; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
-// I420 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
-void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    int full = im->range == VPX_CR_FULL_RANGE, b709 = im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720);
+// NV12 → NV12 into separate Y and UV planes with caller-specified strides; a smaller picture is padded with black (Y=16, UV=128), a larger one cropped
+void md_nv12_to_nv12(const uint8_t *sy, const uint8_t *suv,
+                     size_t sys, size_t suvs, int sw, int sh,
+                     uint8_t *dy, size_t dys, uint8_t *duv, size_t duvs, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) {
+        for (int y = 0; y < dh; y++) memset(dy + (size_t)y * dys, 16, (size_t)dw);
+        for (int y = 0; y < dh / 2; y++) memset(duv + (size_t)y * duvs, 128, (size_t)dw);
+    }
+    for (int y = 0; y < ch; y++) memcpy(dy + (size_t)y * dys, sy + (size_t)y * sys, (size_t)cw);
+    int npairs = (cw + 1) / 2;
+    if (npairs > dw / 2) npairs = dw / 2;
+    int ch2 = (ch + 1) / 2, dh2 = dh / 2;
+    size_t uv_bytes = (size_t)npairs * 2;
+    for (int y = 0; y < ch2 && y < dh2; y++) memcpy(duv + (size_t)y * duvs, suv + (size_t)y * suvs, uv_bytes);
+}
+typedef struct {
+    int Y, RV, GU, GV, BU, y0;            // 16-bit fixed point (scalar reference & odd-width tail)
+    int16_t qY, qRV, qGU, qGV, qBU;       // Q13 fixed point for ARM64 NEON vqrdmulhq_s16 → Q4 intermediates
+} md_yuv_coeffs;
+static md_yuv_coeffs md_yuv_matrix(vpx_color_space_t cs, vpx_color_range_t range, int dh) {
+    int full = range == VPX_CR_FULL_RANGE;
+    int m = cs == VPX_CS_UNKNOWN ? (dh >= 720 ? VPX_CS_BT_709 : VPX_CS_BT_601) : (int)cs;
     double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
-    double rv = b709 ? 1.5748 : 1.402, gu = b709 ? 0.1873 : 0.3441, gv = b709 ? 0.4681 : 0.7141, bu = b709 ? 1.8556 : 1.772;
-    int Y = (int)(ky * 65536), RV = (int)(rv * kc * 65536), GU = (int)(gu * kc * 65536), GV = (int)(gv * kc * 65536), BU = (int)(bu * kc * 65536), y0 = full ? 0 : 16;
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < w || ch < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
+    double rv, gu, gv, bu;
+    if (m == VPX_CS_BT_709) { rv = 1.5748; gu = 0.1873; gv = 0.4681; bu = 1.8556; }
+    else if (m == VPX_CS_BT_2020) { rv = 1.4746; gu = 0.1646; gv = 0.5714; bu = 1.8814; }
+    else { rv = 1.402; gu = 0.3441; gv = 0.7141; bu = 1.772; }
+    md_yuv_coeffs c;
+    c.Y = (int)(ky * 65536); c.RV = (int)(rv * kc * 65536); c.GU = (int)(gu * kc * 65536);
+    c.GV = (int)(gv * kc * 65536); c.BU = (int)(bu * kc * 65536); c.y0 = full ? 0 : 16;
+    c.qY = (int16_t)(ky * 8192 + 0.5); c.qRV = (int16_t)(rv * kc * 8192 + 0.5);
+    c.qGU = (int16_t)(gu * kc * 8192 + 0.5); c.qGV = (int16_t)(gv * kc * 8192 + 0.5);
+    c.qBU = (int16_t)(bu * kc * 8192 + 0.5);
+    return c;
+}
+#if defined(__ARM_NEON) || defined(__aarch64__)
+// 16 Y pixels and 8 chroma pairs (u8, v8) → 16 RGBA pixels stored at o (64 bytes).
+// Inputs are shifted left 6 (max 16320) and multiplied by Q13 coefficients via vqrdmulhq_s16 into Q4 (max sum ~8840 < 32767, zero overflow).
+static inline void md_neon_16_rgba(const uint8_t *py, uint8x8_t u8, uint8x8_t v8, uint8_t *o,
+                                   int16x8_t vy0, int16x8_t v128, int16x8_t cY, int16x8_t cRV,
+                                   int16x8_t cGU, int16x8_t cGV, int16x8_t cBU, uint8x16_t va) {
+    int16x8_t us = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), v128), 6);
+    int16x8_t vs = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), v128), 6);
+    int16x8_t rv = vqrdmulhq_s16(vs, cRV);
+    int16x8_t bu = vqrdmulhq_s16(us, cBU);
+    int16x8_t guv = vaddq_s16(vqrdmulhq_s16(us, cGU), vqrdmulhq_s16(vs, cGV));
+    int16x8_t rv_lo = vzip1q_s16(rv, rv), rv_hi = vzip2q_s16(rv, rv);
+    int16x8_t bu_lo = vzip1q_s16(bu, bu), bu_hi = vzip2q_s16(bu, bu);
+    int16x8_t guv_lo = vzip1q_s16(guv, guv), guv_hi = vzip2q_s16(guv, guv);
+    uint8x16_t y16 = vld1q_u8(py);
+    int16x8_t y_lo = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y16))), vy0), 6);
+    int16x8_t y_hi = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(y16)), vy0), 6);
+    int16x8_t l_lo = vqrdmulhq_s16(y_lo, cY), l_hi = vqrdmulhq_s16(y_hi, cY);
+    uint8x16_t r_u8 = vcombine_u8(vqrshrun_n_s16(vaddq_s16(l_lo, rv_lo), 4), vqrshrun_n_s16(vaddq_s16(l_hi, rv_hi), 4));
+    uint8x16_t g_u8 = vcombine_u8(vqrshrun_n_s16(vsubq_s16(l_lo, guv_lo), 4), vqrshrun_n_s16(vsubq_s16(l_hi, guv_hi), 4));
+    uint8x16_t b_u8 = vcombine_u8(vqrshrun_n_s16(vaddq_s16(l_lo, bu_lo), 4), vqrshrun_n_s16(vaddq_s16(l_hi, bu_hi), 4));
+    uint8x16x4_t rgba = { { r_u8, g_u8, b_u8, va } };
+    vst4q_u8(o, rgba);
+}
+#endif
+static void md_rgba_pad_black(uint8_t *dst, size_t dstride, int dw, int dh) {
+    for (int y = 0; y < dh; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * dstride);
+        for (int x = 0; x < dw; x++) row[x] = 0xff000000u;
+    }
+}
+// I420 → RGBA with caller-specified stride: by colour space and range (BT.601 / BT.709 / BT.2020; when undeclared BT.709 from 720 lines up, else BT.601); a smaller picture is padded with black, a larger one cropped
+void md_i420_to_rgba(const uint8_t *sy, const uint8_t *su, const uint8_t *sv,
+                     size_t sys, size_t sus, size_t svs, int sw, int sh,
+                     vpx_color_space_t cs, vpx_color_range_t range,
+                     uint8_t *dst, size_t dstride, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    md_yuv_coeffs c = md_yuv_matrix(cs, range, dh);
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) md_rgba_pad_black(dst, dstride, dw, dh);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int16x8_t vy0 = vdupq_n_s16((int16_t)c.y0), v128 = vdupq_n_s16(128);
+    int16x8_t cY = vdupq_n_s16(c.qY), cRV = vdupq_n_s16(c.qRV), cGU = vdupq_n_s16(c.qGU), cGV = vdupq_n_s16(c.qGV), cBU = vdupq_n_s16(c.qBU);
+    uint8x16_t va = vdupq_n_u8(255);
+#endif
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     for (int y = 0; y < ch; y++) {
-        const uint8_t *py = im->planes[0] + (size_t)y * im->stride[0], *pu = im->planes[1] + (size_t)(y >> 1) * im->stride[1], *pv = im->planes[2] + (size_t)(y >> 1) * im->stride[2];
-        uint8_t *o = dst + (size_t)y * w * 4;
-        for (int x = 0; x < cw; x++) {
-            int l = (py[x] - y0) * Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
-            int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
+        const uint8_t *py = sy + (size_t)y * sys, *pu = su + (size_t)(y >> 1) * sus, *pv = sv + (size_t)(y >> 1) * svs;
+        uint8_t *o = dst + (size_t)y * dstride;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= cw; x += 16)
+            md_neon_16_rgba(py + x, vld1_u8(pu + (x >> 1)), vld1_u8(pv + (x >> 1)), o + 4 * x, vy0, v128, cY, cRV, cGU, cGV, cBU, va);
+#endif
+        for (; x < cw; x++) {
+            int l = (py[x] - c.y0) * c.Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
+            int r = (l + c.RV * v + 32768) >> 16, g = (l - c.GU * u - c.GV * v + 32768) >> 16, b = (l + c.BU * u + 32768) >> 16;
             o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
         }
     }
     #undef CL
+}
+// NV12 → RGBA with caller-specified stride: same colour matrices, range, cropping, and black padding as md_i420_to_rgba
+void md_nv12_to_rgba(const uint8_t *sy, const uint8_t *suv,
+                     size_t sys, size_t suvs, int sw, int sh,
+                     vpx_color_space_t cs, vpx_color_range_t range,
+                     uint8_t *dst, size_t dstride, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    md_yuv_coeffs c = md_yuv_matrix(cs, range, dh);
+    int cw = sw < 0 ? 0 : (sw < dw ? sw : dw), ch = sh < 0 ? 0 : (sh < dh ? sh : dh);
+    if (cw < dw || ch < dh) md_rgba_pad_black(dst, dstride, dw, dh);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int16x8_t vy0 = vdupq_n_s16((int16_t)c.y0), v128 = vdupq_n_s16(128);
+    int16x8_t cY = vdupq_n_s16(c.qY), cRV = vdupq_n_s16(c.qRV), cGU = vdupq_n_s16(c.qGU), cGV = vdupq_n_s16(c.qGV), cBU = vdupq_n_s16(c.qBU);
+    uint8x16_t va = vdupq_n_u8(255);
+#endif
+    #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *py = sy + (size_t)y * sys, *puv = suv + (size_t)(y >> 1) * suvs;
+        uint8_t *o = dst + (size_t)y * dstride;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= cw; x += 16) {
+            uint8x8x2_t uv = vld2_u8(puv + x);
+            md_neon_16_rgba(py + x, uv.val[0], uv.val[1], o + 4 * x, vy0, v128, cY, cRV, cGU, cGV, cBU, va);
+        }
+#endif
+        for (; x < cw; x++) {
+            int cx = x & ~1;
+            int l = (py[x] - c.y0) * c.Y, u = puv[cx] - 128, v = puv[cx + 1] - 128;
+            int r = (l + c.RV * v + 32768) >> 16, g = (l - c.GU * u - c.GV * v + 32768) >> 16, b = (l + c.BU * u + 32768) >> 16;
+            o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
+        }
+    }
+    #undef CL
+}
+// I420 → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
+void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    md_i420_to_nv12(im->planes[0], im->planes[1], im->planes[2], (size_t)im->stride[0], (size_t)im->stride[1], (size_t)im->stride[2],
+                    (int)im->d_w, (int)im->d_h, dst, (size_t)w, dst + (size_t)w * h, (size_t)w, w, h);
+}
+// I420 → RGBA (native texture mode): stride 4 w, compatibility wrapper over md_i420_to_rgba
+void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    md_i420_to_rgba(im->planes[0], im->planes[1], im->planes[2], (size_t)im->stride[0], (size_t)im->stride[1], (size_t)im->stride[2],
+                    (int)im->d_w, (int)im->d_h, im->cs, im->range, dst, (size_t)w * 4, w, h);
 }
 // decode one packet into output slot slot: 1 = a picture came out, 0 = none (hidden frame or error)
 static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
@@ -701,6 +884,7 @@ static void *md_worker(void *arg) {
             d->jgot = d->type == MD_TYPE_AVC ? md_avc(d, d->jp, d->jn, d->jslot, job == MDJ_TAKE) : d->type == MD_TYPE_VORBIS ? md_vorbis(d, d->jp, d->jn, d->jslot) :
                       d->type == MD_TYPE_AAC ? md_aac(d, d->jp, d->jn, d->jslot) : md_vpx(d, d->jp, d->jn, d->jslot);
             uint64_t dt = now_ns() - t0; d->dec_n++; d->dec_ns += dt; if (dt > d->dec_max) d->dec_max = dt;
+            atomic_store_explicit(&d->dec_last, dt, memory_order_relaxed);
         }
         else md_close(d);
         dm_host_mutex_lock(&d->wmu);
@@ -1089,7 +1273,7 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     }
     pthread_mutex_unlock(&d->mu);
     if (!r && !MD_AUDIO(d)) {
-        dm_movie_picture(d, "nn::movie", *pts * 1000, 30);   // its times are in µs
+        dm_movie_picture(d, "nn::movie", *pts * 1000, 30, *left ? 0 : atomic_load_explicit(&d->dec_last, memory_order_relaxed));   // its times are in µs
         // Deferred notifications coalesce. A client taking one output per event still needs a wake for the rest of the batch.
         if (*left) md_pump_ev(d, 1);
     }
