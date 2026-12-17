@@ -4,7 +4,9 @@ Use this fork for the Windows builder, setup tools and Windows-specific packagin
 
 ## Reporting a problem
 
-Check the [troubleshooting guide](win/TUTORIAL.md#troubleshooting), then use the [issue forms](https://github.com/chillsam0/NXNative-Windows/issues/new/choose). Include your Windows version, release or commit, the steps you took and the first error. For a build failure, use **History → Show logs**. For a crash on a device, check `log.txt` under the app’s name in Files.
+Check the [troubleshooting guide](win/TUTORIAL.md#troubleshooting), then use the [issue forms](https://github.com/chillsam0/NXNative-Windows/issues/new/choose). Include your Windows version, release or commit, the steps you took and the first error. For a build failure, use **History → Show logs**. For a crash on a device, check `log.txt` under the app’s name in Files ([Playing](docs/playing.md)).
+
+For upstream macOS/iOS diagnostics, `python3 scripts/bug_report.py <title ID | path to the .app | NSP folder>` collects the game, commit, shader chain version, device, settings, active mods, logs, and recent crash reports into one zip to attach (add `--ios-log log.txt` for an iPhone log). It reads only text logs and settings, never game files or keys; it writes your home folder as `~` and drops lines that look like key material. Look at the zip before you attach it.
 
 ## Never game files or keys
 
