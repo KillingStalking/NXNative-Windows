@@ -1358,6 +1358,71 @@ class Achievements(unittest.TestCase):
             self.assertIn('achievements.tsv', src, rel)
             self.assertIn('achievements_icons', src, rel)
 
+    def test_achievements_ui_accessibility(self):
+        import re
+        ui_m = (REPO / 'dm/ios/Sources/DmAchievementsUI.m').read_text(encoding='utf-8')
+        mac_m = (REPO / 'dm/host/front_mac.m').read_text(encoding='utf-8')
+
+        # Req 1: Modal focus containment, focus notifications, and escape gesture
+        self.assertIn('_detailScrim.accessibilityViewIsModal = YES;', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.detTitleLabel);', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, focusTarget);', ui_m)
+        self.assertIn('- (BOOL)accessibilityPerformEscape', ui_m)
+
+        # Req 2: Grouped card button semantics, headers, and grouped progress summary
+        self.assertIn('cell.isAccessibilityElement = YES;', ui_m)
+        self.assertIn('cell.accessibilityTraits = UIAccessibilityTraitButton;', ui_m)
+        self.assertIn('cell.accessibilityLabel = ', ui_m)
+        self.assertIn('cell.accessibilityHint = ', ui_m)
+        self.assertIn('hdrLbl.accessibilityTraits |= UIAccessibilityTraitHeader;', ui_m)
+        self.assertIn('_detTitleLabel.accessibilityTraits |= UIAccessibilityTraitHeader;', ui_m)
+        self.assertIn('progCard.isAccessibilityElement = YES;', ui_m)
+        self.assertIn('_progCard.accessibilityLabel = ', ui_m)
+
+        # Req 3: Status announcements on iOS and macOS without blocking gameplay input
+        self.assertIn('static void ach_post_a11y_announcement(NSString *message)', ui_m)
+        self.assertIn('UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);', ui_m)
+        self.assertGreaterEqual(len(re.findall(r'\bach_post_a11y_announcement\s*\(', ui_m)), 6)  # def + toast + filter + global + item + reset
+        self.assertIn('shadowWrap.userInteractionEnabled = NO;', ui_m)
+        self.assertIn('NSAccessibilityPostNotificationWithUserInfo(', mac_m)
+        self.assertIn('NSAccessibilityAnnouncementRequestedNotification', mac_m)
+        self.assertIn('NSAccessibilityAnnouncementKey', mac_m)
+        self.assertIn('NSAccessibilityPriorityMedium', mac_m)
+
+        # Req 4: Finite shimmer (<5s) and Reduce Motion gating on iOS and macOS
+        self.assertNotIn('HUGE_VALF', ui_m)
+        self.assertIn('UIAccessibilityReduceMotionStatusDidChangeNotification', ui_m)
+        self.assertIn('removeAnimationForKey:@"shimmer"', ui_m)
+        self.assertGreaterEqual(ui_m.count('UIAccessibilityIsReduceMotionEnabled()'), 7)
+        self.assertIn('NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion', mac_m)
+
+        # Req 5: Dynamic Type (UIFontMetrics) and self-sizing / scrollable containers
+        fixed_fonts = re.findall(r'\[UIFont\s+(?:systemFontOfSize|monospacedDigitSystemFontOfSize):[^\]]+\]', ui_m)
+        self.assertEqual(len(fixed_fonts), 2, f'Unexpected unscaled UIFont calls: {fixed_fonts}')
+        self.assertIn('UIFontMetrics metricsForTextStyle:', ui_m)
+        self.assertGreaterEqual(ui_m.count('adjustsFontForContentSizeCategory = YES;'), 18)
+        self.assertIn('UIScrollView *sidebarScroll = [UIScrollView new];', ui_m)
+        self.assertIn('UIScrollView *detScroll = [UIScrollView new];', ui_m)
+        self.assertIn('[progCard.heightAnchor constraintGreaterThanOrEqualToConstant:60.0]', ui_m)
+        self.assertIn('[_tierBadge.heightAnchor constraintGreaterThanOrEqualToConstant:17.0]', ui_m)
+        self.assertIn('[_detTierPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0]', ui_m)
+        self.assertIn('[_detStatusPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0]', ui_m)
+        self.assertIn('[pctLbl.heightAnchor constraintGreaterThanOrEqualToConstant:22.0]', ui_m)
+        self.assertIn('boundingRectWithSize:', ui_m)
+
+        # Req 6: Minimum 44x44pt target sizes on all five interactive buttons
+        for btn in ('resetBtn', '_globalHiddenBtn', '_detRevealBtn', 'detCloseBtn'):
+            self.assertIn(f'[{btn}.widthAnchor constraintGreaterThanOrEqualToConstant:44.0]', ui_m)
+            self.assertIn(f'[{btn}.heightAnchor constraintGreaterThanOrEqualToConstant:44.0]', ui_m)
+        self.assertIn('[closeBtn.widthAnchor constraintEqualToConstant:44.0]', ui_m)
+        self.assertIn('[closeBtn.heightAnchor constraintEqualToConstant:44.0]', ui_m)
+
+        # Req 7: Contrast >= 4.5:1 for tapHint and locked cell.descLabel
+        self.assertNotIn('tapHint.textColor = [UIColor colorWithWhite:0.45', ui_m)
+        self.assertIn('tapHint.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];', ui_m)
+        self.assertNotIn('[UIColor colorWithWhite:0.46 alpha:1.0]', ui_m)
+        self.assertIn('[UIColor colorWithWhite:0.66 alpha:1.0]', ui_m)
+
 
 class RomfsOverlayAndIcons(unittest.TestCase):
     def test_exefs_patch_split_dirs_windows_drives(self):

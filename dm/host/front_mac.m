@@ -2923,23 +2923,51 @@ static void mac_ach_show_next(void) {
         [st.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
     ]];
 
-    pill.alphaValue = 0;
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.28;
-        pill.animator.alphaValue = 1;
-    } completionHandler:^{
+    NSMutableArray<NSString *> *a11yParts = [NSMutableArray array];
+    NSString *eyebrowStr = item[@"eyebrow"];
+    NSString *titleStr = item[@"title"];
+    NSString *descStr = item[@"desc"];
+    if (eyebrowStr.length) [a11yParts addObject:eyebrowStr];
+    if (titleStr.length) [a11yParts addObject:titleStr];
+    if (descStr.length) [a11yParts addObject:descStr];
+    if (a11yParts.count) {
+        NSAccessibilityPostNotificationWithUserInfo(
+            NSApp,
+            NSAccessibilityAnnouncementRequestedNotification,
+            @{
+                NSAccessibilityAnnouncementKey: [a11yParts componentsJoinedByString:@". "],
+                NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium),
+            }
+        );
+    }
+
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        pill.alphaValue = 1;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = 0.25;
-                pill.animator.alphaValue = 0;
-            } completionHandler:^{
-                [pill removeFromSuperview];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    mac_ach_show_next();
-                });
-            }];
+            [pill removeFromSuperview];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                mac_ach_show_next();
+            });
         });
-    }];
+    } else {
+        pill.alphaValue = 0;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.28;
+            pill.animator.alphaValue = 1;
+        } completionHandler:^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = 0.25;
+                    pill.animator.alphaValue = 0;
+                } completionHandler:^{
+                    [pill removeFromSuperview];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        mac_ach_show_next();
+                    });
+                }];
+            });
+        }];
+    }
 }
 
 void front_achievement_unlocked(const char *id, const char *title, const char *desc, float global_pct) {
