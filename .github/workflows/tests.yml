@@ -96,10 +96,22 @@ jobs:
               '.github/workflows/gui-release.yml', '.github/workflows/fuzz.yml',
               '.github/workflows/pr-areas.yml', '.github/workflows/issue-areas.yml',
               '.github/workflows/triage-report.yml',
+              '.github/workflows/win-tests.yml', '.github/workflows/windows-release.yml',
+              '.github/workflows/windows-sync.yml',
+          )
+          win_only_files = (
+              'Setup-Windows.bat', 'Build-IPA-GUI.bat',
+              '.github/workflows/win-tests.yml', '.github/workflows/windows-release.yml',
+              '.github/workflows/windows-sync.yml',
+              'scripts/package_windows.py', 'scripts/setup_windows.py',
+              'scripts/benchmark_windows.py',
           )
 
           def is_gui_only_file(p):
               return p.startswith('gui/') or p == '.github/workflows/gui-release.yml'
+
+          def is_win_only_file(p):
+              return p.startswith('win/') or p in win_only_files
 
           def is_pure_doc_file(p):
               if p == 'AGENTS.md': return True
@@ -109,7 +121,7 @@ jobs:
 
           def is_non_c_file(p):
               # Positive allowlist of paths that cannot affect C/ObjC host/gfx builds or tests; unknown paths default to run_c=True.
-              if is_gui_only_file(p) or is_pure_doc_file(p) or p == 'README.md': return True
+              if is_gui_only_file(p) or is_win_only_file(p) or is_pure_doc_file(p) or p == 'README.md': return True
               if p in other_workflows or p in ('pyproject.toml', '.clang-tidy', '.gitignore'): return True
               if p.startswith('.github/requirements/'): return True
               if p.startswith(('docs/', 'scripts/', 'dm/ios/')): return True
@@ -125,14 +137,15 @@ jobs:
               return False
 
           def is_py_coverage_file(p):
+              if is_win_only_file(p): return False
               if p in ('pyproject.toml', '.github/requirements/coverage.txt', '.github/workflows/tests.yml'): return True
               if p.startswith(('scripts/', 'dm/tools/', 'dm/gfx/tools/', 'dm/games/')) and not is_pure_doc_file(p): return True
               return False
 
           run_c = any(not is_non_c_file(p) for p in files)
           run_ios = run_c or any(p.startswith('dm/ios/') and not p.startswith('dm/ios/tests/') for p in files)
-          run_tool_linux = any(not is_gui_only_file(p) for p in files)
-          run_tool_mac = any(not (is_gui_only_file(p) or is_pure_doc_file(p)) for p in files)
+          run_tool_linux = any(not (is_gui_only_file(p) or is_win_only_file(p)) for p in files)
+          run_tool_mac = any(not (is_gui_only_file(p) or is_win_only_file(p) or is_pure_doc_file(p)) for p in files)
           run_cov_c = run_c
           run_cov_py = any(is_py_coverage_file(p) for p in files)
           run_cov = run_cov_c or run_cov_py
@@ -221,7 +234,7 @@ jobs:
           make GAME="$GAME" -j3 CCACHE=ccache tsan-dirty-init tsan-dirty-reuse tsan-dirty-index 2>&1 | tee ../../../logs/t_dirty-tsan.log
           make GAME="$GAME" -j3 CCACHE=ccache present-history-tsan 2>&1 | tee ../../../logs/t_present_history-tsan.log
           # Each name is a test target in dm/gfx/tests/Makefile that runs without a GPU, listed by hand: a test removed there is removed here too
-          tests="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_dirty_index t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0"
+          tests="t_gfx_suspend t_ft_flush t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_dirty_index t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pidx_bounds t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0"
           make GAME="$GAME" -j3 CCACHE=ccache $tests 2>&1 | tee ../../../logs/gfx-build.log
           python3 - $tests <<'PY'
           import concurrent.futures as cf, pathlib, subprocess, sys, time
@@ -541,7 +554,7 @@ jobs:
           mkdir -p logs
           cd dm/gfx/tests
           # Skip targets already compiled and run by host-tests/sanitizers; compile without -g since these binaries are not run or debugged.
-          covered="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_dirty_index t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0 t_perf_order t_perf_order_tsan t_thermal t_thermal_tsan t_gpuarchiver t_gl_imports t_dirty_init_tsan t_dirty_reuse_tsan t_dirty_index_tsan t_present_history_tsan t_registration_asan t_registration_asan_host t_yaz0_asan"
+          covered="t_gfx_suspend t_ft_flush t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_dirty_index t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0 t_perf_order t_perf_order_tsan t_thermal t_thermal_tsan t_gpuarchiver t_gl_imports t_dirty_init_tsan t_dirty_reuse_tsan t_dirty_index_tsan t_present_history_tsan t_registration_asan t_registration_asan_host t_yaz0_asan"
           all_tests=$(sed -n 's/^\(t_[a-z0-9_]*\):.*/\1/p' Makefile | LC_ALL=C sort -u)
           rem_tests=$(LC_ALL=C comm -23 <(printf '%s\n' $all_tests | LC_ALL=C sort -u) <(printf '%s\n' $covered | LC_ALL=C sort -u))
           echo "$rem_tests" | tr '\n' ' '; echo

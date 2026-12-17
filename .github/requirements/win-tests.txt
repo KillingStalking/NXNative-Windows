@@ -1,0 +1,4 @@
+# Pinned Python dependencies for .github/workflows/win-tests.yml (Windows & Linux port tests).
+# Extends .github/requirements/tools.txt with unicorn for offline ARM64 Oodle/LZ5/GLSLC emulation tests.
+-r tools.txt
+unicorn==2.1.4

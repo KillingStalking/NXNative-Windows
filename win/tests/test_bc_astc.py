@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 try:
-    import texture2ddecoder
+    import texture2ddecoder  # pyright: ignore[reportMissingImports]  # optional independent ASTC decoder
 except ImportError:
     texture2ddecoder = None
 
@@ -52,7 +52,7 @@ class BCTextureConversion(unittest.TestCase):
         cls.lib.run.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.c_uint]
         if os.name == "nt":
             import _ctypes
-            cls.addClassCleanup(_ctypes.FreeLibrary, cls.lib._handle)
+            cls.addClassCleanup(_ctypes.FreeLibrary, cls.lib._handle)  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only _ctypes.FreeLibrary (stdlib stub bound on Darwin)
 
     def convert(self, fmt, src, pixel=0, w=4, h=4, depth=1, pitch=16, image=16):
         row = w * pixel if pixel else ((w + 3) // 4) * 16
@@ -101,6 +101,7 @@ class BCTextureConversion(unittest.TestCase):
 
     @unittest.skipUnless(texture2ddecoder, "optional independent ASTC decoder")
     def test_alpha_plane(self):
+        assert texture2ddecoder is not None
         rng = random.Random(18)
         for _ in range(1024):
             src = rng.getrandbits(128).to_bytes(16, "little")

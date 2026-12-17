@@ -7,9 +7,7 @@
 // and Resident Evil 4 / PRAGMATA (Switch 2: 5-arg SaveScreenshot with ImageOrientation).
 // Offline/system-only album features (SaveCurrentScreenshot compositor capture, SaveAndShareScreenshot social upload, ShowAlbumFiles system applet) still return failure.
 #include "hle.h"
-#include <CoreFoundation/CoreFoundation.h>
-#include <CoreGraphics/CoreGraphics.h>
-#include <ImageIO/ImageIO.h>
+#include "shot_apple.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -111,18 +109,12 @@ static int album_write_png(const char *path, const uint8_t *rgba, size_t w, size
     CGDataProviderRef prov = cs ? CGDataProviderCreateWithData(NULL, rgba, w * h * 4, NULL) : NULL;
     CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaNoneSkipLast | (CGBitmapInfo)kCGBitmapByteOrderDefault;
     CGImageRef img = prov ? CGImageCreate(w, h, 8, 32, w * 4, cs, bi, prov, NULL, false, kCGRenderingIntentDefault) : NULL;
-    CFURLRef url = img ? CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false) : NULL;
-    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
-    int ok = 0;
-    if (dst) {
-        CGImageDestinationAddImage(dst, img, NULL);
-        ok = CGImageDestinationFinalize(dst) ? 1 : 0;
-    }
-    if (dst) CFRelease(dst);
-    if (url) CFRelease(url);
+    int ok = img ? (dm_shot_write_png(path, img) == DM_SHOT_PNG_OK) : 0;
+    int err = ok ? 0 : errno;
     if (img) CGImageRelease(img);
     if (prov) CGDataProviderRelease(prov);
     if (cs) CGColorSpaceRelease(cs);
+    if (!ok) errno = err;
     return ok;
 }
 
@@ -131,29 +123,24 @@ static Result album_errno_result(int err) {
 }
 
 static int album_publish_unique(const char *tmp, const char *dir, const char *stamp, char *final_path, size_t cap) {
-    pthread_mutex_lock(&g_album_mu);
-    int published = 0, last_err = EEXIST;
-    for (unsigned seq = 0; seq < 10000; seq++) {
-        int n = seq == 0 ? snprintf(final_path, cap, "%s/%s_%s.png", dir, stamp, DM_GAME_ID)
-                         : snprintf(final_path, cap, "%s/%s_%s_%02u.png", dir, stamp, DM_GAME_ID, seq);
-        if (n < 0 || (size_t)n >= cap) { last_err = ENAMETOOLONG; break; }
-        if (!link(tmp, final_path)) {
-            if (unlink(tmp)) LOG("album: could not remove temp file %s (errno=%d)", tmp, errno);
-            published = 1;
-            break;
-        }
-        if (errno == EEXIST) continue;
-        if (errno == ENOTSUP || errno == EPERM || errno == EACCES) {
-            struct stat st;
-            if (!lstat(final_path, &st)) continue;
-            if (errno != ENOENT) { last_err = errno; break; }
-            if (!rename(tmp, final_path)) { published = 1; break; }
-        }
-        last_err = errno;
-        break;
+    char stem[128];
+    if ((size_t)snprintf(stem, sizeof stem, "%s_%s", stamp, DM_GAME_ID) >= sizeof stem) {
+        errno = ENAMETOOLONG;
+        return -1;
     }
+    dm_shot_publish_opts opts = {
+        .suffix_style = DM_SHOT_SUFFIX_UNDERSCORE_02,
+        .seq_start = 0,
+        .seq_end = 9999,
+        .flags = DM_SHOT_PUBLISH_RENAME_FALLBACK,
+    };
+    pthread_mutex_lock(&g_album_mu);
+    int unlink_err = 0;
+    int rc = dm_shot_publish_unique(tmp, dir, stem, &opts, final_path, cap, &unlink_err);
+    int err = errno;
+    if (rc == 0 && unlink_err) LOG("album: could not remove temp file %s (errno=%d)", tmp, unlink_err);
     pthread_mutex_unlock(&g_album_mu);
-    if (!published) { errno = last_err; return -1; }
+    if (rc != 0) { errno = err; return -1; }
     return 0;
 }
 

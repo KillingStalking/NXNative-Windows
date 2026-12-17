@@ -133,7 +133,7 @@ struct ContentView: View {
             Button("Choose Source…") {
                 if let item = missingSourceGame {
                     missingSourceGame = nil
-                    pickSourceAndRebuild(item.game)
+                    OpenPanelHelper.pickSourceAndRebuild(for: item.game, state: state)
                 }
             }
             Button("Cancel", role: .cancel) { missingSourceGame = nil }
@@ -793,7 +793,7 @@ struct ContentView: View {
                 .controlSize(.small)
 
                 Button {
-                    pickScanFolder()
+                    OpenPanelHelper.pickLibraryFolder(title: "Choose Folder to Scan for Games", state: state)
                 } label: {
                     Label("Scan Folder", systemImage: "folder.badge.plus")
                 }
@@ -920,21 +920,9 @@ struct ContentView: View {
         case .queued, .running:
             break
         case .noSavedBuild:
-            pickSourceAndRebuild(game)
+            OpenPanelHelper.pickSourceAndRebuild(for: game, state: state)
         case .missingInput(let path):
             missingSourceGame = (game, path)
-        }
-    }
-
-    private func pickSourceAndRebuild(_ game: GameBundle) {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Source Folder or .nup File for \(game.name)"
-        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
-        panel.prompt = "Rebuild"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            _ = state.rebuild(game, withInputPath: url.path)
         }
     }
 
@@ -948,32 +936,32 @@ struct ContentView: View {
     // MARK: - Pickers & Drag-and-Drop
 
     private func pickRepoFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Select nxnative Repository Folder"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Select nxnative Repository Folder",
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) {
             state.repoRootPath = url.path
             state.runHealthCheck()
         }
     }
 
     private func pickInputPath() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Game Folder or Switch 2 .nup File"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Choose Game Folder or Switch 2 .nup File",
+            canChooseFiles: true,
+            canChooseDirectories: true
+        ) {
             state.buildConfig.inputPath = url.path
         }
     }
 
     private func pickKeysFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Select prod.keys"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = OpenPanelHelper.pickURL(
+            title: "Select prod.keys",
+            canChooseFiles: true,
+            canChooseDirectories: false
+        ) {
             state.buildConfig.keysPath = url.path
             state.defaultKeysPath = url.path
         }
@@ -989,38 +977,32 @@ struct ContentView: View {
     }
 
     private func pickFolderInto(_ binding: Binding<String>) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url { binding.wrappedValue = url.path }
-    }
-
-    private func pickFileInto(_ binding: Binding<String>) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url { binding.wrappedValue = url.path }
-    }
-
-    private func pickAppBundle() {
-        let panel = NSOpenPanel()
-        panel.title = "Select Built nxnative Mac App"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.applicationBundle]
-        if panel.runModal() == .OK {
-            _ = state.addAppBundles(at: panel.urls)
+        if let url = OpenPanelHelper.pickURL(
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) {
+            binding.wrappedValue = url.path
         }
     }
 
-    private func pickScanFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Folder to Scan for Games"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            state.addLibraryFolder(url)
+    private func pickFileInto(_ binding: Binding<String>) {
+        if let url = OpenPanelHelper.pickURL(
+            canChooseFiles: true,
+            canChooseDirectories: false
+        ) {
+            binding.wrappedValue = url.path
+        }
+    }
+
+    private func pickAppBundle() {
+        if let urls = OpenPanelHelper.pickURLs(
+            title: "Select Built nxnative Mac App",
+            canChooseFiles: true,
+            canChooseDirectories: false,
+            allowsMultipleSelection: true,
+            allowedContentTypes: [.applicationBundle]
+        ) {
+            _ = state.addAppBundles(at: urls)
         }
     }
 
@@ -1178,7 +1160,6 @@ private struct SimpleGameCard: View {
                     systemImage: "slider.horizontal.3",
                     accessibilityLabel: "Configure \(game.name)",
                     help: "Settings, cheats, saves, and logs",
-                    enforceMinimumTarget: false,
                     action: onConfigure
                 )
                 .buttonStyle(.bordered)

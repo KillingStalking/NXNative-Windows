@@ -33,7 +33,7 @@ These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the
 
 ### GUI, Mods, and Achievements
 
-- **Desktop GUI (Windows)** — Double-click `Build-IPA-GUI.bat` in the repository root. The launcher prefers Python 3.14 with Tk. Use the library to save games and options, queue builds and inspect progress or stage logs. Open the tool status indicator to install dependencies or extract the SDK from `Xcode_*.xip`.
+- **Desktop GUI (Windows)** — Double-click `Build-IPA-GUI.bat` in the repository root. The launcher supports Python 3.12+ with Tk while preferring 3.14. Use the library to save games and options, queue builds and inspect progress or stage logs. Open the tool status indicator to install dependencies or extract the SDK from `Xcode_*.xip`.
 - **Game mods (`win/mods.py`):** Place Switch-style mods in a `mods/` folder beside your game files (or pass `--mods <dir>`): `mods/<name>/exefs/<build ID>.ips` or `*.pchtxt`, `mods/<name>/romfs/...`, or Atmosphere's `mods/atmosphere/contents/<title ID>/exefs|romfs`. Code patches become verified rewriter cuts (profile fixes take precedence on overlap); RomFS mods overlay directly onto `RomFS.img` (or folder RomFS via hard links) with stamp-based reuse.
 - **Built-in Achievements (`dm/host/hle_achievements.c`, `dm/ios/Sources/DmAchievementsUI.m`):** Supports bundled (`dm/games/<title_id>/achievements.tsv` + `achievements_icons/`) and user-supplied (`Documents/achievements/<title_id>.tsv` + `icons/`) achievement sets with native toast banners, synthesized unlock chime, Steam-style rarity tiers, and an in-game Achievements viewer sheet. Three trigger modes are supported:
   - `hook[:<match_id>]` — automatic `OBS_ACHIEVEMENT` observation gates placed by `patch_nso.py` (currently GameMaker Studio 2 YYC scripts and Unity IL2CPP `AchievementData::OnAcquired` / `FlagInitStart`), with zero runtime code patching.
@@ -68,7 +68,7 @@ The detection rules are in `dm/games/profile_guess.py`. Most Switch titles (incl
 
 The [walkthrough](TUTORIAL.md) covers setup, the queue, per-game options and storage. Local settings and the last 200 builds live in `%LOCALAPPDATA%\NXNative`. They include local paths. The update check sends GitHub the installed commit ID for a checkout or requests the fork's release list for an archive. It never uploads game paths or keys.
 
-Run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `py -3.14 scripts/benchmark_windows.py` with the Metal tools and SDK installed to time a cold host shader build, an unchanged run and a one-source edit. It verifies the edited header against a clean build in a temporary directory. For an entire game, compare the stage timings in History on the first and second builds with the same options. Keep the work folder between runs to reuse extractions and compiled shaders.
+Install the pinned test dependencies with `py -3.14 -m pip install -r .github/requirements/win-tests.txt`, then run `py -3.14 -m unittest discover -s win/tests -v` for the builder tests. Run `py -3.14 scripts/benchmark_windows.py` with the Metal tools and SDK installed to time a cold host shader build, an unchanged run and a one-source edit. It verifies the edited header against a clean build in a temporary directory. For an entire game, compare the stage timings in History on the first and second builds with the same options. Keep the work folder between runs to reuse extractions and compiled shaders.
 
 On the fork, enable GitHub Actions for the following workflows.
 

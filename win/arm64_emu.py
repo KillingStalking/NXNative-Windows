@@ -7,8 +7,17 @@
 import struct
 from pathlib import Path
 try:
-    from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL
-    from unicorn.arm64_const import *
+    from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_PROT_ALL  # pyright: ignore[reportMissingImports]  # optional dependency
+    from unicorn.arm64_const import (  # pyright: ignore[reportMissingImports]  # optional dependency
+        UC_ARM64_REG_CPACR_EL1,
+        UC_ARM64_REG_LR,
+        UC_ARM64_REG_PC,
+        UC_ARM64_REG_SP,
+        UC_ARM64_REG_TPIDR_EL0,
+        UC_ARM64_REG_TPIDRRO_EL0,
+        UC_ARM64_REG_X0,
+        UC_ARM64_REG_X29,
+    )
 except ImportError as _e:
     raise ImportError('unicorn is required for ARM64 Oodle/LZ5/GLSLC emulation on Windows/Linux: run `python -m pip install unicorn`') from _e
 

@@ -19,6 +19,25 @@ typedef struct { uint64_t size, index; char title[24], version[40], build[40]; }
 enum { ROMFS_ID_OK, ROMFS_ID_NONE /* no expected identity: not a slim build */, ROMFS_ID_BAD /* the expected identity cannot be read */,
        ROMFS_ID_MISSING /* no image */, ROMFS_ID_UNREADABLE /* an image that is cut off or invalid */, ROMFS_ID_DIFFERENT };
 
+typedef enum {
+    ROMFS_STATUS_OK = 0,
+    ROMFS_STATUS_NONE,        /* no expected identity: not a slim build */
+    ROMFS_STATUS_BAD_ID,      /* bundled romfs.id cannot be read or parsed */
+    ROMFS_STATUS_MISSING,     /* no image file exists */
+    ROMFS_STATUS_INCOMPLETE,  /* image file is empty or truncated */
+    ROMFS_STATUS_UNREADABLE,  /* image file cannot be read or is not a DMROMFS1 image */
+    ROMFS_STATUS_MISMATCHED   /* complete valid image for another game or update */
+} romfs_status_kind;
+
+typedef struct {
+    int verdict;              /* ROMFS_ID_* verdict */
+    romfs_status_kind kind;   /* structured status distinguishing incomplete vs unreadable */
+    int err;                  /* errno from open/stat/read failure, else 0 */
+    uint64_t found_size;      /* actual file size on disk when the image exists */
+    romfs_id want;            /* expected identity from romfs.id */
+    romfs_id got;             /* computed identity when image is complete */
+} romfs_id_status;
+
 static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n multiple of 8
     for (size_t i = 0; i < n; i += 8) {
         uint64_t w = 0; for (int k = 7; k >= 0; k--) w = w << 8 | p[i + (size_t)k];
@@ -84,23 +103,84 @@ static int romfs_id_same(const romfs_id *a, const romfs_id *b) { return a->size 
 __attribute__((unused)) static void romfs_id_text(const romfs_id *x, char *buf, size_t cap) {   // the line romfs_id_parse reads (without the newline)
     snprintf(buf, cap, "DMROMFSID1 title=%s version=%s build=%s size=%" PRIu64 " index=%016" PRIx64, x->title, x->version, x->build, x->size, x->index);
 }
-// Checks the image against the identity file expected_path: want / got are filled as far as they could be read.
-static int romfs_id_check(const char *expected_path, const char *image_path, romfs_id *want, romfs_id *got) {
-    char text[512]; memset(want, 0, sizeof *want); memset(got, 0, sizeof *got);
-    FILE *f = fopen(expected_path, "r");
-    if (!f) return errno == ENOENT ? ROMFS_ID_NONE : ROMFS_ID_BAD;
-    size_t n = fread(text, 1, sizeof text - 1, f); fclose(f); text[n] = 0;
-    if (!romfs_id_parse(text, want)) return ROMFS_ID_BAD;
-    if (!romfs_id_of_image(image_path, got)) return errno == ENOENT ? ROMFS_ID_MISSING : ROMFS_ID_UNREADABLE;
-    return romfs_id_same(want, got) ? ROMFS_ID_OK : ROMFS_ID_DIFFERENT;
+static romfs_status_kind romfs_id_classify_failure(const char *image_path, uint64_t expected_size, uint64_t *found_size_out) {
+    int fd = open(image_path, O_RDONLY);
+    if (fd < 0) return ROMFS_STATUS_UNREADABLE;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) { close(fd); return ROMFS_STATUS_UNREADABLE; }
+    uint64_t sz = (uint64_t)st.st_size;
+    if (found_size_out) *found_size_out = sz;
+    if (sz == 0) { close(fd); return ROMFS_STATUS_INCOMPLETE; }
+    uint8_t h[32];
+    ssize_t r = pread(fd, h, sizeof h, 0);
+    close(fd);
+    if (r < 0) return ROMFS_STATUS_UNREADABLE;
+    if ((size_t)r < sizeof h) {
+        size_t cmp = (size_t)r < 8 ? (size_t)r : 8;
+        return memcmp(h, "DMROMFS1", cmp) == 0 ? ROMFS_STATUS_INCOMPLETE : ROMFS_STATUS_UNREADABLE;
+    }
+    if (memcmp(h, "DMROMFS1", 8) != 0) return ROMFS_STATUS_UNREADABLE;
+    uint64_t ioff = 0, isz = 0;
+    memcpy(&ioff, h + 8, 8);
+    memcpy(&isz, h + 16, 8);
+    if (ioff >= sizeof h && (ioff > sz || isz > sz - ioff || (expected_size > 0 && sz < expected_size)))
+        return ROMFS_STATUS_INCOMPLETE;
+    return ROMFS_STATUS_UNREADABLE;
 }
-// The player-facing text for a verdict other than OK / NONE. bundle_id names the app in the command that puts the right image on the phone.
+// Structured check of the image against expected_path: fills out with verdict, fine-grained status kind, found_size, want, and got.
+__attribute__((unused)) static int romfs_id_check_status(const char *expected_path, const char *image_path, romfs_id_status *out) {
+    memset(out, 0, sizeof *out);
+    FILE *f = fopen(expected_path, "r");
+    if (!f) {
+        out->err = errno;
+        out->verdict = errno == ENOENT ? ROMFS_ID_NONE : ROMFS_ID_BAD;
+        out->kind = errno == ENOENT ? ROMFS_STATUS_NONE : ROMFS_STATUS_BAD_ID;
+        return out->verdict;
+    }
+    char text[512];
+    size_t n = fread(text, 1, sizeof text - 1, f); fclose(f); text[n] = 0;
+    if (!romfs_id_parse(text, &out->want)) {
+        out->verdict = ROMFS_ID_BAD;
+        out->kind = ROMFS_STATUS_BAD_ID;
+        return out->verdict;
+    }
+    if (!romfs_id_of_image(image_path, &out->got)) {
+        out->err = errno;
+        if (errno == ENOENT) {
+            out->verdict = ROMFS_ID_MISSING;
+            out->kind = ROMFS_STATUS_MISSING;
+            return out->verdict;
+        }
+        out->verdict = ROMFS_ID_UNREADABLE;
+        out->kind = romfs_id_classify_failure(image_path, out->want.size, &out->found_size);
+        return out->verdict;
+    }
+    out->found_size = out->got.size;
+    if (romfs_id_same(&out->want, &out->got)) {
+        out->verdict = ROMFS_ID_OK;
+        out->kind = ROMFS_STATUS_OK;
+    } else {
+        out->verdict = ROMFS_ID_DIFFERENT;
+        out->kind = ROMFS_STATUS_MISMATCHED;
+    }
+    return out->verdict;
+}
+// Checks the image against the identity file expected_path: want / got are filled as far as they could be read.
+__attribute__((unused)) static int romfs_id_check(const char *expected_path, const char *image_path, romfs_id *want, romfs_id *got) {
+    romfs_id_status st;
+    int rc = romfs_id_check_status(expected_path, image_path, &st);
+    if (want) *want = st.want;
+    if (got) *got = st.got;
+    return rc;
+}
+// The player-facing text for a verdict other than OK / NONE. Platform-neutral recovery guidance for Documents/romfs.img.
 __attribute__((unused)) static void romfs_id_message(int rc, const romfs_id *want, const romfs_id *got, const char *bundle_id, char *buf, size_t cap) {
+    (void)bundle_id;
     char w[160]; snprintf(w, sizeof w, "%s %s (build %s, %" PRIu64 " bytes, index %016" PRIx64 ")", want->title, want->version, want->build, want->size, want->index);
     const char *what = rc == ROMFS_ID_MISSING ? "There is no game file image on this device." : rc == ROMFS_ID_UNREADABLE ? "The game file image on this device is incomplete or invalid."
                      : rc == ROMFS_ID_DIFFERENT ? "The game file image on this device is for another version." : "This app's game file identity (romfs.id) cannot be read; install the app again.";
     int n = snprintf(buf, cap, "%s Expected: %s.", what, w);
     if (rc == ROMFS_ID_DIFFERENT && n > 0 && (size_t)n < cap) n += snprintf(buf + n, cap - (size_t)n, " Found: %" PRIu64 " bytes, index %016" PRIx64 ".", got->size, got->index);
     if (rc != ROMFS_ID_BAD && n > 0 && (size_t)n < cap)
-        snprintf(buf + n, cap - (size_t)n, " On the Mac run: scripts/push_romfs.sh <device UDID> %s <RomFS.img> (build_ipa_from_nsp.py prints the whole command).", bundle_id);
+        snprintf(buf + n, cap - (size_t)n, " Use Import RomFS image in the app or copy romfs.img into Documents/romfs.img, then tap Check again.");
 }

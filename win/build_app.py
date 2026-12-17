@@ -9,6 +9,7 @@
 #   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d, opus, spirv-cross)
 import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
+from typing import NoReturn
 
 WIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(WIN))
@@ -26,7 +27,7 @@ from tool_inputs import ARM32_OUTPUT_EXTS
 
 
 def t(msg): print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
-def die(msg): t(f'FAIL: {msg}'); sys.exit(1)
+def die(msg) -> NoReturn: t(f'FAIL: {msg}'); sys.exit(1)
 
 
 def shim_env(env=None):
@@ -51,7 +52,7 @@ def build_host_msl(out_h):
     if not msl_srcs: die('no dm/gfx/msl/*.metal sources found')
     out_h = Path(out_h)
     out_h.parent.mkdir(parents=True, exist_ok=True)
-    ios_min = tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+    ios_min = str(tc.setting('ios_deployment', tc.IOS_DEPLOYMENT) or tc.IOS_DEPLOYMENT)
     r = subprocess.run([sys.executable, str(DM / 'gfx/tools/host_msl.py'), '--sdk', 'iphoneos', '--min', ios_min, str(out_h), *map(str, msl_srcs)],
                        capture_output=True, text=True, env=dict(shim_env(), NXW_HOST_MSL_CACHE=str(out_h.parent / 'cache')))
     if r.returncode:
@@ -286,7 +287,7 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None
         use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, ex_resolved)
         key_src = csig + '\0' + str(f) + '\0' + '\0'.join(flags)
         key = hashlib.sha256(key_src.encode()).hexdigest()[:12]
-        out_dir = shared_obj_dir if use_shared else obj_dir
+        out_dir = shared_obj_dir if (use_shared and shared_obj_dir is not None) else obj_dir
         o = out_dir / f'{f.stem}-{key}.o'
         objs.append(o)
         if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o, mtime_cache):
@@ -441,7 +442,7 @@ def make_icons(src, app):
             return True
     except OSError:
         cdir = None
-    try: from PIL import Image
+    try: from PIL import Image  # pyright: ignore[reportMissingImports]  # optional Pillow dependency
     except ImportError: t('no app icon: Pillow is not installed (pip install pillow); the home-screen icon stays blank'); return False
     try:
         im = Image.open(src).convert('RGB')
@@ -545,10 +546,9 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     for m in mods:
         fixups = patched / f'{m}.fixups.tsv'
         if not fixups.is_file(): die(f'missing rewritten module file {fixups}')
-        is_arm32 = prof.get('arch', '') == '32' or any(
-            re.match(r'^# ARCH\s+(?:0x)?32(?:\s|$)', ln) for ln in fixups.read_text(encoding='utf-8', errors='replace').splitlines()
-        )
-        exts = ARM32_OUTPUT_EXTS if is_arm32 else ('patched.bin', 'fixups.tsv')
+        is_arm32 = any(re.match(r'^# ARCH\s+(?:0x)?32(?:\s|$)', ln)
+                       for ln in fixups.read_text(encoding='utf-8', errors='replace').splitlines())
+        exts = ARM32_OUTPUT_EXTS if is_arm32 else ('patched.bin',)
         for ext in exts:
             module_file = patched / f'{m}.{ext}'
             if not module_file.is_file(): die(f'missing rewritten module file {module_file}')
@@ -623,7 +623,7 @@ def apply_launcher_defaults(path, spec):
 def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False, extra_patched=()):
     gd = prof.dir
     td.mkdir(parents=True, exist_ok=True)
-    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
+    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.exefs.tsv'):
         for f in patched.glob(pat): shutil.copy2(f, td)
     if (patched / 'nro.tsv').exists(): shutil.copy2(patched / 'nro.tsv', td)
     if gfx in ('vulkan', 'gl', 'none'):
@@ -651,6 +651,19 @@ def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=Fal
         apply_launcher_defaults(td / 'launcher.json', env['NXW_LAUNCHER_DEFAULTS'])
     if vnacp and Path(vnacp).is_file(): shutil.copy2(vnacp, td / 'control.nacp')
     else: t(f'[RED] no control data at {vnacp}: fs::GetCacheStorageMax fails in the app')
+
+
+def resolve_pso_gpus(env=None):
+    """Resolve offline pipeline archive GPU architectures from DM_PSO_GPUS via game.py pso-gpus."""
+    return py(DM / 'games/game.py', 'pso-gpus', env=env)
+
+
+def pso_skip_message(env, gpus, has_shader_pairs):
+    """Format the offline pipeline archive skip log message matching dm/ios/tools/build_ipa.sh."""
+    reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
+    if not has_shader_pairs:
+        reason += ', no shader_pairs.tsv'
+    return f'no pipeline archive ({reason})'
 
 
 def probe_metal_tt(gpus, osmin):
@@ -798,11 +811,9 @@ def main():
 
     # Offline Metal 4 pipeline archive (pso_offline.py with metal-tt)
     pso = None
-    try:
-        gpus = gm.ios_pso_gpus(env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else None, explicit_name='DM_PSO_GPUS')
-    except ValueError as e:
-        die(f'game profile {prof0.dir}: pipeline archive GPUs (DM_PSO_GPUS): {e}')
-    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
+    gpus = resolve_pso_gpus(env)
+    has_shader_pairs = (prof0.dir / 'shader_pairs.tsv').exists()
+    if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and has_shader_pairs:
         pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
         tt_err = probe_metal_tt(gpus, pso_osmin)
         if tt_err and not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower() and env.get('NXW_PSO_AUTO_FALLBACK', '1') != '0':
@@ -821,7 +832,7 @@ def main():
             t(f'pipeline archive for {gpus} (metal-tt, iOS {pso_osmin}; minutes when its inputs changed)')
             r = subprocess.run(
                 [sys.executable, str(DM / 'gfx/tools/pso_offline.py'), '--game', game, '--msl', str(msl_ios0 / msldir0),
-                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus, '--os-min', pso_osmin],
+                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus, '--os-min', str(pso_osmin)],
                 env=shim_env()
             )
             if r.returncode:
@@ -829,10 +840,7 @@ def main():
                 shutil.rmtree(pso, ignore_errors=True)
                 pso = None
     elif gfx0 == 'nvn':
-        reason = f'DM_PSO_GPUS={gpus or "empty"}' if 'DM_PSO_GPUS' in env else 'DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one'
-        if not (prof0.dir / 'shader_pairs.tsv').exists():
-            reason += ', no shader_pairs.tsv'
-        t(f'no pipeline archive ({reason})')
+        t(pso_skip_message(env, gpus, has_shader_pairs))
 
     if env.get('DM_ENV_FILE'): shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
     if env.get('DM_IOS_VARIANT'):
@@ -871,7 +879,7 @@ def main():
     if rt:
         rt.parent.mkdir(parents=True, exist_ok=True)
         rt_src = WIN / 'ios/compat_rt.c'
-        rt_sig = _clang_sig(clang, sdk) + '\0' + tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+        rt_sig = _clang_sig(clang, sdk) + '\0' + str(tc.setting('ios_deployment', tc.IOS_DEPLOYMENT) or tc.IOS_DEPLOYMENT)
         rt_stamp = rt.with_suffix('.sig')
         if not (rt.is_file() and rt.stat().st_mtime >= rt_src.stat().st_mtime and rt_stamp.is_file() and rt_stamp.read_text(encoding='utf-8').strip() == rt_sig):
             r = subprocess.run([str(clang), '-target', f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}',
@@ -920,7 +928,7 @@ def main():
             f'{P}/romfs.img', f'{P}/romfs.id', f'{P}/html', f'{P}/jit', f'{P}/romfs_programs', f'{P}/pso', f'{P}/mods']
     mod_overlays = mod_overlay_maps(env.get('DM_IOS_ROMFS_OVERLAY'))
     has_aoc = bool(aoc and aoc.is_dir() and any(aoc.iterdir()))
-    if has_aoc: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
+    if has_aoc and aoc is not None: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
 
     maps = []
     if programs:

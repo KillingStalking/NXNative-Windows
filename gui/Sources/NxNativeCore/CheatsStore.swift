@@ -46,21 +46,15 @@ public struct CheatsOverview: Sendable, Equatable {
 }
 
 public enum CheatsStore {
-    /// Resolves the effective cheats root matching `dm/mac/launcher.c` and `dm/host/hle_cheats.c`:
-    /// `DM_CHEATS` across inherited environment, player `env.txt`, and bundle `env.txt` (key presence wins per layer;
-    /// empty falls through), then `DM_ROOT` across the same layers (with `/cheats`), else `defaultCheatsURL`.
-    /// Relative paths resolve against `applicationSupportURL`, where the launcher chdirs before starting `dmhost`.
+    /// Resolves the effective cheats root using pre-merged `envOverrides`, matching `dm/mac/launcher.c` and
+    /// `dm/host/hle_cheats.c`: `DM_CHEATS` across inherited environment and `envOverrides`, then `DM_ROOT`
+    /// (with `/cheats`), else `defaultCheatsURL`.
     public static func resolveCheatsFolder(
         defaultCheatsURL: URL,
         applicationSupportURL: URL,
-        playerEnvURL: URL,
-        bundleEnvURL: URL,
+        envOverrides: [String: String],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let envOverrides = PreferencesStore.mergedEnvOverrides(
-            playerEnvURL: playerEnvURL,
-            bundleEnvURL: bundleEnvURL
-        )
         func effectiveEnv(_ key: String) -> String? {
             if let inherited = environment[key] {
                 return inherited.isEmpty ? nil : inherited
@@ -80,6 +74,42 @@ public enum CheatsStore {
                 .standardizedFileURL
         }
         return defaultCheatsURL.standardizedFileURL
+    }
+
+    public static func resolveCheatsFolder(
+        for game: GameBundle,
+        envOverrides: [String: String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        resolveCheatsFolder(
+            defaultCheatsURL: game.cheatsURL,
+            applicationSupportURL: game.applicationSupportURL,
+            envOverrides: envOverrides,
+            environment: environment
+        )
+    }
+
+    /// Resolves the effective cheats root matching `dm/mac/launcher.c` and `dm/host/hle_cheats.c`:
+    /// `DM_CHEATS` across inherited environment, player `env.txt`, and bundle `env.txt` (key presence wins per layer;
+    /// empty falls through), then `DM_ROOT` across the same layers (with `/cheats`), else `defaultCheatsURL`.
+    /// Relative paths resolve against `applicationSupportURL`, where the launcher chdirs before starting `dmhost`.
+    public static func resolveCheatsFolder(
+        defaultCheatsURL: URL,
+        applicationSupportURL: URL,
+        playerEnvURL: URL,
+        bundleEnvURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let envOverrides = PreferencesStore.mergedEnvOverrides(
+            playerEnvURL: playerEnvURL,
+            bundleEnvURL: bundleEnvURL
+        )
+        return resolveCheatsFolder(
+            defaultCheatsURL: defaultCheatsURL,
+            applicationSupportURL: applicationSupportURL,
+            envOverrides: envOverrides,
+            environment: environment
+        )
     }
 
     public static func resolveCheatsFolder(

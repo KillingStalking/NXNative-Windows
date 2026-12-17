@@ -15,6 +15,29 @@
 #import "DmAchievementsUI.h"
 #include "achievements.h"
 
+// ---------- Accessibility & Dynamic Type helpers (mirrors win/ios/Launcher.m) ----------
+
+static UIFont *ach_scaled_font(CGFloat size, UIFontWeight weight, UIFontTextStyle style) {
+    UIFont *base = [UIFont systemFontOfSize:size weight:weight];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base];
+}
+
+static UIFont *ach_scaled_mono_font(CGFloat size, UIFontWeight weight, UIFontTextStyle style) {
+    UIFont *base = [UIFont monospacedDigitSystemFontOfSize:size weight:weight];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base];
+}
+
+static void ach_post_a11y_announcement(NSString *message) {
+    if (!message.length) return;
+    if ([NSThread isMainThread]) {
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+        });
+    }
+}
+
 // ---------- Rarity tiers (Steam-style global player %) ----------
 
 typedef NS_ENUM(NSInteger, DmAchTier) {
@@ -261,8 +284,21 @@ static UIViewController *ach_top_vc(void) {
         _cornerRadiusValue = 11.0;
         self.clipsToBounds = YES;
         self.layer.cornerRadius = _cornerRadiusValue;
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(reduceMotionDidChange:)
+                                                     name:UIAccessibilityReduceMotionStatusDidChangeNotification
+                                                   object:nil];
     }
     return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)reduceMotionDidChange:(NSNotification *)note {
+    (void)note;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        [_gradLayer removeAnimationForKey:@"shimmer"];
+    }
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -289,13 +325,16 @@ static UIViewController *ach_top_vc(void) {
             (id)[UIColor colorWithRed:1.00 green:0.96 blue:0.64 alpha:1.0].CGColor,
             (id)[UIColor colorWithRed:0.88 green:0.52 blue:0.06 alpha:0.95].CGColor,
         ];
-        CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"startPoint"];
-        anim.fromValue = [NSValue valueWithCGPoint:CGPointMake(-0.5, 0)];
-        anim.toValue   = [NSValue valueWithCGPoint:CGPointMake(1.0, 1.0)];
-        anim.duration = 2.6;
-        anim.autoreverses = YES;
-        anim.repeatCount = HUGE_VALF;
-        [g addAnimation:anim forKey:@"shimmer"];
+        if (!UIAccessibilityIsReduceMotionEnabled()) {
+            CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"startPoint"];
+            anim.fromValue = [NSValue valueWithCGPoint:CGPointMake(-0.5, 0)];
+            anim.toValue   = [NSValue valueWithCGPoint:CGPointMake(1.0, 1.0)];
+            anim.duration = 2.2;
+            anim.autoreverses = YES;
+            anim.repeatCount = 1.0f; // 2.2s * 2 = 4.4s total (< 5s WCAG 2.2 SC 2.2.2)
+            anim.removedOnCompletion = YES;
+            [g addAnimation:anim forKey:@"shimmer"];
+        }
     } else if (tier == DmAchTierGold) {
         g.colors = @[
             (id)[UIColor colorWithRed:1.00 green:0.84 blue:0.32 alpha:0.95].CGColor,
@@ -461,22 +500,26 @@ static UIViewController *ach_top_vc(void) {
     UILabel *eyebrow = [UILabel new];
     eyebrow.translatesAutoresizingMaskIntoConstraints = NO;
     eyebrow.text = item.eyebrow;
-    eyebrow.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightBold];
+    eyebrow.font = ach_scaled_font(9.5, UIFontWeightBold, UIFontTextStyleCaption2);
+    eyebrow.adjustsFontForContentSizeCategory = YES;
+    eyebrow.numberOfLines = 0;
     eyebrow.textColor = ach_tier_accent(tier);
 
     UILabel *titleLbl = [UILabel new];
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     titleLbl.text = item.title;
-    titleLbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    titleLbl.font = ach_scaled_font(14.0, UIFontWeightSemibold, UIFontTextStyleSubheadline);
+    titleLbl.adjustsFontForContentSizeCategory = YES;
+    titleLbl.numberOfLines = 0;
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
 
     UILabel *descLbl = [UILabel new];
     descLbl.translatesAutoresizingMaskIntoConstraints = NO;
     descLbl.text = item.desc;
-    descLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    descLbl.font = ach_scaled_font(11.0, UIFontWeightRegular, UIFontTextStyleCaption1);
+    descLbl.adjustsFontForContentSizeCategory = YES;
+    descLbl.numberOfLines = 0;
     descLbl.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
-    descLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     descLbl.hidden = (item.desc.length == 0);
 
     UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[eyebrow, titleLbl, descLbl]];
@@ -486,7 +529,8 @@ static UIViewController *ach_top_vc(void) {
 
     UILabel *pctLbl = [UILabel new];
     pctLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    pctLbl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightBold];
+    pctLbl.font = ach_scaled_mono_font(11.0, UIFontWeightBold, UIFontTextStyleCaption1);
+    pctLbl.adjustsFontForContentSizeCategory = YES;
     pctLbl.textAlignment = NSTextAlignmentCenter;
     pctLbl.textColor = ach_tier_accent(tier);
     pctLbl.backgroundColor = ach_tier_bg(tier);
@@ -530,6 +574,8 @@ static UIViewController *ach_top_vc(void) {
 
         [iconBox.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10.0],
         [iconBox.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
+        [iconBox.topAnchor constraintGreaterThanOrEqualToAnchor:cv.topAnchor constant:9.0],
+        [iconBox.bottomAnchor constraintLessThanOrEqualToAnchor:cv.bottomAnchor constant:-9.0],
         [iconBox.widthAnchor constraintEqualToConstant:42.0],
         [iconBox.heightAnchor constraintEqualToConstant:42.0],
 
@@ -545,35 +591,56 @@ static UIViewController *ach_top_vc(void) {
         [pctLbl.leadingAnchor constraintEqualToAnchor:textStack.trailingAnchor constant:8.0],
         [pctLbl.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-12.0],
         [pctLbl.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
-        [pctLbl.heightAnchor constraintEqualToConstant:22.0],
+        [pctLbl.topAnchor constraintGreaterThanOrEqualToAnchor:cv.topAnchor constant:9.0],
+        [pctLbl.bottomAnchor constraintLessThanOrEqualToAnchor:cv.bottomAnchor constant:-9.0],
+        [pctLbl.heightAnchor constraintGreaterThanOrEqualToConstant:22.0],
     ]];
-
-    shadowWrap.alpha = 0.0;
-    shadowWrap.transform = CGAffineTransformMakeTranslation(0, -48.0);
 
     UINotificationFeedbackGenerator *fb = [UINotificationFeedbackGenerator new];
     [fb notificationOccurred:UINotificationFeedbackTypeSuccess];
     ach_play_chime();
 
-    [UIView animateWithDuration:0.42 delay:0.0 usingSpringWithDamping:0.82 initialSpringVelocity:0.4
-                        options:UIViewAnimationOptionCurveEaseOut animations:^{
+    NSMutableArray<NSString *> *a11yParts = [NSMutableArray array];
+    if (item.eyebrow.length) [a11yParts addObject:item.eyebrow];
+    if (item.title.length) [a11yParts addObject:item.title];
+    if (item.desc.length) [a11yParts addObject:item.desc];
+    if (item.globalPct > 0.0f) {
+        [a11yParts addObject:[NSString stringWithFormat:@"%.1f percent of players", item.globalPct]];
+    }
+    ach_post_a11y_announcement([a11yParts componentsJoinedByString:@". "]);
+
+    if (UIAccessibilityIsReduceMotionEnabled()) {
         shadowWrap.alpha = 1.0;
         shadowWrap.transform = CGAffineTransformIdentity;
-    } completion:^(BOOL finished) {
-        (void)finished;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-                shadowWrap.alpha = 0.0;
-                shadowWrap.transform = CGAffineTransformMakeTranslation(0, -34.0);
-            } completion:^(BOOL done) {
-                (void)done;
-                [shadowWrap removeFromSuperview];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [self showNext];
-                });
-            }];
+            [shadowWrap removeFromSuperview];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self showNext];
+            });
         });
-    }];
+    } else {
+        shadowWrap.alpha = 0.0;
+        shadowWrap.transform = CGAffineTransformMakeTranslation(0, -48.0);
+        [UIView animateWithDuration:0.42 delay:0.0 usingSpringWithDamping:0.82 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            shadowWrap.alpha = 1.0;
+            shadowWrap.transform = CGAffineTransformIdentity;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                    shadowWrap.alpha = 0.0;
+                    shadowWrap.transform = CGAffineTransformMakeTranslation(0, -34.0);
+                } completion:^(BOOL done) {
+                    (void)done;
+                    [shadowWrap removeFromSuperview];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [self showNext];
+                    });
+                }];
+            });
+        }];
+    }
 }
 
 @end
@@ -648,6 +715,9 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 @implementation DmAchCardCell
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+
         _cardBg = [UIView new];
         _cardBg.translatesAutoresizingMaskIntoConstraints = NO;
         _cardBg.layer.cornerRadius = 13.0;
@@ -681,26 +751,33 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
         _titleLabel = [UILabel new];
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
-        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.font = ach_scaled_font(13.0, UIFontWeightSemibold, UIFontTextStyleSubheadline);
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
+        _titleLabel.numberOfLines = 0;
 
         _descLabel = [UILabel new];
         _descLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _descLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
-        _descLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _descLabel.font = ach_scaled_font(11.0, UIFontWeightRegular, UIFontTextStyleCaption1);
+        _descLabel.adjustsFontForContentSizeCategory = YES;
+        _descLabel.numberOfLines = 0;
 
         _tierBadge = [UILabel new];
         _tierBadge.translatesAutoresizingMaskIntoConstraints = NO;
-        _tierBadge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightBold];
+        _tierBadge.font = ach_scaled_mono_font(9.5, UIFontWeightBold, UIFontTextStyleCaption2);
+        _tierBadge.adjustsFontForContentSizeCategory = YES;
+        _tierBadge.numberOfLines = 0;
         _tierBadge.layer.cornerRadius = 5.0;
         _tierBadge.layer.borderWidth = 0.75;
         _tierBadge.clipsToBounds = YES;
         [_tierBadge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [_tierBadge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
         _revealedTag = [UILabel new];
         _revealedTag.translatesAutoresizingMaskIntoConstraints = NO;
         _revealedTag.text = @"Revealed";
-        _revealedTag.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
+        _revealedTag.font = ach_scaled_font(9.5, UIFontWeightMedium, UIFontTextStyleCaption2);
+        _revealedTag.adjustsFontForContentSizeCategory = YES;
+        _revealedTag.numberOfLines = 0;
         _revealedTag.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.85];
         _revealedTag.hidden = YES;
 
@@ -727,6 +804,8 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
             [_iconFrame.leadingAnchor constraintEqualToAnchor:_cardBg.leadingAnchor constant:9.0],
             [_iconFrame.centerYAnchor constraintEqualToAnchor:_cardBg.centerYAnchor],
+            [_iconFrame.topAnchor constraintGreaterThanOrEqualToAnchor:_cardBg.topAnchor constant:9.0],
+            [_iconFrame.bottomAnchor constraintLessThanOrEqualToAnchor:_cardBg.bottomAnchor constant:-9.0],
             [_iconFrame.widthAnchor constraintEqualToConstant:50.0],
             [_iconFrame.heightAnchor constraintEqualToConstant:50.0],
 
@@ -747,16 +826,30 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
             [textStack.leadingAnchor constraintEqualToAnchor:_iconFrame.trailingAnchor constant:10.0],
             [textStack.trailingAnchor constraintEqualToAnchor:_cardBg.trailingAnchor constant:-10.0],
+            [textStack.topAnchor constraintGreaterThanOrEqualToAnchor:_cardBg.topAnchor constant:8.0],
+            [textStack.bottomAnchor constraintLessThanOrEqualToAnchor:_cardBg.bottomAnchor constant:-8.0],
             [textStack.centerYAnchor constraintEqualToAnchor:_cardBg.centerYAnchor],
 
-            [_tierBadge.heightAnchor constraintEqualToConstant:17.0],
+            [_tierBadge.heightAnchor constraintGreaterThanOrEqualToConstant:17.0],
         ]];
     }
     return self;
 }
 
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.transform = CGAffineTransformIdentity;
+    self.cardBg.alpha = 1.0;
+}
+
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        self.transform = CGAffineTransformIdentity;
+        self.cardBg.alpha = highlighted ? 0.80 : 1.0;
+        return;
+    }
+    self.cardBg.alpha = 1.0;
     [UIView animateWithDuration:0.12 animations:^{
         self.transform = highlighted ? CGAffineTransformMakeScale(0.97, 0.97) : CGAffineTransformIdentity;
     }];
@@ -774,6 +867,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 @property (nonatomic) BOOL isLandscapeLayout;
 
 // Sidebar widgets
+@property (strong) UIView *progCard;
 @property (strong) DmRingView *ring;
 @property (strong) UILabel *countLabel;
 @property (strong) UILabel *pctLabel;
@@ -807,6 +901,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 @property (nonatomic) BOOL globalRevealHidden;
 @property (strong) NSMutableSet<NSString *> *revealedIds;
 @property (nonatomic) NSInteger selectedAchIndex;
+@property (strong) NSIndexPath *lastSelectedIndexPath;
 @property (strong) NSDateFormatter *dateFmt;
 @end
 
@@ -867,6 +962,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         [_sidebar.topAnchor constraintEqualToAnchor:_mainContainer.topAnchor],
         [_sidebar.leadingAnchor constraintEqualToAnchor:_mainContainer.leadingAnchor],
         [_sidebar.trailingAnchor constraintEqualToAnchor:_mainContainer.trailingAnchor],
+        [_sidebar.heightAnchor constraintLessThanOrEqualToAnchor:_mainContainer.heightAnchor multiplier:0.45],
 
         [_rightPane.topAnchor constraintEqualToAnchor:_sidebar.bottomAnchor constant:12.0],
         [_rightPane.bottomAnchor constraintEqualToAnchor:_mainContainer.bottomAnchor],
@@ -882,6 +978,23 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     [super viewDidLayoutSubviews];
     [self updateOrientationLayoutForSize:self.view.bounds.size];
     [_collectionView.collectionViewLayout invalidateLayout];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection &&
+        ![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
+        [_collectionView.collectionViewLayout invalidateLayout];
+    }
+}
+
+- (BOOL)accessibilityPerformEscape {
+    if (_detailScrim && !_detailScrim.hidden) {
+        [self dismissDetail];
+        return YES;
+    }
+    [self closeSelf];
+    return YES;
 }
 
 - (void)updateOrientationLayoutForSize:(CGSize)sz {
@@ -904,20 +1017,32 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _sidebar.layer.cornerRadius = 18.0;
     _sidebar.layer.borderWidth = 1.0;
     _sidebar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    _sidebar.clipsToBounds = YES;
     [_mainContainer addSubview:_sidebar];
+
+    UIScrollView *sidebarScroll = [UIScrollView new];
+    sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    sidebarScroll.alwaysBounceVertical = NO;
+    sidebarScroll.showsVerticalScrollIndicator = YES;
+    [_sidebar addSubview:sidebarScroll];
 
     const char *gname = dm_ach_game_name();
     UILabel *gameLbl = [UILabel new];
     gameLbl.translatesAutoresizingMaskIntoConstraints = NO;
     gameLbl.text = [(gname && *gname) ? [NSString stringWithUTF8String:gname] : @"Game" uppercaseString];
-    gameLbl.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
-    gameLbl.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    gameLbl.font = ach_scaled_font(10.0, UIFontWeightBold, UIFontTextStyleCaption2);
+    gameLbl.adjustsFontForContentSizeCategory = YES;
+    gameLbl.numberOfLines = 0;
+    gameLbl.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
 
     UILabel *hdrLbl = [UILabel new];
     hdrLbl.translatesAutoresizingMaskIntoConstraints = NO;
     hdrLbl.text = @"Achievements";
-    hdrLbl.font = [UIFont systemFontOfSize:16.5 weight:UIFontWeightBold];
+    hdrLbl.font = ach_scaled_font(16.5, UIFontWeightBold, UIFontTextStyleHeadline);
+    hdrLbl.adjustsFontForContentSizeCategory = YES;
+    hdrLbl.numberOfLines = 0;
     hdrLbl.textColor = UIColor.whiteColor;
+    hdrLbl.accessibilityTraits |= UIAccessibilityTraitHeader;
 
     // Progress card (ring + counts)
     UIView *progCard = [UIView new];
@@ -926,6 +1051,9 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     progCard.layer.cornerRadius = 12.0;
     progCard.layer.borderWidth = 1.0;
     progCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.06].CGColor;
+    progCard.isAccessibilityElement = YES;
+    progCard.accessibilityTraits = UIAccessibilityTraitStaticText;
+    _progCard = progCard;
 
     _ring = [DmRingView new];
     _ring.translatesAutoresizingMaskIntoConstraints = NO;
@@ -933,12 +1061,16 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
     _countLabel = [UILabel new];
     _countLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _countLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.0 weight:UIFontWeightBold];
+    _countLabel.font = ach_scaled_mono_font(15.0, UIFontWeightBold, UIFontTextStyleSubheadline);
+    _countLabel.adjustsFontForContentSizeCategory = YES;
+    _countLabel.numberOfLines = 0;
     _countLabel.textColor = UIColor.whiteColor;
 
     _pctLabel = [UILabel new];
     _pctLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _pctLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+    _pctLabel.font = ach_scaled_font(11.0, UIFontWeightMedium, UIFontTextStyleCaption1);
+    _pctLabel.adjustsFontForContentSizeCategory = YES;
+    _pctLabel.numberOfLines = 0;
     _pctLabel.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.95];
 
     UIStackView *progText = [[UIStackView alloc] initWithArrangedSubviews:@[_countLabel, _pctLabel]];
@@ -950,12 +1082,16 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     [NSLayoutConstraint activateConstraints:@[
         [_ring.leadingAnchor constraintEqualToAnchor:progCard.leadingAnchor constant:10.0],
         [_ring.centerYAnchor constraintEqualToAnchor:progCard.centerYAnchor],
+        [_ring.topAnchor constraintGreaterThanOrEqualToAnchor:progCard.topAnchor constant:8.0],
+        [_ring.bottomAnchor constraintLessThanOrEqualToAnchor:progCard.bottomAnchor constant:-8.0],
         [_ring.widthAnchor constraintEqualToConstant:44.0],
         [_ring.heightAnchor constraintEqualToConstant:44.0],
-        [progCard.heightAnchor constraintEqualToConstant:60.0],
+        [progCard.heightAnchor constraintGreaterThanOrEqualToConstant:60.0],
 
         [progText.leadingAnchor constraintEqualToAnchor:_ring.trailingAnchor constant:10.0],
         [progText.trailingAnchor constraintEqualToAnchor:progCard.trailingAnchor constant:-10.0],
+        [progText.topAnchor constraintGreaterThanOrEqualToAnchor:progCard.topAnchor constant:8.0],
+        [progText.bottomAnchor constraintLessThanOrEqualToAnchor:progCard.bottomAnchor constant:-8.0],
         [progText.centerYAnchor constraintEqualToAnchor:progCard.centerYAnchor],
     ]];
 
@@ -970,7 +1106,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _filterControl = [[UISegmentedControl alloc] initWithItems:@[@"All", @"Earned", @"Locked"]];
     _filterControl.translatesAutoresizingMaskIntoConstraints = NO;
     _filterControl.selectedSegmentIndex = 0;
-    [_filterControl addTarget:self action:@selector(reloadData) forControlEvents:UIControlEventValueChanged];
+    [_filterControl addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
 
     // Show Hidden / Hide Spoilers toggle button
     _globalHiddenBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -979,7 +1115,11 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _globalHiddenBtn.layer.cornerRadius = 9.0;
     _globalHiddenBtn.layer.borderWidth = 1.0;
     _globalHiddenBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
-    _globalHiddenBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    _globalHiddenBtn.titleLabel.font = ach_scaled_font(12.0, UIFontWeightSemibold, UIFontTextStyleFootnote);
+    _globalHiddenBtn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _globalHiddenBtn.titleLabel.numberOfLines = 0;
+    _globalHiddenBtn.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _globalHiddenBtn.contentEdgeInsets = UIEdgeInsetsMake(8.0, 10.0, 8.0, 10.0);
     [_globalHiddenBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     _globalHiddenBtn.tintColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0];
     [_globalHiddenBtn addTarget:self action:@selector(toggleGlobalHidden) forControlEvents:UIControlEventTouchUpInside];
@@ -988,14 +1128,21 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     UILabel *tapHint = [UILabel new];
     tapHint.translatesAutoresizingMaskIntoConstraints = NO;
     tapHint.text = @"Tap card for details";
-    tapHint.font = [UIFont systemFontOfSize:10.5];
-    tapHint.textColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+    tapHint.font = ach_scaled_font(10.5, UIFontWeightRegular, UIFontTextStyleCaption2);
+    tapHint.adjustsFontForContentSizeCategory = YES;
+    tapHint.numberOfLines = 0;
+    tapHint.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];
 
     UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     resetBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [resetBtn setTitle:@"Reset" forState:UIControlStateNormal];
     [resetBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:0.9] forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    resetBtn.titleLabel.font = ach_scaled_font(11.0, UIFontWeightSemibold, UIFontTextStyleCaption1);
+    resetBtn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    resetBtn.titleLabel.numberOfLines = 0;
+    resetBtn.contentEdgeInsets = UIEdgeInsetsMake(8.0, 10.0, 8.0, 10.0);
+    [resetBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [resetBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [resetBtn addTarget:self action:@selector(confirmReset) forControlEvents:UIControlEventTouchUpInside];
 
     UIView *footerRow = [UIView new];
@@ -1004,10 +1151,15 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     [footerRow addSubview:resetBtn];
     [NSLayoutConstraint activateConstraints:@[
         [tapHint.leadingAnchor constraintEqualToAnchor:footerRow.leadingAnchor constant:2.0],
+        [tapHint.trailingAnchor constraintLessThanOrEqualToAnchor:resetBtn.leadingAnchor constant:-6.0],
+        [tapHint.topAnchor constraintGreaterThanOrEqualToAnchor:footerRow.topAnchor],
+        [tapHint.bottomAnchor constraintLessThanOrEqualToAnchor:footerRow.bottomAnchor],
         [tapHint.centerYAnchor constraintEqualToAnchor:footerRow.centerYAnchor],
         [resetBtn.trailingAnchor constraintEqualToAnchor:footerRow.trailingAnchor constant:-2.0],
         [resetBtn.topAnchor constraintEqualToAnchor:footerRow.topAnchor],
         [resetBtn.bottomAnchor constraintEqualToAnchor:footerRow.bottomAnchor],
+        [resetBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44.0],
+        [resetBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
     ]];
 
     UIView *spacer = [UIView new];
@@ -1022,14 +1174,25 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     [sideStack setCustomSpacing:2.0 afterView:gameLbl];
     [sideStack setCustomSpacing:6.0 afterView:_globalHiddenBtn];
     sideStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sidebar addSubview:sideStack];
+    [sidebarScroll addSubview:sideStack];
+
+    NSLayoutConstraint *sidebarScrollHeight = [sidebarScroll.frameLayoutGuide.heightAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.heightAnchor];
+    sidebarScrollHeight.priority = UILayoutPriorityDefaultHigh - 1;
 
     [NSLayoutConstraint activateConstraints:@[
-        [sideStack.topAnchor constraintEqualToAnchor:_sidebar.topAnchor constant:12.0],
-        [sideStack.bottomAnchor constraintEqualToAnchor:_sidebar.bottomAnchor constant:-10.0],
-        [sideStack.leadingAnchor constraintEqualToAnchor:_sidebar.leadingAnchor constant:12.0],
-        [sideStack.trailingAnchor constraintEqualToAnchor:_sidebar.trailingAnchor constant:-12.0],
-        [_globalHiddenBtn.heightAnchor constraintEqualToConstant:32.0],
+        [sidebarScroll.topAnchor constraintEqualToAnchor:_sidebar.topAnchor],
+        [sidebarScroll.bottomAnchor constraintEqualToAnchor:_sidebar.bottomAnchor],
+        [sidebarScroll.leadingAnchor constraintEqualToAnchor:_sidebar.leadingAnchor],
+        [sidebarScroll.trailingAnchor constraintEqualToAnchor:_sidebar.trailingAnchor],
+        sidebarScrollHeight,
+
+        [sideStack.topAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.topAnchor constant:12.0],
+        [sideStack.bottomAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.bottomAnchor constant:-10.0],
+        [sideStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:12.0],
+        [sideStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-12.0],
+        [sideStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-24.0],
+        [_globalHiddenBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44.0],
+        [_globalHiddenBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
     ]];
 }
 
@@ -1044,18 +1207,20 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
     _gridHeaderLabel = [UILabel new];
     _gridHeaderLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _gridHeaderLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-    _gridHeaderLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+    _gridHeaderLabel.font = ach_scaled_font(12.0, UIFontWeightSemibold, UIFontTextStyleFootnote);
+    _gridHeaderLabel.adjustsFontForContentSizeCategory = YES;
+    _gridHeaderLabel.numberOfLines = 0;
+    _gridHeaderLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
     [topBar addSubview:_gridHeaderLabel];
 
     // Clean top-right X close button (clearly dismisses the Achievements screen)
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     closeBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-    closeBtn.layer.cornerRadius = 16.0;
+    closeBtn.layer.cornerRadius = 22.0;
     closeBtn.layer.borderWidth = 1.0;
     closeBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightBold];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightBold];
     [closeBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:cfg] forState:UIControlStateNormal];
     closeBtn.tintColor = [UIColor colorWithWhite:0.92 alpha:1.0];
     closeBtn.accessibilityLabel = @"Close Achievements";
@@ -1080,15 +1245,18 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         [topBar.topAnchor constraintEqualToAnchor:_rightPane.topAnchor],
         [topBar.leadingAnchor constraintEqualToAnchor:_rightPane.leadingAnchor],
         [topBar.trailingAnchor constraintEqualToAnchor:_rightPane.trailingAnchor],
-        [topBar.heightAnchor constraintEqualToConstant:34.0],
+        [topBar.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
 
         [_gridHeaderLabel.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:2.0],
+        [_gridHeaderLabel.trailingAnchor constraintLessThanOrEqualToAnchor:closeBtn.leadingAnchor constant:-8.0],
+        [_gridHeaderLabel.topAnchor constraintGreaterThanOrEqualToAnchor:topBar.topAnchor constant:4.0],
+        [_gridHeaderLabel.bottomAnchor constraintLessThanOrEqualToAnchor:topBar.bottomAnchor constant:-4.0],
         [_gridHeaderLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
 
         [closeBtn.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor],
         [closeBtn.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-        [closeBtn.widthAnchor constraintEqualToConstant:32.0],
-        [closeBtn.heightAnchor constraintEqualToConstant:32.0],
+        [closeBtn.widthAnchor constraintEqualToConstant:44.0],
+        [closeBtn.heightAnchor constraintEqualToConstant:44.0],
 
         [_collectionView.topAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:6.0],
         [_collectionView.bottomAnchor constraintEqualToAnchor:_rightPane.bottomAnchor],
@@ -1103,6 +1271,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _detailScrim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
     _detailScrim.hidden = YES;
     _detailScrim.alpha = 0.0;
+    _detailScrim.accessibilityViewIsModal = YES;
     UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(scrimTapped:)];
     [_detailScrim addGestureRecognizer:bgTap];
     [self.view addSubview:_detailScrim];
@@ -1118,8 +1287,17 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _detailCard.layer.shadowRadius = 22.0f;
     [_detailScrim addSubview:_detailCard];
 
+    UIScrollView *detScroll = [UIScrollView new];
+    detScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    detScroll.alwaysBounceVertical = NO;
+    detScroll.showsVerticalScrollIndicator = YES;
+    detScroll.clipsToBounds = YES;
+    detScroll.layer.cornerRadius = 20.0;
+    [_detailCard addSubview:detScroll];
+
     _detIconFrame = [DmRarityFrameView new];
     _detIconFrame.translatesAutoresizingMaskIntoConstraints = NO;
+    _detIconFrame.isAccessibilityElement = NO;
 
     _detIconView = [UIImageView new];
     _detIconView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1145,14 +1323,18 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
     _detTierPill = [UILabel new];
     _detTierPill.translatesAutoresizingMaskIntoConstraints = NO;
-    _detTierPill.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
+    _detTierPill.font = ach_scaled_font(10.5, UIFontWeightBold, UIFontTextStyleCaption2);
+    _detTierPill.adjustsFontForContentSizeCategory = YES;
+    _detTierPill.numberOfLines = 0;
     _detTierPill.layer.cornerRadius = 9.0;
     _detTierPill.layer.borderWidth = 0.85;
     _detTierPill.clipsToBounds = YES;
 
     _detStatusPill = [UILabel new];
     _detStatusPill.translatesAutoresizingMaskIntoConstraints = NO;
-    _detStatusPill.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    _detStatusPill.font = ach_scaled_font(10.5, UIFontWeightSemibold, UIFontTextStyleCaption2);
+    _detStatusPill.adjustsFontForContentSizeCategory = YES;
+    _detStatusPill.numberOfLines = 0;
     _detStatusPill.layer.cornerRadius = 9.0;
     _detStatusPill.layer.borderWidth = 0.85;
     _detStatusPill.clipsToBounds = YES;
@@ -1164,14 +1346,17 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
     _detTitleLabel = [UILabel new];
     _detTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _detTitleLabel.font = [UIFont systemFontOfSize:17.5 weight:UIFontWeightBold];
+    _detTitleLabel.font = ach_scaled_font(17.5, UIFontWeightBold, UIFontTextStyleHeadline);
+    _detTitleLabel.adjustsFontForContentSizeCategory = YES;
     _detTitleLabel.textColor = UIColor.whiteColor;
     _detTitleLabel.numberOfLines = 0;
+    _detTitleLabel.accessibilityTraits |= UIAccessibilityTraitHeader;
 
     _detDescLabel = [UILabel new];
     _detDescLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _detDescLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
-    _detDescLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    _detDescLabel.font = ach_scaled_font(13.0, UIFontWeightRegular, UIFontTextStyleSubheadline);
+    _detDescLabel.adjustsFontForContentSizeCategory = YES;
+    _detDescLabel.textColor = [UIColor colorWithWhite:0.80 alpha:1.0];
     _detDescLabel.numberOfLines = 0;
 
     UIStackView *headText = [[UIStackView alloc] initWithArrangedSubviews:@[pills, _detTitleLabel, _detDescLabel]];
@@ -1211,13 +1396,15 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         [headText.trailingAnchor constraintEqualToAnchor:topRow.trailingAnchor],
         [headText.bottomAnchor constraintEqualToAnchor:topRow.bottomAnchor],
 
-        [_detTierPill.heightAnchor constraintEqualToConstant:20.0],
-        [_detStatusPill.heightAnchor constraintEqualToConstant:20.0],
+        [_detTierPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0],
+        [_detStatusPill.heightAnchor constraintGreaterThanOrEqualToConstant:20.0],
     ]];
 
     // Global Steam % progress bar section
     _detPctSection = [UIView new];
     _detPctSection.translatesAutoresizingMaskIntoConstraints = NO;
+    _detPctSection.isAccessibilityElement = YES;
+    _detPctSection.accessibilityTraits = UIAccessibilityTraitStaticText;
 
     UIView *divider = [UIView new];
     divider.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1227,14 +1414,19 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     UILabel *pctTitle = [UILabel new];
     pctTitle.translatesAutoresizingMaskIntoConstraints = NO;
     pctTitle.text = @"Global Steam players unlocked";
-    pctTitle.font = [UIFont systemFontOfSize:11.5];
-    pctTitle.textColor = [UIColor colorWithWhite:0.58 alpha:1.0];
+    pctTitle.font = ach_scaled_font(11.5, UIFontWeightRegular, UIFontTextStyleCaption1);
+    pctTitle.adjustsFontForContentSizeCategory = YES;
+    pctTitle.numberOfLines = 0;
+    pctTitle.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
     [_detPctSection addSubview:pctTitle];
 
     _detPctValueLabel = [UILabel new];
     _detPctValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _detPctValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightBold];
+    _detPctValueLabel.font = ach_scaled_mono_font(12.0, UIFontWeightBold, UIFontTextStyleFootnote);
+    _detPctValueLabel.adjustsFontForContentSizeCategory = YES;
     _detPctValueLabel.textColor = UIColor.whiteColor;
+    [_detPctValueLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_detPctValueLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [_detPctSection addSubview:_detPctValueLabel];
 
     _detPctBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
@@ -1252,6 +1444,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
         [pctTitle.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:10.0],
         [pctTitle.leadingAnchor constraintEqualToAnchor:_detPctSection.leadingAnchor],
+        [pctTitle.trailingAnchor constraintLessThanOrEqualToAnchor:_detPctValueLabel.leadingAnchor constant:-8.0],
 
         [_detPctValueLabel.centerYAnchor constraintEqualToAnchor:pctTitle.centerYAnchor],
         [_detPctValueLabel.trailingAnchor constraintEqualToAnchor:_detPctSection.trailingAnchor],
@@ -1265,8 +1458,10 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
     _detMetaLabel = [UILabel new];
     _detMetaLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _detMetaLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
-    _detMetaLabel.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    _detMetaLabel.font = ach_scaled_font(11.5, UIFontWeightMedium, UIFontTextStyleCaption1);
+    _detMetaLabel.adjustsFontForContentSizeCategory = YES;
+    _detMetaLabel.numberOfLines = 0;
+    _detMetaLabel.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];
 
     // Action buttons row (Reveal/Hide for hidden achievements + Close)
     _detRevealBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1275,19 +1470,23 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _detRevealBtn.layer.cornerRadius = 10.0;
     _detRevealBtn.layer.borderWidth = 1.0;
     _detRevealBtn.layer.borderColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.45].CGColor;
-    _detRevealBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _detRevealBtn.titleLabel.font = ach_scaled_font(12.5, UIFontWeightSemibold, UIFontTextStyleFootnote);
+    _detRevealBtn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _detRevealBtn.titleLabel.numberOfLines = 0;
     [_detRevealBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.88 blue:0.48 alpha:1.0] forState:UIControlStateNormal];
-    _detRevealBtn.contentEdgeInsets = UIEdgeInsetsMake(7, 13, 7, 13);
+    _detRevealBtn.contentEdgeInsets = UIEdgeInsetsMake(10, 14, 10, 14);
     [_detRevealBtn addTarget:self action:@selector(toggleSelectedHiddenReveal) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *detCloseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     detCloseBtn.translatesAutoresizingMaskIntoConstraints = NO;
     detCloseBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
     detCloseBtn.layer.cornerRadius = 10.0;
-    detCloseBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    detCloseBtn.titleLabel.font = ach_scaled_font(12.5, UIFontWeightSemibold, UIFontTextStyleFootnote);
+    detCloseBtn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    detCloseBtn.titleLabel.numberOfLines = 0;
     [detCloseBtn setTitle:@"Close" forState:UIControlStateNormal];
     [detCloseBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    detCloseBtn.contentEdgeInsets = UIEdgeInsetsMake(7, 16, 7, 16);
+    detCloseBtn.contentEdgeInsets = UIEdgeInsetsMake(10, 16, 10, 16);
     [detCloseBtn addTarget:self action:@selector(dismissDetail) forControlEvents:UIControlEventTouchUpInside];
 
     UIView *btnSpacer = [UIView new];
@@ -1301,7 +1500,10 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     cardStack.axis = UILayoutConstraintAxisVertical;
     cardStack.spacing = 12.0;
     cardStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [_detailCard addSubview:cardStack];
+    [detScroll addSubview:cardStack];
+
+    NSLayoutConstraint *detScrollHeight = [detScroll.frameLayoutGuide.heightAnchor constraintEqualToAnchor:detScroll.contentLayoutGuide.heightAnchor];
+    detScrollHeight.priority = UILayoutPriorityDefaultHigh;
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -1312,15 +1514,29 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
         [_detailCard.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [_detailCard.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [_detailCard.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:16.0],
+        [_detailCard.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16.0],
         [_detailCard.widthAnchor constraintLessThanOrEqualToConstant:450.0],
         [_detailCard.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:20.0],
         [_detailCard.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-20.0],
         [_detailCard.widthAnchor constraintGreaterThanOrEqualToConstant:300.0],
 
-        [cardStack.topAnchor constraintEqualToAnchor:_detailCard.topAnchor constant:16.0],
-        [cardStack.bottomAnchor constraintEqualToAnchor:_detailCard.bottomAnchor constant:-16.0],
-        [cardStack.leadingAnchor constraintEqualToAnchor:_detailCard.leadingAnchor constant:16.0],
-        [cardStack.trailingAnchor constraintEqualToAnchor:_detailCard.trailingAnchor constant:-16.0],
+        [detScroll.topAnchor constraintEqualToAnchor:_detailCard.topAnchor],
+        [detScroll.bottomAnchor constraintEqualToAnchor:_detailCard.bottomAnchor],
+        [detScroll.leadingAnchor constraintEqualToAnchor:_detailCard.leadingAnchor],
+        [detScroll.trailingAnchor constraintEqualToAnchor:_detailCard.trailingAnchor],
+        detScrollHeight,
+
+        [cardStack.topAnchor constraintEqualToAnchor:detScroll.contentLayoutGuide.topAnchor constant:16.0],
+        [cardStack.bottomAnchor constraintEqualToAnchor:detScroll.contentLayoutGuide.bottomAnchor constant:-16.0],
+        [cardStack.leadingAnchor constraintEqualToAnchor:detScroll.contentLayoutGuide.leadingAnchor constant:16.0],
+        [cardStack.trailingAnchor constraintEqualToAnchor:detScroll.contentLayoutGuide.trailingAnchor constant:-16.0],
+        [cardStack.widthAnchor constraintEqualToAnchor:detScroll.frameLayoutGuide.widthAnchor constant:-32.0],
+
+        [_detRevealBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44.0],
+        [_detRevealBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
+        [detCloseBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44.0],
+        [detCloseBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
     ]];
 }
 
@@ -1339,19 +1555,26 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     v.layer.cornerRadius = 9.0;
     v.layer.borderWidth = 0.8;
     v.layer.borderColor = ach_tier_border(tier).CGColor;
+    v.isAccessibilityElement = YES;
+    v.accessibilityTraits = UIAccessibilityTraitStaticText;
+    v.accessibilityLabel = [NSString stringWithFormat:@"%@ tier: %d of %d unlocked", ach_tier_name(tier), done, total];
 
     UILabel *num = [UILabel new];
     num.translatesAutoresizingMaskIntoConstraints = NO;
     num.text = [NSString stringWithFormat:@"%d/%d", done, total];
-    num.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightBold];
+    num.font = ach_scaled_mono_font(11.5, UIFontWeightBold, UIFontTextStyleCaption1);
+    num.adjustsFontForContentSizeCategory = YES;
+    num.numberOfLines = 0;
     num.textColor = ach_tier_accent(tier);
     num.textAlignment = NSTextAlignmentCenter;
 
     UILabel *lbl = [UILabel new];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = (tier == DmAchTierUltraRare) ? @"Ultra" : ach_tier_name(tier);
-    lbl.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
-    lbl.textColor = [ach_tier_accent(tier) colorWithAlphaComponent:0.80];
+    lbl.font = ach_scaled_font(9.5, UIFontWeightMedium, UIFontTextStyleCaption2);
+    lbl.adjustsFontForContentSizeCategory = YES;
+    lbl.numberOfLines = 0;
+    lbl.textColor = [ach_tier_accent(tier) colorWithAlphaComponent:0.88];
     lbl.textAlignment = NSTextAlignmentCenter;
 
     UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[num, lbl]];
@@ -1376,6 +1599,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     _ring.progress = total > 0 ? (float)unlocked / (float)total : 0.0f;
     _countLabel.text = [NSString stringWithFormat:@"%d / %d", unlocked, total];
     _pctLabel.text = [NSString stringWithFormat:@"%d%% completed", pct];
+    _progCard.accessibilityLabel = [NSString stringWithFormat:@"Achievement progress: %d of %d unlocked, %d percent completed", unlocked, total, pct];
 
     int tTotal[5] = {0}, tDone[5] = {0};
     int hiddenLockedCount = 0;
@@ -1432,14 +1656,26 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     [_collectionView reloadData];
 }
 
+- (void)filterChanged {
+    [self reloadData];
+    NSInteger seg = _filterControl.selectedSegmentIndex;
+    NSString *filterName = (seg == 1) ? @"Earned" : (seg == 2) ? @"Locked" : @"All";
+    ach_post_a11y_announcement([NSString stringWithFormat:@"Showing %@ achievements, %lu shown",
+                                filterName, (unsigned long)_filteredIndexes.count]);
+}
+
 - (void)toggleGlobalHidden {
     _globalRevealHidden = !_globalRevealHidden;
     if (!_globalRevealHidden) [_revealedIds removeAllObjects];
     [self reloadData];
     if (_selectedAchIndex >= 0) [self presentDetailForIndex:_selectedAchIndex animated:NO];
+    NSString *msg = _globalRevealHidden
+        ? [NSString stringWithFormat:@"Hidden achievements revealed, %lu shown", (unsigned long)_filteredIndexes.count]
+        : [NSString stringWithFormat:@"Hidden achievements masked, %lu shown", (unsigned long)_filteredIndexes.count];
+    ach_post_a11y_announcement(msg);
 }
 
-- (void)closeSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)closeSelf { [self dismissViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled() completion:nil]; }
 
 - (void)confirmReset {
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Reset Achievements?"
@@ -1452,8 +1688,9 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         [_revealedIds removeAllObjects];
         _globalRevealHidden = NO;
         [self reloadData];
+        ach_post_a11y_announcement([NSString stringWithFormat:@"Achievements reset, 0 of %d unlocked", dm_ach_count()]);
     }]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [self presentViewController:ac animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 
 // ---------- Detail Modal ----------
@@ -1521,6 +1758,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         _detPctValueLabel.text = [NSString stringWithFormat:@"%.1f%%", info.global_pct];
         _detPctBar.progress = MAX(0.03f, MIN(1.0f, info.global_pct / 100.0f));
         _detPctBar.progressTintColor = ach_tier_accent(tier);
+        _detPctSection.accessibilityLabel = [NSString stringWithFormat:@"Global Steam players unlocked: %.1f percent", info.global_pct];
     } else {
         _detPctSection.hidden = YES;
     }
@@ -1534,7 +1772,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         _detMetaLabel.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.90];
     } else {
         _detMetaLabel.text = @"Not yet unlocked on this device";
-        _detMetaLabel.textColor = [UIColor colorWithWhite:0.52 alpha:1.0];
+        _detMetaLabel.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];
     }
 
     if (!isUnlocked && info.hidden) {
@@ -1544,15 +1782,24 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         _detRevealBtn.hidden = YES;
     }
 
-    if (animated && _detailScrim.hidden) {
+    if (_detailScrim.hidden) {
         _detailScrim.hidden = NO;
-        _detailScrim.alpha = 0.0;
-        _detailCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
-        [UIView animateWithDuration:0.24 delay:0.0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
-                            options:UIViewAnimationOptionCurveEaseOut animations:^{
-            self.detailScrim.alpha = 1.0;
-            self.detailCard.transform = CGAffineTransformIdentity;
-        } completion:nil];
+        if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+            _detailScrim.alpha = 0.0;
+            _detailCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
+            [UIView animateWithDuration:0.24 delay:0.0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
+                                options:UIViewAnimationOptionCurveEaseOut animations:^{
+                self.detailScrim.alpha = 1.0;
+                self.detailCard.transform = CGAffineTransformIdentity;
+            } completion:^(BOOL finished) {
+                (void)finished;
+                UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.detTitleLabel);
+            }];
+        } else {
+            _detailScrim.alpha = 1.0;
+            _detailCard.transform = CGAffineTransformIdentity;
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.detTitleLabel);
+        }
     }
 }
 
@@ -1580,6 +1827,13 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     }
     [self reloadData];
     [self presentDetailForIndex:_selectedAchIndex animated:NO];
+    BOOL nowMasked = [self isMasked:&info];
+    NSString *msg = nowMasked
+        ? @"Hidden achievement details masked"
+        : [NSString stringWithFormat:@"Revealed hidden achievement: %@. %@",
+           [NSString stringWithUTF8String:info.title],
+           [NSString stringWithUTF8String:info.desc]];
+    ach_post_a11y_announcement(msg);
 }
 
 - (void)scrimTapped:(UITapGestureRecognizer *)gr {
@@ -1589,6 +1843,17 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
 
 - (void)dismissDetail {
     _selectedAchIndex = -1;
+    UIView *focusTarget = _lastSelectedIndexPath
+        ? [_collectionView cellForItemAtIndexPath:_lastSelectedIndexPath]
+        : nil;
+    if (!focusTarget) focusTarget = _collectionView;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        self.detailScrim.alpha = 0.0;
+        self.detailScrim.hidden = YES;
+        self.detailCard.transform = CGAffineTransformIdentity;
+        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, focusTarget);
+        return;
+    }
     [UIView animateWithDuration:0.18 animations:^{
         self.detailScrim.alpha = 0.0;
         self.detailCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
@@ -1596,6 +1861,7 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
         (void)finished;
         self.detailScrim.hidden = YES;
         self.detailCard.transform = CGAffineTransformIdentity;
+        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, focusTarget);
     }];
 }
 
@@ -1636,9 +1902,9 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     cell.lockOverlay.hidden = !(masked && iconImg != nil);
 
     cell.titleLabel.text = masked ? @"Hidden Achievement" : [NSString stringWithUTF8String:info.title];
-    cell.titleLabel.textColor = isUnlocked ? UIColor.whiteColor : [UIColor colorWithWhite:0.68 alpha:1.0];
+    cell.titleLabel.textColor = isUnlocked ? UIColor.whiteColor : [UIColor colorWithWhite:0.74 alpha:1.0];
     cell.descLabel.text = masked ? @"Tap to reveal or keep playing" : [NSString stringWithUTF8String:info.desc];
-    cell.descLabel.textColor = isUnlocked ? [UIColor colorWithWhite:0.70 alpha:1.0] : [UIColor colorWithWhite:0.46 alpha:1.0];
+    cell.descLabel.textColor = isUnlocked ? [UIColor colorWithWhite:0.76 alpha:1.0] : [UIColor colorWithWhite:0.66 alpha:1.0];
 
     if (tier != DmAchTierNone) {
         cell.tierBadge.hidden = NO;
@@ -1649,23 +1915,74 @@ void front_achievement_unlocked(const char *id, const char *title, const char *d
     } else {
         cell.tierBadge.hidden = YES;
     }
-    cell.revealedTag.hidden = !(!isUnlocked && info.hidden && !masked);
+    BOOL isRevealed = (!isUnlocked && info.hidden && !masked);
+    cell.revealedTag.hidden = !isRevealed;
+
+    NSMutableArray<NSString *> *a11yParts = [NSMutableArray array];
+    if (cell.titleLabel.text.length) [a11yParts addObject:cell.titleLabel.text];
+    if (isUnlocked) {
+        [a11yParts addObject:@"Unlocked"];
+    } else if (info.hidden) {
+        [a11yParts addObject:(masked ? @"Hidden, locked" : @"Hidden, revealed, locked")];
+    } else {
+        [a11yParts addObject:@"Locked"];
+    }
+    if (cell.descLabel.text.length) [a11yParts addObject:cell.descLabel.text];
+    if (tier != DmAchTierNone) {
+        [a11yParts addObject:[NSString stringWithFormat:@"%@ tier, %.1f percent of players", ach_tier_name(tier), info.global_pct]];
+    }
+    cell.isAccessibilityElement = YES;
+    cell.accessibilityTraits = UIAccessibilityTraitButton;
+    cell.accessibilityLabel = [a11yParts componentsJoinedByString:@", "];
+    cell.accessibilityHint = masked ? @"Opens details to reveal this hidden achievement" : @"Opens achievement details";
     return cell;
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     (void)collectionView;
+    _lastSelectedIndexPath = indexPath;
     int idx = _filteredIndexes[indexPath.item].intValue;
     [self presentDetailForIndex:idx animated:YES];
 }
 
 - (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    (void)collectionViewLayout; (void)indexPath;
+    (void)collectionViewLayout;
     CGFloat w = collectionView.bounds.size.width;
-    int cols = (w >= 410.0) ? 2 : 1;
+    BOOL isAX = UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+    int cols = (!isAX && w >= 410.0) ? 2 : 1;
     CGFloat spacing = 8.0 * (cols - 1);
-    CGFloat itemW = floor((w - spacing) / cols);
-    return CGSizeMake(MAX(itemW, 140.0), 70.0);
+    CGFloat itemW = MAX(floor((w - spacing) / cols), 140.0);
+
+    CGFloat textW = MAX(itemW - (9.0 + 50.0 + 10.0 + 10.0), 60.0);
+    UIFont *titleFont = ach_scaled_font(13.0, UIFontWeightSemibold, UIFontTextStyleSubheadline);
+    UIFont *descFont  = ach_scaled_font(11.0, UIFontWeightRegular, UIFontTextStyleCaption1);
+    UIFont *badgeFont = ach_scaled_mono_font(9.5, UIFontWeightBold, UIFontTextStyleCaption2);
+
+    NSString *titleText = @"Achievement";
+    NSString *descText = @"";
+    if (indexPath.item < (NSInteger)_filteredIndexes.count) {
+        dm_ach_info_t info;
+        if (dm_ach_get(_filteredIndexes[indexPath.item].intValue, &info)) {
+            BOOL masked = [self isMasked:&info];
+            titleText = masked ? @"Hidden Achievement" : [NSString stringWithUTF8String:info.title];
+            descText  = masked ? @"Tap to reveal or keep playing" : [NSString stringWithUTF8String:info.desc];
+        }
+    }
+
+    NSStringDrawingOptions opts = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
+    CGFloat titleH = ceil([titleText boundingRectWithSize:CGSizeMake(textW, CGFLOAT_MAX)
+                                                  options:opts
+                                               attributes:@{ NSFontAttributeName: titleFont }
+                                                  context:nil].size.height);
+    CGFloat descH = descText.length
+        ? ceil([descText boundingRectWithSize:CGSizeMake(textW, CGFLOAT_MAX)
+                                      options:opts
+                                   attributes:@{ NSFontAttributeName: descFont }
+                                      context:nil].size.height)
+        : 0.0;
+    CGFloat badgeH = MAX(17.0, ceil(badgeFont.lineHeight) + 4.0);
+    CGFloat contentH = titleH + 2.5 + descH + 2.5 + badgeH + 16.0;
+    return CGSizeMake(itemW, MAX(70.0, contentH));
 }
 
 @end
@@ -1677,6 +1994,6 @@ void dm_achievements_show(void) {
         DmAchievementsVC *vc = [DmAchievementsVC new];
         vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
         vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-        [top presentViewController:vc animated:YES completion:nil];
+        [top presentViewController:vc animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
     });
 }
