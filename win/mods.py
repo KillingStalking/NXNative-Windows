@@ -13,30 +13,209 @@ sys.path.insert(0, str(HERE.parent / 'dm/tools'))
 NSO_HEADER = 0x100   # IPS offsets count the NSO header (Atmosphere's convention)
 
 
-def find(mods_dir):
-    """(code patch files, romfs folders) under mods_dir"""
+def _mod_key(path, root):
+    """Canonical mod ID relative to mods_dir (supports top-level mods and Atmosphere title-scoped mods)."""
+    try:
+        rel = Path(path).resolve().relative_to(root)
+    except ValueError:
+        return Path(path).name
+    parts = rel.parts
+    if not parts:
+        return Path(path).name
+    if len(parts) >= 3 and parts[0].lower() == 'atmosphere' and parts[1].lower() in ('contents', 'exefs_patches'):
+        return '/'.join(parts[:3])
+    return parts[0]
+
+
+def _mod_display_name(mod_id):
+    parts = mod_id.split('/')
+    if len(parts) >= 3 and parts[0].lower() == 'atmosphere' and parts[1].lower() in ('contents', 'exefs_patches'):
+        return f'{parts[2]} (Atmosphere)'
+    return mod_id
+
+
+def _patch_build_ids(patch_file):
+    """Extract unique lowercase hex build IDs declared by an .ips filename or .pchtxt @nsobid- lines."""
+    pf = Path(patch_file)
+    if pf.suffix.lower() == '.pchtxt':
+        bids = []
+        try:
+            text = pf.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return []
+        for raw in text.splitlines():
+            line = raw.split('//')[0].strip()
+            if not line:
+                continue
+            low = line.lower()
+            if low.startswith('@nsobid-'):
+                bid = re.sub(r'[^0-9a-f]', '', low[8:])
+                if bid and bid not in bids:
+                    bids.append(bid)
+            elif low.startswith('@stop'):
+                break
+        return bids
+    bid = re.sub(r'[^0-9a-f]', '', pf.stem.lower())
+    return [bid] if bid else []
+
+
+def _match_build_id(bid, headers):
+    return next((k for k in headers if bid and (bid.startswith(k) or k.startswith(bid[:32]))), None)
+
+
+def game_module_headers(build_dir, version=''):
+    """Read 0x50-byte NSO headers from an existing extracted ExeFS inside build_dir without decompressing."""
+    if not build_dir:
+        return {}
+    root = Path(build_dir)
+    if not root.is_dir():
+        return {}
+    cands = []
+    if version:
+        cands.extend([root / 'extract' / version / 'ExeFS', root / 'extract' / version / 'exefs'])
+    extract_dir = root / 'extract'
+    if extract_dir.is_dir():
+        subs = [p for p in extract_dir.iterdir() if p.is_dir()]
+        def _ver_key(p):
+            m = re.fullmatch(r'v(\d+)', p.name, re.I)
+            return (1, int(m.group(1)), p.name) if m else (0, -1, p.name)
+        for sub in sorted(subs, key=_ver_key, reverse=True):
+            for name in ('ExeFS', 'exefs'):
+                c = sub / name
+                if c not in cands:
+                    cands.append(c)
+    cands.extend([root / 'ExeFS', root / 'exefs', root])
+    for cand in cands:
+        if not cand.is_dir():
+            continue
+        try:
+            names = [p.name for p in sorted(cand.iterdir()) if p.is_file()]
+        except OSError:
+            continue
+        hdrs = _module_headers(cand, names)
+        if hdrs:
+            return hdrs
+    return {}
+
+
+def _raw_find(mods_dir):
     mods_dir = Path(mods_dir)
-    if not mods_dir.is_dir(): return [], []
+    if not mods_dir.is_dir():
+        return [], []
     patches, romfs = [], []
     for dp, dns, fns in os.walk(mods_dir):
         for d in list(dns):
-            if d.lower() == 'romfs': romfs.append(Path(dp) / d); dns.remove(d)   # its contents are files to overlay, not more mods
+            if d.lower() == 'romfs':
+                romfs.append(Path(dp) / d)
+                dns.remove(d)   # its contents are files to overlay, not more mods
         for f in fns:
             if f.lower().endswith(('.ips', '.pchtxt')) and Path(dp).name.lower() == 'exefs' or f.lower().endswith('.pchtxt'):
                 patches.append(Path(dp) / f)
     return sorted(set(patches)), sorted(romfs)
 
 
-def summarize(mods_dir):
+def discover(mods_dir, *, headers=None, build_dir=None, version=''):
+    """Discover all top-level and Atmosphere title-scoped mods with type, patch count, and Build ID status."""
+    mods_dir = Path(mods_dir)
+    if not mods_dir.is_dir():
+        return []
+    patches, romfs = _raw_find(mods_dir)
+    root = mods_dir.resolve()
+    by_id = {}
+    for p in patches:
+        mid = _mod_key(p, root)
+        by_id.setdefault(mid, {'patches': [], 'romfs': []})['patches'].append(p)
+    for r in romfs:
+        mid = _mod_key(r, root)
+        by_id.setdefault(mid, {'patches': [], 'romfs': []})['romfs'].append(r)
+
+    hdrs = headers if headers is not None else (game_module_headers(build_dir, version=version) if build_dir else {})
+    entries = []
+    for mid in sorted(by_id, key=lambda s: (s.casefold(), s)):
+        p_list = sorted(by_id[mid]['patches'])
+        r_list = sorted(by_id[mid]['romfs'])
+        has_code, has_romfs = bool(p_list), bool(r_list)
+        ctype = 'both' if (has_code and has_romfs) else ('code' if has_code else 'romfs')
+        bids = []
+        for pf in p_list:
+            for b in _patch_build_ids(pf):
+                if b not in bids:
+                    bids.append(b)
+        matched_modules = []
+        if not has_code:
+            bstatus = 'none'
+        elif not hdrs:
+            bstatus = 'unverified'
+        else:
+            for b in bids:
+                hit = _match_build_id(b, hdrs)
+                if hit:
+                    mname = hdrs[hit][0]
+                    if mname not in matched_modules:
+                        matched_modules.append(mname)
+            bstatus = 'matched' if matched_modules else 'mismatched'
+        entries.append({
+            'id': mid,
+            'name': _mod_display_name(mid),
+            'patches': p_list,
+            'romfs': r_list,
+            'content_type': ctype,
+            'patch_count': len(p_list),
+            'build_ids': bids,
+            'build_status': bstatus,
+            'matched_modules': matched_modules,
+        })
+    return entries
+
+
+def order_discovered(entries, order=None):
+    """Order discovered mod entries using a saved order list, appending new mods in sorted order."""
+    if not order:
+        return list(entries)
+    by_id = {e['id']: e for e in entries}
+    by_cf = {e['id'].casefold(): e for e in entries}
+    ordered, seen = [], set()
+    for mid in order:
+        item = by_id.get(mid) or by_cf.get(str(mid).casefold())
+        if item and item['id'] not in seen:
+            ordered.append(item)
+            seen.add(item['id'])
+    for item in entries:
+        if item['id'] not in seen:
+            ordered.append(item)
+            seen.add(item['id'])
+    return ordered
+
+
+def find(mods_dir, selected=None):
+    """(code patch files, romfs folders) under mods_dir, optionally filtered & ordered by mod IDs."""
+    if selected is None:
+        return _raw_find(mods_dir)
+    entries = discover(mods_dir)
+    if not entries:
+        return [], []
+    by_id = {e['id']: e for e in entries}
+    by_cf = {e['id'].casefold(): e for e in entries}
+    patches, romfs, seen = [], [], set()
+    for mid in selected:
+        item = by_id.get(mid) or by_cf.get(str(mid).casefold())
+        if not item or item['id'] in seen:
+            continue
+        seen.add(item['id'])
+        patches.extend(item['patches'])
+        romfs.extend(item['romfs'])
+    return patches, romfs
+
+
+def summarize(mods_dir, selected=None):
     """(patch_files, romfs_dirs, mod_names) for UI/logging summaries."""
-    patches, romfs = find(mods_dir)
+    patches, romfs = find(mods_dir, selected=selected)
     root = Path(mods_dir).resolve()
     names = []
     for p in list(patches) + list(romfs):
-        try: rel = p.resolve().relative_to(root)
-        except ValueError: continue
-        top = rel.parts[0] if rel.parts else p.name
-        if top not in names: names.append(top)
+        key = _mod_key(p, root)
+        if key not in names:
+            names.append(key)
     return patches, romfs, names
 
 

@@ -20,7 +20,8 @@ GLOBAL_DEFAULTS = dict(lang='Auto', pso_ios_min='Auto', show_fps=True, split=Fal
                        iml=True, out='', achievements=True, mods_enabled=True,
                        build_root='', shader_files=False)
 GAME_DEFAULTS = dict(app_name='', bundle_id='', icon='', mods_dir='',
-                     work_dir='', aoc_dir='', program='', package='')
+                     work_dir='', aoc_dir='', program='', package='',
+                     mods_selected=None, mods_order=None)
 DEFAULTS = {**GAME_DEFAULTS, **GLOBAL_DEFAULTS}
 
 
@@ -293,7 +294,7 @@ def selection(files, prefs):
     if len({m[1].upper() for f in files if (m := re.search(r'\[([0-9a-fA-F]{13}000)\]', Path(f).name))}) > 1:
         raise ValueError('Add each base game separately, together with its own update and DLC.')
     return dict(id=key(files), files=files, **identify(files),
-                options={k: prefs.get(k, v) for k, v in DEFAULTS.items()})
+                options={k: copy.deepcopy(prefs.get(k, v)) for k, v in DEFAULTS.items()})
 
 
 def _canonical_path(path):

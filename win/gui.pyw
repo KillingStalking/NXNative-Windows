@@ -4,7 +4,7 @@
 # (app name, bundle ID org.nxnativewindows.<title ID>, language, frame-rate counter) and shows its JSON progress events.
 # The pipeline packs every game file in one folder; when the picked files share their folder with other games' files, they are hard-linked (copied on another drive)
 # into a folder of their own first. Start: double-click Build-IPA-GUI.bat in the repository root, or this file (pythonw).
-import json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, traceback
+import copy, json, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, tkinter as tk, traceback
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, font as tkfont
 
@@ -130,7 +130,7 @@ def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
                    app_name='', lang='Auto', bundle_id='', show_fps=True, icon='',
                    mods_dir='', pso_ios_min='Auto', clean_obj=False,
                    build_root='', work_dir='', shader_files=False, aoc_dir='',
-                   program='', package='', needs_keys=None):
+                   program='', package='', needs_keys=None, mods_selected=None):
     """Build the argv list for win/build_ipa_windows.py from GUI options (pure helper for tests & GUI)."""
     cmd = [console_python(), '-u', str(WIN / 'build_ipa_windows.py'), str(folder), '--progress', 'json']
     emit_keys = bool(keys) and (not is_nup if needs_keys is None else bool(needs_keys))
@@ -145,6 +145,7 @@ def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
     cmd += ['--show-fps' if show_fps else '--no-show-fps']
     if icon.strip(): cmd += ['--icon', icon.strip()]
     if mods_dir.strip(): cmd += ['--mods', mods_dir.strip()]
+    if mods_selected is not None: cmd += ['--mods-list', json.dumps(list(mods_selected))]
     if pso_ios_min and pso_ios_min != 'Auto': cmd += ['--pso-ios-min', pso_ios_min]
     if work_dir.strip(): cmd += ['--work-dir', work_dir.strip()]
     elif build_root.strip(): cmd += ['--build-root', build_root.strip()]
@@ -860,6 +861,8 @@ class App(tk.Tk):
         self.package_var = tk.StringVar(value=self.s.get('package', ''))
         self.clean_obj_var = tk.BooleanVar(value=False)
         self.mods_enabled_var = tk.BooleanVar(value=bool(self.s.get('mods_enabled', True)))
+        self.mods_selected = copy.deepcopy(self.s.get('mods_selected'))
+        self.mods_order = copy.deepcopy(self.s.get('mods_order'))
         self.achievements_var = tk.BooleanVar(value=bool(self.s.get('achievements', True)))
         self.adv_open = False
         self.dev_open = False
@@ -1230,7 +1233,8 @@ class App(tk.Tk):
         e = self._entry(mods_row, self.mods_var); e.pack(side='left', fill='x', expand=True, ipady=4)
         self._adv_entries.append(e)
         l = Link(mods_row, 'Browse', self._pick_mods); l.pack(side='left', padx=(8, 4)); self._adv_links.append(l)
-        l = Link(mods_row, 'Auto', self._auto_mods, color=MUTED); l.pack(side='left'); self._adv_links.append(l)
+        l = Link(mods_row, 'Auto', self._reset_mods_dir, color=MUTED); l.pack(side='left', padx=(0, 4)); self._adv_links.append(l)
+        l = Link(mods_row, 'Manage mods', self._manage_mods); l.pack(side='left', padx=(4, 0)); self._adv_links.append(l)
 
         self.mods_lbl = tk.Label(parent, text='', bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left')
         self.mods_lbl.pack(fill='x', pady=(2, 6))
@@ -1345,6 +1349,27 @@ class App(tk.Tk):
         cands = [first / 'mods', first.parent / 'mods'] if first.is_dir() else [first.parent / 'mods']
         return next((c for c in cands if c.is_dir()), None)
 
+    def _active_game_build_info(self):
+        if not self.files:
+            return '', ''
+        game = self.library.games.get(library.key(self.files))
+        if game and game.get('build'):
+            return game['build'], game.get('version', '')
+        tid = (game.get('title_id') if game else None) or title_id(self.files) or ''
+        ver = game.get('version', '') if game else ''
+        if tid:
+            cand = Path(self.files[0]).parent / f'{tid}_build'
+            if cand.is_dir():
+                return str(cand), ver
+        return '', ver
+
+    def _reset_mods_dir(self):
+        if self.mods_var.get().strip():
+            self.mods_var.set('')
+            self.mods_selected = None
+            self.mods_order = None
+        self._update_mods_summary()
+
     def _update_mods_summary(self):
         if not hasattr(self, 'mods_lbl'): return
         if not self.mods_enabled_var.get():
@@ -1356,11 +1381,24 @@ class App(tk.Tk):
             return
         try:
             import mods as mods_mod
-            pfs, rds, names = mods_mod.summarize(md)
-            if pfs or rds:
-                self.mods_lbl.configure(text=f'Mods detected in {md}: {", ".join(names)} ({len(pfs)} code patch(es), {len(rds)} RomFS folder(s))', fg=OK)
-            else:
+            discovered = mods_mod.discover(md)
+            if not discovered:
                 self.mods_lbl.configure(text=f'Mods folder {md} contains no .ips / .pchtxt / romfs mods yet', fg=MUTED)
+                return
+            total = len(discovered)
+            if self.mods_selected is None:
+                enabled_entries = discovered
+            else:
+                sel_cf = {s.casefold() for s in self.mods_selected}
+                enabled_entries = [m for m in discovered if m['id'] in self.mods_selected or m['id'].casefold() in sel_cf]
+            enabled_count = len(enabled_entries)
+            p_cnt = sum(m['patch_count'] for m in enabled_entries)
+            r_cnt = sum(len(m['romfs']) for m in enabled_entries)
+            noun = 'mod' if total == 1 else 'mods'
+            self.mods_lbl.configure(
+                text=f'{enabled_count} of {total} {noun} enabled ({p_cnt} code patch(es), {r_cnt} RomFS folder(s)) in {md.name}',
+                fg=OK if enabled_count else MUTED,
+            )
         except Exception:
             self.mods_lbl.configure(text=f'Mods folder: {md}', fg=MUTED)
 
@@ -1459,7 +1497,215 @@ class App(tk.Tk):
     def _pick_mods(self):
         if self._is_busy(): return
         d = filedialog.askdirectory(title='Choose mods folder', initialdir=self._initial())
-        if d: self.mods_var.set(str(Path(d))); self._update_mods_summary()
+        if d:
+            new_dir = str(Path(d))
+            if new_dir != self.mods_var.get().strip():
+                self.mods_selected = None
+                self.mods_order = None
+            self.mods_var.set(new_dir)
+            self._update_mods_summary()
+
+    def _manage_mods(self):
+        if self.proc or self.staging: return
+        import mods as mods_mod
+        md = self._active_mods_dir()
+        build_dir, version = self._active_game_build_info()
+        game_name = ''
+        if self.files:
+            g = self.library.games.get(library.key(self.files))
+            game_name = (g.get('name') if g else None) or library.identify(self.files).get('name', '')
+
+        win = tk.Toplevel(self)
+        win.configure(bg=BG)
+        win.title(f'{game_name} · Mod Manager' if game_name else 'Mod Manager')
+        win.geometry('840x510')
+        win.minsize(700, 400)
+        dark_title_bar(win)
+
+        hdr = tk.Frame(win, bg=BG); hdr.pack(fill='x', padx=20, pady=(18, 10))
+        tk.Label(hdr, text='Mod Manager', bg=BG, fg=TEXT, font=(FONT_D, 16, 'bold')).pack(anchor='w')
+        sub_txt = f'{md}  ·  Mods apply top to bottom — later mods win RomFS conflicts.' if md else 'No mods folder detected yet. Choose a mods folder or place a mods/ folder beside your game files.'
+        tk.Label(hdr, text=sub_txt, bg=BG, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=780).pack(fill='x', pady=(4, 0))
+
+        discovered = mods_mod.discover(md, build_dir=build_dir, version=version) if md else []
+        ordered = mods_mod.order_discovered(discovered, self.mods_order)
+
+        if not ordered:
+            empty = tk.Frame(win, bg=CARD, padx=20, pady=24); empty.pack(fill='both', expand=True, padx=20, pady=(4, 12))
+            msg = f'No .ips, .pchtxt, or romfs mods were found in {md}.' if md else 'No mods folder is configured for this game.'
+            tk.Label(empty, text=msg, bg=CARD, fg=MUTED, font=(FONT, 10), anchor='w', justify='left', wraplength=680).pack(anchor='w')
+            tk.Label(empty, text='Expected layout: mods/<ModName>/exefs/*.ips|*.pchtxt, mods/<ModName>/romfs/..., or mods/atmosphere/contents/<TitleID>/...',
+                     bg=CARD, fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=680).pack(anchor='w', pady=(8, 0))
+            foot = tk.Frame(win, bg=BG); foot.pack(fill='x', padx=20, pady=(0, 16))
+            def browse_and_reopen():
+                self._pick_mods()
+                if win.winfo_exists(): win.destroy()
+                if self._active_mods_dir(): self._manage_mods()
+            Ghost(foot, 'Browse mods folder', browse_and_reopen, bg=BG).pack(side='left')
+            Ghost(foot, 'Close', win.destroy, bg=BG).pack(side='right')
+            win.bind('<Escape>', lambda e: win.destroy())
+            win._rows = []
+            return win
+
+        sel_cf = {s.casefold() for s in self.mods_selected} if self.mods_selected is not None else None
+        items = []
+        for entry in ordered:
+            checked = True if sel_cf is None else (entry['id'] in self.mods_selected or entry['id'].casefold() in sel_cf)
+            items.append(dict(entry, var=tk.BooleanVar(win, value=checked)))
+
+        # Column headers (shared minsizes with rows so headers align cleanly over badges)
+        COL_MINSIZES = (0, 124, 78, 114, 74)
+        col_hdr = tk.Frame(win, bg=FIELD, padx=12, pady=6); col_hdr.pack(fill='x', padx=20)
+        col_hdr.columnconfigure(0, weight=1)
+        for ci, ms in enumerate(COL_MINSIZES[1:], start=1):
+            col_hdr.columnconfigure(ci, minsize=ms)
+        col_hdr.columnconfigure(5, minsize=16)  # scrollbar offset
+        tk.Label(col_hdr, text='Mod', bg=FIELD, fg=MUTED, font=(FONT, 9, 'bold'), anchor='w').grid(row=0, column=0, sticky='w', padx=(24, 8))
+        tk.Label(col_hdr, text='Type', bg=FIELD, fg=MUTED, font=(FONT, 9, 'bold'), anchor='center').grid(row=0, column=1, sticky='ew', padx=4)
+        tk.Label(col_hdr, text='Patches', bg=FIELD, fg=MUTED, font=(FONT, 9, 'bold'), anchor='w').grid(row=0, column=2, sticky='ew', padx=6)
+        tk.Label(col_hdr, text='Build ID', bg=FIELD, fg=MUTED, font=(FONT, 9, 'bold'), anchor='center').grid(row=0, column=3, sticky='ew', padx=4)
+        tk.Label(col_hdr, text='Order', bg=FIELD, fg=MUTED, font=(FONT, 9, 'bold'), anchor='center').grid(row=0, column=4, sticky='ew', padx=(4, 0))
+
+        # Scrollable list area
+        list_wrap = tk.Frame(win, bg=CARD); list_wrap.pack(fill='both', expand=True, padx=20, pady=(0, 8))
+        lcanvas = tk.Canvas(list_wrap, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
+        lsb = ttk.Scrollbar(list_wrap, orient='vertical', command=lcanvas.yview, style='Dark.Vertical.TScrollbar')
+        lcanvas.configure(yscrollcommand=lsb.set)
+        lsb.pack(side='right', fill='y')
+        lcanvas.pack(side='left', fill='both', expand=True)
+        rows_frame = tk.Frame(lcanvas, bg=CARD)
+        lwin = lcanvas.create_window((0, 0), window=rows_frame, anchor='nw')
+
+        def _sync_list(e=None):
+            lcanvas.update_idletasks()
+            bbox = lcanvas.bbox('all')
+            if bbox: lcanvas.configure(scrollregion=bbox)
+
+        lcanvas.bind('<Configure>', lambda e: (lcanvas.itemconfigure(lwin, width=max(1, e.width)), _sync_list()))
+        rows_frame.bind('<Configure>', _sync_list)
+
+        def _on_list_wheel(e):
+            if lcanvas.yview() == (0.0, 1.0): return
+            delta = -1 * int(e.delta / 120) if e.delta else 0
+            if delta: lcanvas.yview_scroll(delta, 'units')
+        win.bind('<MouseWheel>', _on_list_wheel)
+
+        if any(m['build_status'] == 'unverified' for m in items):
+            tk.Label(win, text='Build ID status is Unverified until the game is extracted once (reads 0x50-byte NSO headers only).',
+                     bg=BG, fg=FAINT, font=(FONT, 9), anchor='w').pack(fill='x', padx=20, pady=(0, 4))
+
+        foot = tk.Frame(win, bg=BG); foot.pack(fill='x', padx=20, pady=(4, 16))
+        summary_lbl = tk.Label(foot, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w')
+        summary_lbl.pack(side='left')
+
+        TYPE_LABELS = {'both': 'Code + RomFS', 'code': 'Code', 'romfs': 'RomFS'}
+        STATUS_STYLE = {
+            'matched': ('Matched', OK, RES_BG),
+            'mismatched': ('Mismatched', BAD, FIELD),
+            'unverified': ('Unverified', MUTED, FIELD),
+            'none': ('—', FAINT, CARD),
+        }
+
+        def update_counter(*_):
+            en = sum(1 for it in items if it['var'].get())
+            tot = len(items)
+            summary_lbl.configure(text=f'{en} of {tot} mod{"s" if tot != 1 else ""} enabled')
+
+        def move(idx, delta):
+            nxt = idx + delta
+            if 0 <= nxt < len(items):
+                items[idx], items[nxt] = items[nxt], items[idx]
+                render()
+
+        def set_all(val):
+            for it in items: it['var'].set(val)
+            update_counter()
+
+        def reset_order():
+            items.sort(key=lambda it: (it['id'].casefold(), it['id']))
+            render()
+
+        def render():
+            for w in rows_frame.winfo_children(): w.destroy()
+            win._rows = []
+            for idx, it in enumerate(items):
+                row = tk.Frame(rows_frame, bg=CARD, padx=12, pady=8)
+                row.pack(fill='x')
+                row.columnconfigure(0, weight=1)
+                for ci, ms in enumerate(COL_MINSIZES[1:], start=1):
+                    row.columnconfigure(ci, minsize=ms)
+                cb = tk.Checkbutton(row, text=it['name'], variable=it['var'], command=update_counter,
+                                    bg=CARD, fg=TEXT, selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT,
+                                    font=(FONT, 10, 'bold'), anchor='w', **focus_style(CARD))
+                cb.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+
+                t_lbl = tk.Label(row, text=TYPE_LABELS.get(it['content_type'], it['content_type']),
+                                 bg=FIELD_HI, fg=TEXT, font=(FONT, 8, 'bold'), padx=8, pady=2)
+                t_lbl.grid(row=0, column=1, sticky='ew', padx=4)
+
+                pc = it['patch_count']
+                p_txt = f'{pc} patch' if pc == 1 else (f'{pc} patches' if pc > 1 else '—')
+                p_lbl = tk.Label(row, text=p_txt, bg=CARD, fg=MUTED if pc else FAINT, font=(FONT, 9), anchor='w')
+                p_lbl.grid(row=0, column=2, sticky='ew', padx=6)
+
+                st_txt, st_fg, st_bg = STATUS_STYLE.get(it['build_status'], ('—', FAINT, CARD))
+                b_lbl = tk.Label(row, text=st_txt, bg=st_bg, fg=st_fg, font=(FONT, 8, 'bold'), padx=8, pady=2)
+                b_lbl.grid(row=0, column=3, sticky='ew', padx=4)
+
+                ord_f = tk.Frame(row, bg=CARD)
+                ord_f.grid(row=0, column=4, sticky='e', padx=(4, 0))
+                up_btn = tk.Button(ord_f, text='▲', command=lambda i=idx: move(i, -1),
+                                   state='disabled' if idx == 0 else 'normal',
+                                   bg=FIELD, fg=TEXT, disabledforeground=FAINT,
+                                   activebackground=FIELD_HI, activeforeground=PINK_HI,
+                                   font=(FONT, 8, 'bold'), relief='flat', bd=0, padx=7, pady=2,
+                                   cursor='arrow' if idx == 0 else 'hand2', **focus_style(CARD))
+                up_btn.pack(side='left', padx=(0, 4))
+                dn_btn = tk.Button(ord_f, text='▼', command=lambda i=idx: move(i, 1),
+                                   state='disabled' if idx == len(items) - 1 else 'normal',
+                                   bg=FIELD, fg=TEXT, disabledforeground=FAINT,
+                                   activebackground=FIELD_HI, activeforeground=PINK_HI,
+                                   font=(FONT, 8, 'bold'), relief='flat', bd=0, padx=7, pady=2,
+                                   cursor='arrow' if idx == len(items) - 1 else 'hand2', **focus_style(CARD))
+                dn_btn.pack(side='left')
+                tk.Frame(rows_frame, bg=FIELD, height=1).pack(fill='x', padx=12)
+                win._rows.append(dict(id=it['id'], name=it['name'], var=it['var'], status=st_txt,
+                                      content_type=it['content_type'], patch_count=pc,
+                                      up_btn=up_btn, dn_btn=dn_btn, badge=b_lbl))
+            update_counter()
+            _sync_list()
+
+        def save():
+            self.mods_order = [it['id'] for it in items]
+            self.mods_selected = [it['id'] for it in items if it['var'].get()]
+            self._save_prefs()
+            if self.files:
+                gid = library.key(self.files)
+                if gid in self.library.games:
+                    self.library.games[gid]['options']['mods_selected'] = copy.deepcopy(self.mods_selected)
+                    self.library.games[gid]['options']['mods_order'] = copy.deepcopy(self.mods_order)
+                    self.library.save()
+            self._update_mods_summary()
+            win.destroy()
+
+        Link(foot, 'Enable all', lambda: set_all(True), bg=BG, color=MUTED).pack(side='left', padx=(14, 4))
+        Link(foot, 'Disable all', lambda: set_all(False), bg=BG, color=MUTED).pack(side='left', padx=4)
+        Link(foot, 'Reset order', reset_order, bg=BG, color=MUTED).pack(side='left', padx=4)
+
+        tk.Button(foot, text='Save', command=save, bg=PINK_LO, activebackground=PINK_ACT,
+                  activeforeground=TEXT, fg=TEXT, font=(FONT, 10, 'bold'), relief='flat', bd=0,
+                  padx=16, pady=6, cursor='hand2', **focus_style(BG)).pack(side='right')
+        tk.Button(foot, text='Cancel', command=win.destroy, bg=FIELD, activebackground=FIELD_HI,
+                  activeforeground=TEXT, fg=TEXT, font=(FONT, 10, 'bold'), relief='flat', bd=0,
+                  padx=14, pady=6, cursor='hand2', **focus_style(BG)).pack(side='right', padx=(0, 8))
+
+        win.bind('<Escape>', lambda e: win.destroy())
+        win._items = items
+        win._move = move
+        win._save = save
+        win._summary_lbl = summary_lbl
+        render()
+        return win
 
     def _on_drop(self, paths):
         if self._is_busy(): return
@@ -1807,7 +2053,10 @@ class App(tk.Tk):
     def _apply_options(self, options):
         for k, default in library.GAME_DEFAULTS.items():
             value = options.get(k, default)
-            getattr(self, {'mods_dir': 'mods'}.get(k, k) + '_var').set(value)
+            if k in ('mods_selected', 'mods_order'):
+                setattr(self, k, copy.deepcopy(value))
+            else:
+                getattr(self, {'mods_dir': 'mods'}.get(k, k) + '_var').set(value)
         for k, default in library.GLOBAL_DEFAULTS.items():
             value = options.get(k, self.s.get(k, default))
             if k in ('iml', 'split'):
@@ -1816,7 +2065,7 @@ class App(tk.Tk):
                 self.out = value or ''
             else:
                 var = getattr(self, {'pso_ios_min': 'pso_min'}.get(k, k) + '_var')
-                var.set(bool(value) if k in ('show_fps', 'achievements', 'mods_enabled') else value)
+                var.set(bool(value) if k in ('show_fps', 'achievements', 'mods_enabled', 'shader_files') else value)
         self.clean_obj_var.set(False)
 
     def _load_game(self, game, from_queue=False):
@@ -2825,6 +3074,8 @@ class App(tk.Tk):
             show_fps=bool(self.show_fps_var.get()),
             icon=self.icon_var.get().strip(),
             mods_dir=self.mods_var.get().strip(),
+            mods_selected=copy.deepcopy(self.mods_selected),
+            mods_order=copy.deepcopy(self.mods_order),
             pso_ios_min=self.pso_min_var.get(),
             scan_folders=list(self.scan_folders),
             build_root=self.build_root_var.get().strip(),
@@ -2891,6 +3142,7 @@ class App(tk.Tk):
             icon=self.icon_var.get(),
             mods_enabled=bool(self.mods_enabled_var.get()),
             mods_active=self._active_mods_dir(),
+            mods_selected=copy.deepcopy(self.mods_selected),
             pso_ios_min=self.pso_min_var.get(),
             build_root=self.build_root_var.get(),
             work_dir=self.work_dir_var.get(),
@@ -2921,6 +3173,7 @@ class App(tk.Tk):
 
     def _launch_build(self, snap, folder, copied):
         mods = (snap['mods_active'] or next((d for d in (Path(folder) / 'mods', Path(snap['files'][0]).parent / 'mods') if d.is_dir()), None)) if snap['mods_enabled'] else None
+        mods_selected = snap.get('mods_selected') if mods else None
         cmd = build_cli_args(
             folder, keys=snap['keys'], is_nup=snap['is_nup'], needs_keys=snap['needs_keys'],
             out=snap['out'], split=snap['split'], iml=snap['iml'],
@@ -2930,7 +3183,7 @@ class App(tk.Tk):
             build_root=snap['build_root'], work_dir=snap['work_dir'],
             shader_files=snap['shader_files'], aoc_dir=snap['aoc_dir'],
             program=snap['program'], package=snap['package'],
-            clean_obj=snap['clean_obj'],
+            clean_obj=snap['clean_obj'], mods_selected=mods_selected,
         )
         self.clean_obj_var.set(False)
         self._clear_log()
@@ -2945,7 +3198,15 @@ class App(tk.Tk):
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         env['NXW_MODS_ENABLED'] = '1' if snap['mods_enabled'] else '0'
         env['NXW_ACHIEVEMENTS'] = '1' if snap['achievements'] else '0'
-        if mods: env['NXW_MODS_DIR'] = str(mods); self._write(f'Mods  {mods}\n', 'dim')
+        if mods:
+            env['NXW_MODS_DIR'] = str(mods)
+            if mods_selected is not None:
+                env['NXW_MODS_LIST'] = json.dumps(list(mods_selected))
+            else:
+                env.pop('NXW_MODS_LIST', None)
+            self._write(f'Mods  {mods}\n', 'dim')
+        else:
+            env.pop('NXW_MODS_LIST', None)
         popen_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {'start_new_session': True}
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,

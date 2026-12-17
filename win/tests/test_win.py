@@ -813,6 +813,109 @@ class Mods(unittest.TestCase):
             idx2 = romfs_image.read_index(dst_img)
             self.assertEqual(_read_entry(dst_img, idx2, 'Extra/new.txt'), b'updated-new-file!')
 
+    def test_discover_and_build_id_preview(self):
+        import mods
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mroot = root / 'mods'
+            match_bid = 'aabbccdd11223344aabbccdd11223344'
+            other_bid = 'deadbeef00000000deadbeef00000000'
+            (mroot / '60fps/exefs').mkdir(parents=True)
+            (mroot / '60fps/exefs/60fps.pchtxt').write_text(f'@nsobid-{match_bid.upper()}\n@enabled\n00000100 1F2003D5\n', encoding='utf-8')
+            (mroot / 'old_patch/exefs').mkdir(parents=True)
+            (mroot / 'old_patch/exefs' / f'{other_bid}.ips').write_bytes(b'PATCHEOF')
+            (mroot / 'hd_textures/romfs/data').mkdir(parents=True)
+            (mroot / 'hd_textures/romfs/data/tex.bin').write_bytes(b'tex')
+            atmo = mroot / 'atmosphere/contents/010015100B514000'
+            (atmo / 'exefs').mkdir(parents=True)
+            (atmo / 'exefs' / f'{match_bid}.ips').write_bytes(b'PATCHEOF')
+            (atmo / 'romfs/data').mkdir(parents=True)
+            (atmo / 'romfs/data/ui.bin').write_bytes(b'ui')
+
+            # Without extracted ExeFS -> code patches are unverified, RomFS-only is none
+            unverified = {e['id']: e for e in mods.discover(mroot)}
+            self.assertEqual(set(unverified), {'60fps', 'old_patch', 'hd_textures', 'atmosphere/contents/010015100B514000'})
+            self.assertEqual(unverified['60fps']['content_type'], 'code')
+            self.assertEqual(unverified['60fps']['patch_count'], 1)
+            self.assertEqual(unverified['60fps']['build_status'], 'unverified')
+            self.assertEqual(unverified['old_patch']['build_status'], 'unverified')
+            self.assertEqual(unverified['hd_textures']['content_type'], 'romfs')
+            self.assertEqual(unverified['hd_textures']['build_status'], 'none')
+            self.assertEqual(unverified['atmosphere/contents/010015100B514000']['content_type'], 'both')
+            self.assertEqual(unverified['atmosphere/contents/010015100B514000']['name'], '010015100B514000 (Atmosphere)')
+
+            # With synthetic 0x50-byte NSO0 header in build_dir/extract/v65536/ExeFS/main (no decompression)
+            build_dir = root / '010015100B514000_build'
+            exefs = build_dir / 'extract/v65536/ExeFS'
+            exefs.mkdir(parents=True)
+            hdr = bytearray(0x50)
+            hdr[0:4] = b'NSO0'
+            hdr[0x40:0x50] = bytes.fromhex(match_bid)
+            (exefs / 'main').write_bytes(bytes(hdr))
+
+            checked = {e['id']: e for e in mods.discover(mroot, build_dir=build_dir, version='v65536')}
+            self.assertEqual(checked['60fps']['build_status'], 'matched')
+            self.assertEqual(checked['60fps']['matched_modules'], ['main'])
+            self.assertEqual(checked['old_patch']['build_status'], 'mismatched')
+            self.assertEqual(checked['hd_textures']['build_status'], 'none')
+            self.assertEqual(checked['atmosphere/contents/010015100B514000']['build_status'], 'matched')
+
+    def test_filtered_find_load_order_and_stamp_invalidation(self):
+        import mods
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import romfs_image
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mroot = root / 'mods'
+            (mroot / '01_alpha/exefs').mkdir(parents=True)
+            (mroot / '01_alpha/exefs/1111.ips').write_bytes(b'PATCHEOF')
+            (mroot / '01_alpha/romfs/data').mkdir(parents=True)
+            (mroot / '01_alpha/romfs/data/a.bin').write_bytes(b'alpha')
+            (mroot / '02_beta/exefs').mkdir(parents=True)
+            (mroot / '02_beta/exefs/2222.ips').write_bytes(b'PATCHEOF')
+            (mroot / '02_beta/romfs/data').mkdir(parents=True)
+            (mroot / '02_beta/romfs/data/a.bin').write_bytes(b'beta')
+
+            # Default None returns all in sorted order
+            p_all, r_all = mods.find(mroot, selected=None)
+            self.assertEqual([p.name for p in p_all], ['1111.ips', '2222.ips'])
+            self.assertEqual([r.parent.name for r in r_all], ['01_alpha', '02_beta'])
+
+            # Empty list disables all
+            self.assertEqual(mods.find(mroot, selected=[]), ([], []))
+
+            # Reversed selection puts 01_alpha last so 01_alpha wins RomFS conflicts
+            p_rev, r_rev = mods.find(mroot, selected=['02_beta', '01_alpha'])
+            self.assertEqual([p.name for p in p_rev], ['2222.ips', '1111.ips'])
+            self.assertEqual([r.parent.name for r in r_rev], ['02_beta', '01_alpha'])
+
+            base_dir = root / 'base'; (base_dir / 'data').mkdir(parents=True)
+            (base_dir / 'data/a.bin').write_bytes(b'stock')
+            out_dir = root / 'merged'
+            logs = []
+            mods.overlay_romfs(base_dir, r_all, out_dir, log=logs.append)
+            self.assertEqual((out_dir / 'data/a.bin').read_bytes(), b'beta')
+
+            # Reordering invalidates stamp and makes alpha win
+            logs.clear()
+            mods.overlay_romfs(base_dir, r_rev, out_dir, log=logs.append)
+            self.assertFalse(any('reusing' in m for m in logs))
+            self.assertEqual((out_dir / 'data/a.bin').read_bytes(), b'alpha')
+
+            # Same for RomFS.img overlay
+            src_img = root / 'RomFS.img'
+            romfs_image.pack(base_dir, src_img)
+            dst_img = root / 'RomFS.mods.img'
+            mods.overlay_romfs_image(src_img, r_all, dst_img, log=lambda _: None)
+            logs.clear()
+            mods.overlay_romfs_image(src_img, r_rev, dst_img, log=logs.append)
+            self.assertFalse(any('reusing' in m for m in logs))
+            idx = romfs_image.read_index(dst_img)
+            _, off, sz = idx['data/a.bin']
+            with open(dst_img, 'rb') as f:
+                f.seek(off)
+                self.assertEqual(f.read(sz), b'alpha')
+
 
 class UpstreamParity(unittest.TestCase):
     def _shim_env(self):
@@ -1044,6 +1147,72 @@ print('packed_romfs mods ok')
             r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertIn('packed_romfs mods ok', r.stdout)
+
+    def test_mods_selection_forwarding_and_order_in_builder(self):
+        import build_ipa_windows as biw
+        self.assertIsNone(biw._parse_mods_selection(''))
+        self.assertEqual(biw._parse_mods_selection('["b", "a"]'), ['b', 'a'])
+        self.assertEqual(biw._parse_mods_selection('[]'), [])
+        errs = []
+        self.assertIsNone(biw._parse_mods_selection('{bad', log=errs.append))
+        self.assertTrue(errs)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'mods/01_first/romfs').mkdir(parents=True)
+            (root / 'mods/01_first/romfs/hello.txt').write_bytes(b'first')
+            (root / 'mods/02_second/romfs').mkdir(parents=True)
+            (root / 'mods/02_second/romfs/hello.txt').write_bytes(b'second')
+            # Verify _prepare_mod_cuts respects selected_mods by filtering patch files before cuts_for
+            (root / 'mods/01_first/exefs').mkdir(parents=True)
+            (root / 'mods/01_first/exefs/aabb.ips').write_bytes(b'PATCHEOF')
+            (root / 'mods/02_second/exefs').mkdir(parents=True)
+            (root / 'mods/02_second/exefs/ccdd.ips').write_bytes(b'PATCHEOF')
+            seen_patches = []
+            import mods as mods_mod
+            orig_cuts = mods_mod.cuts_for
+            try:
+                def fake_cuts(pfs, *a, **kw):
+                    seen_patches.extend(p.name for p in pfs)
+                    return {}
+                mods_mod.cuts_for = fake_cuts
+                biw._prepare_mod_cuts(root / 'mods', root, ['main'], [], root / 'cuts.json', log=lambda _: None, selected_mods=['02_second'])
+                self.assertEqual(seen_patches, ['ccdd.ips'])
+                seen_patches.clear()
+                self.assertIsNone(biw._prepare_mod_cuts(root / 'mods', root, ['main'], [], root / 'cuts.json', log=lambda _: None, selected_mods=[]))
+                self.assertEqual(seen_patches, [])
+            finally:
+                mods_mod.cuts_for = orig_cuts
+            code = f"""
+import importlib.util, sys
+from pathlib import Path
+sys.path.insert(0, {str(WIN)!r})
+sys.path.insert(0, {str(REPO / 'dm/tools')!r})
+import build_ipa_windows as biw, romfs_image
+root = Path({str(root)!r})
+base_dir = root / 'base'; base_dir.mkdir()
+(base_dir / 'hello.txt').write_bytes(b'stock')
+game_dir = root / 'v0'; game_dir.mkdir()
+romfs_image.pack(base_dir, game_dir / 'RomFS.img')
+spec = importlib.util.spec_from_file_location('_up_mods_sel', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+up.say = lambda *_a, **_kw: None
+biw.install_hooks(up, repo=Path({str(REPO)!r}), mods_dir=root / 'mods', selected_mods=['02_second', '01_first'])
+out_rfs = up.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000, trinity_overlay=None)
+assert (out_rfs / 'hello.txt').read_bytes() == b'first'
+spec2 = importlib.util.spec_from_file_location('_up_mods_empty', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up2 = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(up2)
+up2.say = lambda *_a, **_kw: None
+biw.install_hooks(up2, repo=Path({str(REPO)!r}), mods_dir=root / 'mods', selected_mods=[])
+out_none = up2.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000, trinity_overlay=None)
+assert (out_none / 'hello.txt').read_bytes() == b'stock'
+print('selected_mods hooks ok')
+"""
+            r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn('selected_mods hooks ok', r.stdout)
 
 
 class SharedObjCache(unittest.TestCase):
@@ -1327,7 +1496,7 @@ class DoctorAndGui(unittest.TestCase):
         self.assertNotIn('python win\\doctor.py', log3)
 
     def test_gui_build_cli_args(self):
-        import importlib.util
+        import importlib.util, json
         from importlib.machinery import SourceFileLoader
         loader = SourceFileLoader('_nxw_gui_mod', str(WIN / 'gui.pyw'))
         spec = importlib.util.spec_from_loader('_nxw_gui_mod', loader)
@@ -1345,6 +1514,10 @@ class DoctorAndGui(unittest.TestCase):
                     '--mods', 'D:/Games/Test/mods', '--pso-ios-min', '26.0', '--build-root', 'D:/NXBuilds',
                     '--aoc-dir', 'D:/DLC', '--program', '1', '-p', 'v327680', '--clean-obj'):
             self.assertIn(tok, cmd)
+        self.assertNotIn('--mods-list', cmd)
+        cmd_sel = gui.build_cli_args('D:/Games/Test', mods_dir='D:/Games/Test/mods', mods_selected=['b', 'a'])
+        idx = cmd_sel.index('--mods-list')
+        self.assertEqual(json.loads(cmd_sel[idx + 1]), ['b', 'a'])
         cap = gui.parse_capture_ipa(
             '[RED] this game compiles shaders only at run time; capture them on your iPhone: '
             '1) Sideload C:\\Users\\Sam\\Documents\\Well Dweller\\WellDweller-capture.ipa and run until the title screen, wait a minute. '
