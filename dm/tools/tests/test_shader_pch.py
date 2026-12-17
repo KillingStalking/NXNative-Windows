@@ -65,6 +65,51 @@ class Choice(Tmp):
                     line([exe, '-cc1', '-emit-llvm-bc', '-include-pch'])):
             self.assertIsNone(parse(bad))
 
+    def test_shared_windows_cc1_probe_helpers(self):
+        def line(cmd): return ' '.join(map(json.dumps, cmd))
+        cc1 = ['/opt/metal/metal.exe', '-cc1', '-emit-llvm-bc', '-fmodules-validate-system-headers', '-o', 'tmp.air', 'a.metal']
+        lnk = ['/opt/metal/metallib.exe', 'tmp.air', '-o', 'host.metallib']
+        multi = 'Apple metal version 32023\n (in-process)\n ' + line(cc1) + '\n ' + line(lnk) + '\n'
+        # Multi-line -### trace parsing and invalid quote / line-count rejection
+        self.assertEqual(dmsh_pch.parse_metal_trace(multi, 2), [cc1, lnk])
+        self.assertIsNone(dmsh_pch.parse_metal_trace(multi, 1))
+        self.assertIsNone(dmsh_pch.parse_metal_trace(line(cc1), 2))
+        self.assertIsNone(dmsh_pch.parse_metal_trace('', 1))
+        self.assertIsNone(dmsh_pch.parse_metal_trace(line(cc1) + ' unquoted', 1))
+        self.assertIsNone(dmsh_pch.parse_metal_trace(r'"/opt/metal/metal.exe" "\x20"', 1))
+        self.assertIsNone(dmsh_pch.parse_metal_trace('"/opt/metal/metal.exe" "bad\tcontrol"', 1))
+        # -cc1 validation
+        self.assertTrue(dmsh_pch.is_valid_cc1_command(cc1, '/opt/metal/metal.exe'))
+        self.assertFalse(dmsh_pch.is_valid_cc1_command([], '/opt/metal/metal.exe'))
+        self.assertFalse(dmsh_pch.is_valid_cc1_command(cc1, '/opt/metal/other.exe'))
+        self.assertFalse(dmsh_pch.is_valid_cc1_command([a for a in cc1 if a != '-emit-llvm-bc'], '/opt/metal/metal.exe'))
+        self.assertFalse(dmsh_pch.is_valid_cc1_command(cc1 + ['-o', 'extra.air'], '/opt/metal/metal.exe'))
+        self.assertFalse(dmsh_pch.is_valid_cc1_command(['/opt/metal/metal.exe', '-cc1', '-emit-llvm-bc', '-o'], '/opt/metal/metal.exe'))
+        # tune_cc1_args flag handling without mutating input
+        before = list(cc1)
+        self.assertEqual(dmsh_pch.tune_cc1_args(cc1),
+                         ['/opt/metal/metal.exe', '-cc1', '-emit-llvm-bc', '-o', 'tmp.air', 'a.metal', '-w'])
+        self.assertEqual(dmsh_pch.tune_cc1_args(cc1 + ['-w'], ('-fno-validate-pch', '-w')),
+                         ['/opt/metal/metal.exe', '-cc1', '-emit-llvm-bc', '-o', 'tmp.air', 'a.metal', '-w', '-fno-validate-pch'])
+        self.assertEqual(cc1, before)
+        # resolve_windows_metal_exe and windows_cc1_enabled
+        exe = str(self.tmp / 'metal.exe')
+        self.assertEqual(dmsh_pch.resolve_windows_metal_exe([exe, '-c']), exe)
+        self.assertIsNone(dmsh_pch.resolve_windows_metal_exe(['metal.exe']))
+        self.assertEqual(dmsh_pch.resolve_windows_metal_exe(['metal.exe'], require_abs=False), 'metal.exe')
+        self.assertIsNone(dmsh_pch.resolve_windows_metal_exe([str(self.tmp / 'clang.exe')]))
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, exe + '\n', '')) as run:
+            self.assertEqual(dmsh_pch.resolve_windows_metal_exe(['xcrun', '-sdk', 'macosx', 'metal', '-c']), exe)
+        run.assert_called_once_with(['xcrun', '-sdk', 'macosx', '-f', 'metal'], capture_output=True, text=True)
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, exe + '\n', '')):
+            self.assertIsNone(dmsh_pch.resolve_windows_metal_exe(['xcrun', '-sdk', 'iphoneos', 'metal']))
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.dict(os.environ, {'NXW_METAL_CC1': '1'}):
+            self.assertTrue(dmsh_pch.windows_cc1_enabled())
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.dict(os.environ, {'NXW_METAL_CC1': '0'}):
+            self.assertFalse(dmsh_pch.windows_cc1_enabled())
+        with mock.patch.object(os, 'name', 'posix'), mock.patch.dict(os.environ, {'NXW_METAL_CC1': '1'}):
+            self.assertFalse(dmsh_pch.windows_cc1_enabled())
+
     def test_direct_failure_restarts_the_driver_at_the_start_of_the_source(self):
         seen = []
         def run(cmd, stdin, **kw):

@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ class HostMSL(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for name in ('dm/host/Makefile', 'dm/mac/min_os.mk', 'dm/gfx/tests/Makefile', 'dm/gfx/tools/host_msl.py', f'dm/games/{GAME}/game.tsv'):
+        for name in ('dm/host/Makefile', 'dm/mac/min_os.mk', 'dm/gfx/tests/Makefile', 'dm/gfx/tools/host_msl.py', 'dm/gfx/tools/dmsh_pch.py', f'dm/games/{GAME}/game.tsv'):
             dst = self.root / name
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / name, dst)
@@ -131,6 +132,74 @@ class HostMSL(unittest.TestCase):
         os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.make('MACOS_MIN=26.7')
         self.assertEqual(len(self.compiles()), 5)
+
+    def test_windows_cc1_probe_reuses_shared_helpers_and_falls_back_when_disabled(self):
+        metal_exe = str(self.root / 'bin/metal.exe')
+        linker_exe = self.root / 'bin/metallib.exe'
+        linker_exe.write_bytes(b'')
+        src_a = self.root / 'dm/gfx/msl/a.metal'
+        src_b = self.root / 'dm/gfx/msl/b.metal'
+        src_a.write_text('kernel void a() {}\n')
+        src_b.write_text('kernel void b() {}\n')
+        script_path = self.root / 'dm/gfx/tools/host_msl.py'
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[:1] == ['xcrun']:
+                if '--version' in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, 'Metal test compiler 1\n', '')
+                if '--show-sdk-path' in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, '/sdk/1\n', '')
+                if '-f' in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, metal_exe + '\n', '')
+                if '-###' in cmd:
+                    probe_src = cmd[-1]
+                    cc1 = [metal_exe, '-cc1', '-emit-llvm-bc', '-fmodules-validate-system-headers',
+                           '-main-file-name', os.path.basename(probe_src), '-o', 'tmp.air', probe_src]
+                    lnk = [str(linker_exe), 'tmp.air', '-o', 'host.metallib']
+                    trace = 'Target: air64\n ' + ' '.join(map(json.dumps, cc1)) + '\n ' + ' '.join(map(json.dumps, lnk)) + '\n'
+                    return subprocess.CompletedProcess(cmd, 0, '', trace)
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'MTLB:' + Path(cmd[-1]).read_bytes())
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+            if cmd[0] == metal_exe and '-cc1' in cmd:
+                src = next(a for a in cmd if os.path.isabs(a) and a.endswith('.metal'))
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'AIR:' + Path(src).read_bytes())
+                return subprocess.CompletedProcess(cmd, 0, b'', b'')
+            if cmd[0] == str(linker_exe):
+                air = Path(cmd[1]).read_bytes()
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'MTLB:' + air[4:])
+                return subprocess.CompletedProcess(cmd, 0, b'', b'')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        out_cc1 = self.root / 'out_cc1.h'
+        argv = [str(script_path), '--sdk', 'iphoneos', str(out_cc1), str(src_a), str(src_b)]
+        host_path = type(self.root)
+        with patch('pathlib.WindowsPath', host_path), patch.object(os, 'name', 'nt'), \
+                patch.dict(os.environ, {'NXW_METAL_CC1': '1'}), \
+                patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                patch.object(sys, 'argv', argv), patch.object(subprocess, 'run', side_effect=fake_run):
+            sys.modules.pop('dmsh_pch', None)
+            runpy.run_path(str(script_path))
+        cc1_calls = [c for c in calls if c[0] == metal_exe and '-cc1' in c]
+        self.assertEqual(len(cc1_calls), 2)
+        for c in cc1_calls:
+            self.assertNotIn('-fmodules-validate-system-headers', c)
+            self.assertIn('-w', c)
+            self.assertNotIn('-fno-validate-pch', c)
+        self.assertEqual(len([c for c in calls if c[0] == str(linker_exe)]), 2)
+
+        calls.clear()
+        out_plain = self.root / 'out_plain.h'
+        argv_plain = [str(script_path), '--sdk', 'iphoneos', str(out_plain), str(src_a), str(src_b)]
+        with patch('pathlib.WindowsPath', host_path), patch.object(os, 'name', 'nt'), \
+                patch.dict(os.environ, {'NXW_METAL_CC1': '0'}), \
+                patch.object(sys, 'path', list(sys.path)), patch.dict(sys.modules), \
+                patch.object(sys, 'argv', argv_plain), patch.object(subprocess, 'run', side_effect=fake_run):
+            sys.modules.pop('dmsh_pch', None)
+            runpy.run_path(str(script_path))
+        self.assertEqual([c for c in calls if c[0] == metal_exe], [])
+        self.assertEqual(out_cc1.read_text(), out_plain.read_text())
 
     def test_regress_cache_refreshes_shaders_before_reusing_a_host(self):
         regress = script('regress')
