@@ -737,6 +737,11 @@ class App(tk.Tk):
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
         self.library = library.Library(STATE / 'library.json')
+        self.scan_folders = self._normalize_scan_folders(self.s.get('scan_folders', []))
+        self._scan_gen = 0
+        self._scanning = False
+        self._scan_status = ''
+        self._scan_folders_open = False
         self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = self.stop_queue_on_cancel = False
         self.current = self.browser = None
         self.stages = []
@@ -774,6 +779,8 @@ class App(tk.Tk):
         if self.s.get('check_updates', True): self.after(2400, lambda: self._updates(True))
         threading.Thread(target=self._doctor, daemon=True).start()
         self.after(100, self._pump)
+        if self.scan_folders:
+            self.after(150, self._start_library_scan)
         self.after(60, lambda: (dark_title_bar(self), enable_file_drop(self, self._on_drop)))
         self.protocol('WM_DELETE_WINDOW', self._close)
 
@@ -1199,6 +1206,7 @@ class App(tk.Tk):
     def _on_drop(self, paths):
         if self.proc or self.staging: return
         added = False
+        dropped_dirs = []
         for raw in paths:
             p = Path(raw)
             if p.is_file():
@@ -1214,13 +1222,11 @@ class App(tk.Tk):
                 if p.name.lower() == 'mods' or (p / 'exefs').is_dir() or (p / 'romfs').is_dir():
                     self.mods_var.set(str(p)); self._update_mods_summary()
                 else:
-                    found = sorted(str(x) for x in p.iterdir() if x.is_file() and x.suffix.lower() in GAME_EXT)
-                    for f in found:
-                        if f not in self.files: self.files.append(f); added = True
-                    if not self.keys and (p / 'prod.keys').is_file():
-                        self.keys = str(p / 'prod.keys'); added = True
+                    dropped_dirs.append(str(p))
         if added:
             self._after_pick()
+        for folder in dropped_dirs:
+            self._inspect_picked_folder(folder, from_drop=True)
 
     def _refresh(self):
         self._queue_label()
@@ -1318,14 +1324,82 @@ class App(tk.Tk):
         d = filedialog.askdirectory(title='Choose the game folder', initialdir=self._initial())
         if not d: return
         self.s['dir'] = d
-        found = sorted(str(p) for p in Path(d).iterdir() if p.suffix.lower() in GAME_EXT)
-        if not found: messagebox.showwarning('No game files', f'No NSP / XCI / NSZ / XCZ files in\n{d}'); return
-        if len({title_id([f])[:12] for f in found if title_id([f])}) > 1:
-            messagebox.showinfo('More than one game', 'This folder holds several games. Remove the other games\' files from the list (✕).')
-        if not set(found).intersection(self.files): self._apply_options({})
-        self.files = found
-        if not self.keys and (Path(d) / 'prod.keys').is_file(): self.keys = str(Path(d) / 'prod.keys')
-        self._after_pick()
+        self._inspect_picked_folder(d, from_drop=False)
+
+    def _inspect_picked_folder(self, folder, from_drop=False):
+        if self.proc or self.staging: return
+        folder_path = str(Path(folder))
+        self.live.configure(text=f'Scanning {Path(folder_path).name}…')
+
+        def worker():
+            try:
+                direct = sorted(str(p) for p in Path(folder_path).iterdir() if p.is_file() and p.suffix.lower() in GAME_EXT)
+            except OSError:
+                direct = []
+            result = library.discover([folder_path], prefs={})
+            self.q.put(('folder_pick', (folder_path, from_drop, result, direct)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_folder_pick(self, folder, from_drop, result, direct):
+        if self.proc or self.staging: return
+        games = result.get('games', [])
+        skipped = result.get('skipped', [])
+        folder_resolved = library._canonical_path(folder)
+        has_nested = any(
+            library._canonical_path(Path(f).parent) != folder_resolved
+            for g in games for f in g.get('files', [])
+        )
+        if len(games) > 1 or (len(games) == 1 and has_nested):
+            self.live.configure(text='')
+            count = len(games)
+            noun = 'game' if count == 1 else 'games'
+            heading = 'Multiple games found' if count > 1 else 'Nested game folder'
+            detail = (
+                f'Found {count} {noun} in:\n{folder}\n\n'
+                'Add this folder to Library scan folders and import all discovered games?'
+            )
+            if messagebox.askyesno(heading, detail):
+                self._add_scan_folder(folder, rescan=False)
+                summary = self.library.reconcile(games, roots=[folder])
+                self._scan_status = self._format_scan_status(summary, len(skipped))
+                self._queue_label()
+                self._browse('Library')
+                return
+            if len(games) == 1:
+                chosen = list(games[0]['files'])
+                if from_drop:
+                    for f in chosen:
+                        if f not in self.files: self.files.append(f)
+                else:
+                    if not set(chosen).intersection(self.files): self._apply_options({})
+                    self.files = chosen
+                if not self.keys and (Path(folder) / 'prod.keys').is_file():
+                    self.keys = str(Path(folder) / 'prod.keys')
+                self._after_pick()
+            return
+
+        if not direct:
+            self.live.configure(text='')
+            if not from_drop:
+                messagebox.showwarning('No game files', f'No NSP / XCI / NSZ / XCZ / NUP files in\n{folder}')
+            return
+
+        self.live.configure(text='')
+        if from_drop:
+            added = False
+            for f in direct:
+                if f not in self.files: self.files.append(f); added = True
+            if not self.keys and (Path(folder) / 'prod.keys').is_file():
+                self.keys = str(Path(folder) / 'prod.keys'); added = True
+            if added:
+                self._after_pick()
+        else:
+            if not set(direct).intersection(self.files): self._apply_options({})
+            self.files = direct
+            if not self.keys and (Path(folder) / 'prod.keys').is_file():
+                self.keys = str(Path(folder) / 'prod.keys')
+            self._after_pick()
 
     def _after_pick(self):
         if self.files and (game := self.library.games.get(library.key(self.files))):
@@ -1485,6 +1559,104 @@ class App(tk.Tk):
             self.live.configure(text=f'{self.current["name"]}    {duration(elapsed)} elapsed{left}{count}')
         self.after(1000, self._tick)
 
+    # ---- watched scan folders & background library scan ----
+    def _normalize_scan_folders(self, folders):
+        if not isinstance(folders, list):
+            return []
+        result, seen = [], set()
+        for raw in folders:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            p = str(Path(raw.strip()))
+            canon = library._canonical_path(p)
+            if canon not in seen:
+                seen.add(canon)
+                result.append(p)
+        return result
+
+    def _format_scan_status(self, summary, skipped_count):
+        total = summary.get('total', 0)
+        added = summary.get('added', 0)
+        updated = summary.get('updated', 0)
+        if total == 0 and skipped_count == 0:
+            return 'No games found in scan folders'
+        parts = [f'{total} {"game" if total == 1 else "games"} found']
+        if added:
+            parts.append(f'{added} added')
+        if updated:
+            parts.append(f'{updated} updated')
+        if skipped_count:
+            parts.append(f'{skipped_count} skipped')
+        return '  ·  '.join(parts)
+
+    def _add_scan_folder(self, folder, rescan=True):
+        if not folder or not str(folder).strip():
+            return False
+        p = str(Path(str(folder).strip()))
+        canon = library._canonical_path(p)
+        if any(library._canonical_path(existing) == canon for existing in self.scan_folders):
+            if rescan:
+                self._start_library_scan()
+            return False
+        self.scan_folders.append(p)
+        self.s['scan_folders'] = list(self.scan_folders)
+        save_settings(self.s)
+        self._update_library_scan_ui()
+        if rescan:
+            self._start_library_scan()
+        return True
+
+    def _remove_scan_folder(self, folder):
+        canon = library._canonical_path(folder)
+        before = len(self.scan_folders)
+        self.scan_folders = [f for f in self.scan_folders if library._canonical_path(f) != canon]
+        if len(self.scan_folders) == before:
+            return
+        self.s['scan_folders'] = list(self.scan_folders)
+        save_settings(self.s)
+        self._update_library_scan_ui()
+        self._start_library_scan()
+
+    def _start_library_scan(self):
+        self._scan_gen += 1
+        gen = self._scan_gen
+        folders = list(self.scan_folders)
+        if not folders:
+            self._scanning = False
+            self._scan_status = 'No scan folders configured'
+            self._update_library_scan_ui()
+            return
+        self._scanning = True
+        n = len(folders)
+        self._scan_status = f'Scanning {n} {"folder" if n == 1 else "folders"}…'
+        self._update_library_scan_ui()
+
+        def worker():
+            result = library.discover(
+                folders,
+                prefs={},
+                is_cancelled=lambda: self._scan_gen != gen,
+            )
+            if self._scan_gen != gen:
+                return
+            self.q.put(('scan', (gen, folders, result)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _scan_done(self, gen, folders, result):
+        if gen != self._scan_gen or result.get('cancelled'):
+            return
+        self._scanning = False
+        summary = self.library.reconcile(result.get('games', []), roots=folders)
+        self._scan_status = self._format_scan_status(summary, len(result.get('skipped', [])))
+        self._update_library_scan_ui()
+        if self.browser and self.browser.winfo_exists():
+            self.browser.redraw()
+
+    def _update_library_scan_ui(self):
+        if self.browser and self.browser.winfo_exists() and hasattr(self.browser, 'update_scan_ui'):
+            self.browser.update_scan_ui()
+
     def _browse(self, tab):
         if self.browser and self.browser.winfo_exists():
             try:
@@ -1501,7 +1673,7 @@ class App(tk.Tk):
             on_close=lambda: setattr(self, 'browser', None),
         )
         state = {'tab': tab}
-        head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=18)
+        head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=(18, 10))
         tabs = {}
         for label in ('Library', 'Queue', 'History'):
             tf = tk.Frame(head, bg=BG); tf.pack(side='left', padx=(0, 20))
@@ -1516,6 +1688,51 @@ class App(tk.Tk):
         tk.Label(search_f, text='Search', bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='left', padx=(0, 10))
         self._entry(search_f, query).pack(side='left', ipady=5)
 
+        scan_bar = tk.Frame(win, bg=BG)
+        scan_status_lbl = tk.Label(scan_bar, text='', bg=BG, fg=MUTED, font=(FONT, 9), anchor='w')
+        scan_status_lbl.pack(side='left', fill='x', expand=True)
+
+        def toggle_folders():
+            self._scan_folders_open = not self._scan_folders_open
+            update_scan_ui()
+
+        def trigger_rescan():
+            if not self.scan_folders:
+                self._scan_folders_open = True
+                update_scan_ui()
+            self._start_library_scan()
+
+        def pick_scan_folder():
+            d = filedialog.askdirectory(title='Add library scan folder', initialdir=self._initial(), parent=win)
+            if d:
+                self.s['dir'] = d
+                self._add_scan_folder(d, rescan=True)
+
+        rescan_btn = tk.Button(scan_bar, text='Rescan', command=trigger_rescan, bg=FIELD,
+                               activebackground=FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                               font=(FONT, 9, 'bold'), relief='flat', borderwidth=0, padx=12, pady=5,
+                               cursor='hand2', **focus_style(BG))
+        rescan_btn.pack(side='right')
+        scan_folders_btn = tk.Button(scan_bar, text='Scan folders', command=toggle_folders, bg=FIELD,
+                                     activebackground=FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                                     font=(FONT, 9, 'bold'), relief='flat', borderwidth=0, padx=12, pady=5,
+                                     cursor='hand2', **focus_style(BG))
+        scan_folders_btn.pack(side='right', padx=(0, 8))
+
+        folders_panel = tk.Frame(win, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        fp_head = tk.Frame(folders_panel, bg=CARD)
+        fp_head.pack(fill='x', padx=14, pady=(10, 6))
+        tk.Label(fp_head, text='Library scan folders', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold')).pack(side='left')
+        tk.Button(fp_head, text='Add folder…', command=pick_scan_folder, bg=PINK_LO,
+                  activebackground=PINK_ACT, activeforeground=TEXT, fg=TEXT,
+                  font=(FONT, 9, 'bold'), relief='flat', borderwidth=0, padx=10, pady=4,
+                  cursor='hand2', **focus_style(CARD)).pack(side='right')
+        folders_list = tk.Frame(folders_panel, bg=CARD)
+        folders_list.pack(fill='x', padx=14, pady=(0, 10))
+        win.scan_status_lbl = scan_status_lbl
+        win.scan_folders_btn = scan_folders_btn
+        win.rescan_btn = rescan_btn
+        win.folders_panel = folders_panel
         body = tk.Frame(win, bg=BG); body.pack(fill='both', expand=True, padx=20)
         footer = tk.Frame(win, bg=BG); footer.pack(side='bottom', fill='x', padx=20, pady=16, before=body)
         row_h = treeview_rowheight(font_linespace(win, (FONT, 10)))
@@ -1563,6 +1780,47 @@ class App(tk.Tk):
         rows = {}
         lib = self.library
 
+        def update_scan_ui():
+            if not win.winfo_exists():
+                return
+            if state['tab'] != 'Library':
+                if scan_bar.winfo_manager(): scan_bar.pack_forget()
+                if folders_panel.winfo_manager(): folders_panel.pack_forget()
+                return
+            if not scan_bar.winfo_manager():
+                scan_bar.pack(fill='x', padx=20, pady=(0, 10), before=body)
+            count = len(self.scan_folders)
+            status = self._scan_status
+            if not status:
+                status = (f'{count} scan {"folder" if count == 1 else "folders"} configured'
+                          if count else 'No scan folders configured')
+            scan_status_lbl.configure(text=status, fg=PINK_HI if self._scanning else MUTED)
+            arrow = '▾' if self._scan_folders_open else '▸'
+            scan_folders_btn.configure(text=f'Scan folders ({count}) {arrow}' if count else f'Scan folders {arrow}')
+            if self._scan_folders_open:
+                if not folders_panel.winfo_ismapped():
+                    folders_panel.pack(fill='x', padx=20, pady=(0, 10), before=body)
+                for child in folders_list.winfo_children():
+                    child.destroy()
+                if not self.scan_folders:
+                    tk.Label(folders_list,
+                             text='No scan folders yet. Click Add folder… to watch a Switch game directory (scanned up to 3 levels deep).',
+                             bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left').pack(fill='x', pady=2)
+                else:
+                    for folder in self.scan_folders:
+                        row = tk.Frame(folders_list, bg=FIELD)
+                        row.pack(fill='x', pady=2)
+                        tk.Label(row, text=folder, bg=FIELD, fg=TEXT, font=(MONO, 9), anchor='w').pack(side='left', fill='x', expand=True, padx=10, pady=5)
+                        tk.Button(row, text='Remove', command=lambda f=folder: self._remove_scan_folder(f),
+                                  bg=FIELD, activebackground=FIELD_HI, activeforeground=BAD, fg=MUTED,
+                                  font=(FONT, 9), relief='flat', borderwidth=0, padx=10, pady=4,
+                                  cursor='hand2', **focus_style(FIELD)).pack(side='right', padx=4)
+                    tk.Label(folders_list,
+                             text='Removing a folder stops future scans without deleting saved library entries or build history.',
+                             bg=CARD, fg=FAINT, font=(FONT, 8), anchor='w').pack(fill='x', pady=(4, 0))
+            elif folders_panel.winfo_ismapped():
+                folders_panel.pack_forget()
+
         def selected():
             return [rows[k] for k in table.selection() if k in rows]
 
@@ -1580,7 +1838,7 @@ class App(tk.Tk):
                 lbl.bind('<MouseWheel>', _on_right_wheel)
                 bind_wrap(detail_body, lbl, pad=30, min_width=100)
             if not games:
-                line({'Library': 'Choose game files in the builder, then save them to your library.',
+                line({'Library': 'Add a game folder with Scan folders, or choose game files in the builder and save them to your library.',
                       'Queue': 'Add a game from the builder or library to begin.',
                       'History': 'Finished builds will appear here.'}[cur_tab] if not rows else 'Select a game.', MUTED)
                 right.update_idletasks(); _sync_right_scroll()
@@ -1753,6 +2011,7 @@ class App(tk.Tk):
                 action('Show IPA', reveal)
                 if new_tab == 'History': action('Show logs', logs)
                 if new_tab == 'Library': action('Forget', remove)
+            update_scan_ui()
             redraw()
             target = tabs[new_tab][0] if focus_target == 'tab' else table
             if win.winfo_ismapped():
@@ -1768,6 +2027,7 @@ class App(tk.Tk):
         query.trace_add('write', redraw)
         win.redraw = redraw
         win.set_tab = set_tab
+        win.update_scan_ui = update_scan_ui
         win.tabs = tabs
         win.table = table
         win.footer = footer
@@ -2174,6 +2434,7 @@ class App(tk.Tk):
             icon=self.icon_var.get().strip(),
             mods_dir=self.mods_var.get().strip(),
             pso_ios_min=self.pso_min_var.get(),
+            scan_folders=list(self.scan_folders),
         )
         save_settings(self.s)
 
@@ -2384,6 +2645,8 @@ class App(tk.Tk):
                 elif kind == 'exit': self._done(v)
                 elif kind == 'doctor': self._doctor_done(v)
                 elif kind == 'updates': self._update_result(*v)
+                elif kind == 'scan': self._scan_done(*v)
+                elif kind == 'folder_pick': self._handle_folder_pick(*v)
                 elif kind == 'maintenance':
                     self.maintenance = False
                     if v == 0:
