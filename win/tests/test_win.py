@@ -8,7 +8,7 @@ WIN = Path(__file__).resolve().parents[1]
 REPO = WIN.parent
 sys.path.insert(0, str(WIN))
 sys.path.insert(0, str(WIN / 'sdk'))
-import xcrun, build_app, extract_xip, toolchain
+import xcrun, build_app, extract_xip, toolchain, sync_helper
 
 
 class Toolchain(unittest.TestCase):
@@ -1401,6 +1401,25 @@ class RomfsOverlayAndIcons(unittest.TestCase):
                 self.assertLess(r, 10)
                 self.assertGreater(g, 245)
                 self.assertLess(b, 10)
+
+
+class SyncHelperPrefixes(unittest.TestCase):
+    def test_prefix_entries_exist_in_repo(self):
+        for name, prefixes in (
+            ('MIRROR_PREFIXES', sync_helper.MIRROR_PREFIXES),
+            ('COMPILE_CHECK_PREFIXES', sync_helper.COMPILE_CHECK_PREFIXES),
+        ):
+            for entry in prefixes:
+                target = REPO / entry
+                if entry.endswith('/'):
+                    self.assertTrue(target.is_dir(), f'{name} directory prefix does not exist: {entry}')
+                else:
+                    self.assertTrue(target.is_file(), f'{name} file entry does not exist: {entry}')
+
+    def test_matches_dmsh_chain_header(self):
+        self.assertTrue(sync_helper._matches('dm/gfx/nvn/dmsh_chain.h', sync_helper.MIRROR_PREFIXES))
+        self.assertFalse(sync_helper._matches('dm/gfx/tools/dmsh_chain.h', sync_helper.MIRROR_PREFIXES))
+        self.assertFalse(sync_helper._matches('dm/gfx/nvn/dmsh_chain.h.bak', sync_helper.MIRROR_PREFIXES))
 
 
 if __name__ == '__main__':

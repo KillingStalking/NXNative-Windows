@@ -25,7 +25,7 @@ MIRROR_PREFIXES = (
     'dm/host/Makefile',
     'dm/gfx/tools/dmsh_xlate/',
     'dm/tools/nx_extract/',
-    'dm/gfx/tools/dmsh_chain.h',
+    'dm/gfx/nvn/dmsh_chain.h',
     'dm/gfx/tools/dmsh_chain.py',
     'dm/gfx/tools/pso_offline.py',
     'scripts/build_ipa_from_nsp.py',
