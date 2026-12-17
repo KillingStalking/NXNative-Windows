@@ -12,6 +12,7 @@ WIN = Path(__file__).resolve().parent
 REPO = WIN.parent
 sys.path.insert(0, str(WIN))
 import library
+import freshness
 STATE = Path(os.environ['LOCALAPPDATA']) / 'NXNative' if os.environ.get('LOCALAPPDATA') else WIN / 'build/gui'
 SETTINGS = STATE / 'settings.json'
 GAME_EXT = library.EXTENSIONS
@@ -28,7 +29,8 @@ FOCUS_COLOR = PINK_HI
 FOCUS_THICKNESS = 2
 GRAD = ((0xcf, 0x16, 0x66), (0xc7, 0x13, 0x61))       # the Build button: pink with a slight fall-off, no second hue
 GRAD_HI = ((0xd4, 0x18, 0x6a), (0xcc, 0x14, 0x64))
-OK, BAD, WARN = '#46e0a0', '#ff5c7a', '#f4c553'
+OK, BAD = '#46e0a0', '#ff5c7a'
+WARN, WARN_LO, WARN_ACT, INFO = '#ffb347', '#9a4f00', '#854300', '#7cc4ff'
 RES_BG, RES_OUTLINE = '#0f1a15', '#2d8a62'
 ERR_BG, ERR_BG_HI, ERR_OUTLINE = '#1c1015', '#29161d', '#d94866'
 WARN_BG, WARN_OUTLINE = '#1c170f', '#c9962c'
@@ -846,7 +848,7 @@ class App(tk.Tk):
         self._scan_status = ''
         self._scan_folders_open = False
         self.running_queue = self.queued_job = self.maintenance = self.staging = self.cleaning = self.cancelled = self.stop_queue_on_cancel = False
-        self.current = self.browser = None
+        self.current = self.browser = self._loaded_id = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
         self.keys = self.s.get('keys', '') if Path(self.s.get('keys', '') or '.').is_file() else ''
@@ -895,7 +897,12 @@ class App(tk.Tk):
         self.err_logs_dir, self._last_failure = None, None
         self.out_romfs, self.out_romfs_size, self.build_split, self.build_iml = None, None, None, None
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
-        if self.files and (game := self.library.games.get(library.key(self.files))): self._load_game(game)
+        if self.files and (game := self.library.games.get(library.key(self.files))):
+            self._apply_options(game['options'])
+            self._loaded_id = game['id']
+            self.library.sync_selection(self.files)
+            self.live.configure(text=game.get('name', ''))
+            self._refresh()
         self.after(500, self._tick)
         if self.s.get('check_updates', True): self.after(2400, lambda: self._updates(True))
         threading.Thread(target=self._doctor, daemon=True).start()
@@ -2002,8 +2009,18 @@ class App(tk.Tk):
         self.err_card.pack_forget()
 
     def _after_pick(self):
-        if self.files and (game := self.library.games.get(library.key(self.files))):
-            self._apply_options(game['options'])
+        if self.files:
+            cid = library.key(self.files)
+            game = self.library.games.get(cid)
+            if game:
+                if self._loaded_id != cid:
+                    self._apply_options(game['options'])
+                    self._loaded_id = cid
+                self.library.sync_selection(self.files)
+            else:
+                self._loaded_id = None
+        else:
+            self._loaded_id = None
         if not self.keys and library.requires_keys(self.files):
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
@@ -2130,6 +2147,7 @@ class App(tk.Tk):
     def _load_game(self, game, from_queue=False):
         if (self.proc or self.staging or self.maintenance) if from_queue else self._is_busy(): return
         self.files = game['files'].copy()
+        self._loaded_id = game.get('id') if self.files else None
         self._apply_options(game['options'])
         if self.files and not self.keys:
             candidate = Path(self.files[0]).parent / 'prod.keys'
@@ -2147,6 +2165,7 @@ class App(tk.Tk):
         self._save_prefs()
         try:
             game = self.library.remember(library.selection(self.files, self.s))
+            self._loaded_id = game['id']
             if enqueue: self.library.enqueue(game)
         except (ValueError, OSError) as exc:
             messagebox.showwarning('Game library', str(exc)); return
@@ -2400,10 +2419,19 @@ class App(tk.Tk):
                 bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         sty.configure('Games.Treeview.Heading', background=FIELD, foreground=MUTED, relief='flat', font=(FONT, 9))
         table = ttk.Treeview(body, show='headings', style='Games.Treeview')
+        table.tag_configure('stale', background=WARN_BG, foreground=WARN)
+        table.tag_configure('outdated', foreground=PINK_HI)
+        table.tag_configure('other_branch', foreground=INFO)
+        table.tag_configure('current', foreground=OK)
+        table.tag_configure('missing', foreground=BAD)
         bar = ttk.Scrollbar(body, command=table.yview, style='Dark.Vertical.TScrollbar')
         table.configure(yscrollcommand=bar.set)
         bar.pack(side='right', fill='y'); table.pack(fill='both', expand=True)
         rows = {}
+        freshness_map = {}
+        checking_freshness = False
+        refresh_gen = 0
+        rebuild_btn = None
         lib = self.library
 
         def update_scan_ui():
@@ -2446,6 +2474,13 @@ class App(tk.Tk):
                              bg=CARD, fg=FAINT, font=(FONT, 8), anchor='w').pack(fill='x', pady=(4, 0))
             elif folders_panel.winfo_ismapped():
                 folders_panel.pack_forget()
+
+        def freshness_color(fr):
+            if fr.kind == 'shaders_stale': return WARN
+            if fr.kind in ('behind', 'different_commit'): return PINK_HI
+            if fr.kind == 'not_in_history': return INFO
+            if fr.kind == 'current': return OK
+            return MUTED
 
         def selected():
             return [rows[k] for k in table.selection() if k in rows]
@@ -2510,29 +2545,100 @@ class App(tk.Tk):
                 for stage in sorted(stages, key=lambda s: -s['seconds'])[:3]:
                     line(f'{stage["name"]}   {stage["seconds"]:.1f} s', TEXT, 9)
             elif cur_tab == 'Library':
+                fr = freshness_map.get(g['id'])
+                if fr is not None and fr.kind != 'unknown':
+                    line(fr.badge, freshness_color(fr), 10)
+                    line(fr.summary, MUTED, 9)
+                elif checking_freshness and g.get('ipa'):
+                    line('Checking build freshness…', MUTED, 9)
+                elif g.get('ipa') and Path(g['ipa']).is_file():
+                    line('No build stamps to compare', MUTED, 9)
                 line('Ctrl-click to select multiple games.', MUTED, 9)
             right.update_idletasks(); _sync_right_scroll()
 
-        def redraw(*_):
+        def update_rebuild_btn():
+            if rebuild_btn is None or not rebuild_btn.winfo_exists(): return
+            n = sum(1 for g in lib.games.values() if (fr := freshness_map.get(g['id'])) and fr.is_outdated)
+            if n > 0:
+                rebuild_btn.configure(text=f'Rebuild Outdated ({n})', state='normal', bg=WARN_LO,
+                                      activebackground=WARN_ACT, fg=TEXT, cursor='hand2')
+            else:
+                rebuild_btn.configure(text='Rebuild Outdated', state='disabled', bg=FIELD,
+                                      activebackground=FIELD, disabledforeground=FAINT, cursor='arrow')
+
+        def redraw_table(*_):
             cur_tab = state['tab']
             old = table.selection()
-            old_ids = [rows[k]['id'] for k in old if k in rows] if tab in ('Library', 'Queue') else []
+            old_ids = [rows[k]['id'] for k in old if k in rows] if cur_tab in ('Library', 'Queue') else []
             table.delete(*table.get_children()); rows.clear()
             items = (list(lib.games.values()) if cur_tab == 'Library' else lib.queue if cur_tab == 'Queue' else lib.history)
             q_text = '' if cur_tab == 'Queue' else query.get().casefold()
             for i, g in enumerate(items):
                 if q_text and q_text not in (g['name'] + ' ' + g['title_id']).casefold(): continue
                 status = g.get('status', 'Saved')
-                if cur_tab == 'Queue': status = 'Running' if i == 0 and self.queued_job else 'Waiting'
-                elif cur_tab == 'Library' and not all(Path(f).exists() for f in g['files']): status = 'Missing files'
+                tags = ()
+                if cur_tab == 'Queue':
+                    status = 'Running' if i == 0 and self.queued_job else 'Waiting'
+                elif cur_tab == 'Library':
+                    if not all(Path(f).exists() for f in g['files']):
+                        status, tags = 'Missing files', ('missing',)
+                    elif (fr := freshness_map.get(g['id'])) and fr.kind != 'unknown':
+                        status = fr.badge
+                        if fr.kind == 'shaders_stale': tags = ('stale',)
+                        elif fr.kind in ('behind', 'different_commit'): tags = ('outdated',)
+                        elif fr.kind == 'not_in_history': tags = ('other_branch',)
+                        elif fr.kind == 'current': tags = ('current',)
                 when = time.strftime('%d %b %H:%M', time.localtime(g['when'])) if cur_tab == 'History' else duration(g.get('elapsed'))
                 rows[str(i)] = g
-                table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when))
+                table.insert('', 'end', iid=str(i), values=(g['name'], g['version'] or '—', status, when), tags=tags)
             if rows:
-                keep = ([k for k, g in rows.items() if g['id'] in old_ids] if tab in ('Library', 'Queue')
+                keep = ([k for k, g in rows.items() if g['id'] in old_ids] if cur_tab in ('Library', 'Queue')
                         else [k for k in old if k in rows])
                 table.selection_set(keep or [next(iter(rows))])
+            update_rebuild_btn()
             details()
+
+        def refresh_freshness():
+            nonlocal checking_freshness, refresh_gen
+            if state['tab'] != 'Library': return
+            refresh_gen += 1
+            gen = refresh_gen
+            snapshot = [(g['id'], g.get('ipa', '')) for g in lib.games.values()]
+            checking_freshness = bool(any(ipa for _, ipa in snapshot))
+            if not snapshot:
+                freshness_map.clear()
+                update_rebuild_btn()
+                return
+
+            def worker():
+                results = {}
+                try:
+                    checkout = freshness.CheckoutState.read(REPO)
+                    for gid, ipa in snapshot:
+                        if ipa and Path(ipa).is_file():
+                            app_chain, app_commit = freshness.read_ipa_stamps(ipa)
+                            results[gid] = checkout.freshness(app_chain, app_commit)
+                        else:
+                            results[gid] = freshness.AppFreshness.unknown()
+                except Exception:
+                    results = {}
+
+                def apply():
+                    nonlocal checking_freshness
+                    if not win.winfo_exists() or gen != refresh_gen: return
+                    checking_freshness = False
+                    freshness_map.clear()
+                    freshness_map.update(results)
+                    redraw_table()
+
+                self.q.put(('browser', (win, apply)))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def redraw(*_):
+            redraw_table()
+            if state['tab'] == 'Library':
+                refresh_freshness()
 
         def open_game(*_):
             if state['tab'] == 'Queue': return
@@ -2552,6 +2658,42 @@ class App(tk.Tk):
 
         def active_id():
             return self.current['id'] if self.queued_job and self.current else None
+
+        def rebuild_outdated():
+            outdated = [g for g in lib.games.values() if (fr := freshness_map.get(g['id'])) and fr.is_outdated]
+            if not outdated: return
+            queued_ids = {q['id'] for q in lib.queue}
+            queued_names, skipped_missing, skipped_queued, skipped_conflict = [], [], [], []
+            for game in outdated:
+                if game['id'] in queued_ids:
+                    skipped_queued.append(game['name'])
+                    continue
+                if not game.get('files') or not all(Path(f).is_file() for f in game['files']):
+                    skipped_missing.append(game['name'])
+                    continue
+                try:
+                    lib.enqueue(game)
+                    queued_ids.add(game['id'])
+                    queued_names.append(game['name'])
+                except (ValueError, OSError) as exc:
+                    skipped_conflict.append(f'{game["name"]} ({exc})')
+            self._queue_label()
+            notes = []
+            if queued_names:
+                notes.append(f'Queued {len(queued_names)} outdated game{"s" if len(queued_names) != 1 else ""}.')
+            else:
+                notes.append('No outdated games were queued.')
+            if skipped_missing:
+                notes.append('Skipped (missing files): ' + ', '.join(skipped_missing))
+            if skipped_queued:
+                notes.append('Skipped (already in queue): ' + ', '.join(skipped_queued))
+            if skipped_conflict:
+                notes.append('Skipped (conflict): ' + ', '.join(skipped_conflict))
+            if skipped_missing or skipped_queued or skipped_conflict or not queued_names:
+                messagebox.showinfo('Rebuild Outdated', '\n'.join(notes), parent=win)
+            if queued_names:
+                self.live.configure(text=f'Queued {len(queued_names)} outdated game{"s" if len(queued_names) != 1 else ""} for rebuild')
+                self._browse('Queue')
 
         def remove():
             if not selected(): return
@@ -2649,8 +2791,8 @@ class App(tk.Tk):
             b = tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
                           activebackground=PINK_ACT if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
                           disabledforeground=DISABLED_FG, font=(FONT, 10, 'bold'), relief='flat', borderwidth=0,
-                          padx=15, pady=7, cursor='hand2', **focus_style(BG))
-            b.pack(side='left', padx=(0, 10))
+                          padx=12, pady=7, cursor='hand2', **focus_style(BG))
+            b.pack(side='left', padx=(0, 8))
             btns[key] = (b, primary)
             return b
 
@@ -2693,8 +2835,10 @@ class App(tk.Tk):
                     set_btn_state(btns['clean'][0], can_clean, btns['clean'][1])
                 if 'forget' in btns:
                     set_btn_state(btns['forget'][0], bool(sel) and not busy, btns['forget'][1])
+                update_rebuild_btn()
 
         def set_tab(new_tab, focus_target='table'):
+            nonlocal rebuild_btn
             state['tab'] = new_tab
             win.current_tab = new_tab
             win.title('NXNative  ·  ' + new_tab)
@@ -2712,13 +2856,14 @@ class App(tk.Tk):
             columns = ('Game', 'Version', 'Status', 'Duration' if new_tab != 'History' else 'Built')
             table.configure(columns=columns, selectmode='extended' if new_tab == 'Library' else 'browse')
             col_scale = row_h / 39.0
-            for col, base_w in zip(columns, (220, 84, 98, 116 if new_tab == 'History' else 80)):
+            for col, base_w in zip(columns, (210, 84, 128, 116 if new_tab == 'History' else 80)):
                 hdr_w, _ = measure_text(win, col, (FONT, 9))
                 width = max(int(round(base_w * col_scale)), int(math.ceil(hdr_w)) + 20)
                 table.heading(col, text=col, anchor='w')
                 table.column(col, width=width, minwidth=max(56, int(math.ceil(hdr_w)) + 16), stretch=col == 'Game', anchor='w')
             for wdg in footer.winfo_children(): wdg.destroy()
             btns.clear()
+            rebuild_btn = None
             if new_tab == 'Queue':
                 action('run', 'Pause after current' if self.running_queue else 'Run queue', run, True)
                 action('up', 'Move up', lambda: move(-1))
@@ -2728,10 +2873,14 @@ class App(tk.Tk):
             else:
                 action('load', 'Load in builder', open_game, True)
                 action('add', 'Add to queue', add)
+                if new_tab == 'Library':
+                    rebuild_btn = action('rebuild', 'Rebuild Outdated', rebuild_outdated)
+                    update_rebuild_btn()
                 action('ipa', 'Show IPA', reveal)
                 if new_tab == 'History': action('logs', 'Show logs', logs)
                 action('clean', 'Clean build folder', clean_build)
                 if new_tab == 'Library': action('forget', 'Forget', remove)
+            win.rebuild_btn = rebuild_btn
             win.action_buttons = {k: b for k, (b, _) in btns.items()}
             update_scan_ui()
             redraw()
@@ -2747,7 +2896,7 @@ class App(tk.Tk):
         table.bind('<<TreeviewSelect>>', lambda e=None: (details(e), sync_buttons()))
         table.bind('<Double-1>', open_game)
         table.bind('<Return>', open_game)
-        query.trace_add('write', redraw)
+        query.trace_add('write', redraw_table)
         win.redraw = lambda *a: (redraw(*a), sync_buttons())
         win.sync_state = sync_buttons
         win.set_tab = set_tab
@@ -2756,6 +2905,9 @@ class App(tk.Tk):
         win.table = table
         win.footer = footer
         win.body = body
+        win.freshness_map = freshness_map
+        win.rebuild_outdated = rebuild_outdated
+        win.rebuild_btn = rebuild_btn
         set_tab(tab, focus_target='table')
         return win
 
@@ -3581,7 +3733,7 @@ class App(tk.Tk):
                                 self.warn.append(err_msg)
                         self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
                 elif kind == 'staged': self._staged(*v)
-                elif kind == 'cache':
+                elif kind in ('cache', 'browser'):
                     w, fn = v
                     if w.winfo_exists(): w.after(0, fn)
                 elif kind == 'cleaned':
@@ -3632,6 +3784,10 @@ class App(tk.Tk):
             for field in ('name', 'title_id', 'version', 'build'):
                 if ev.get(field): self.current[field] = ev[field]
             if ev.get('icon'): self.current['cover'] = ev['icon']
+            if ev.get('title_id') and self.current:
+                new_id = self.library.rekey(self.current['id'], ev['title_id'], self.current)
+                if self._loaded_id != new_id:
+                    self._loaded_id = new_id
         elif e == 'romfs':
             info = parse_romfs_event(ev)
             if info:

@@ -1809,7 +1809,7 @@ class DoctorAndGui(unittest.TestCase):
             ('PINK_HI on CARD', gui.PINK_HI, gui.CARD),
             ('PINK_HI on PINK_DEEP', gui.PINK_HI, gui.PINK_DEEP),
             ('PINK_HI on LOG_BG', gui.PINK_HI, gui.LOG_BG),
-            # Pre-build compatibility warning banner surface
+            # Pre-build compatibility warning banner & freshness badges
             ('WARN on WARN_BG', gui.WARN, gui.WARN_BG),
             ('WARN on BG', gui.WARN, gui.BG),
             ('WARN on CARD', gui.WARN, gui.CARD),
@@ -1818,6 +1818,10 @@ class DoctorAndGui(unittest.TestCase):
             ('FAINT on WARN_BG', gui.FAINT, gui.WARN_BG),
             ('PINK on WARN_BG', gui.PINK, gui.WARN_BG),
             ('PINK_HI on WARN_BG', gui.PINK_HI, gui.WARN_BG),
+            ('TEXT on WARN_LO', gui.TEXT, gui.WARN_LO),
+            ('TEXT on WARN_ACT', gui.TEXT, gui.WARN_ACT),
+            ('INFO on CARD', gui.INFO, gui.CARD),
+            ('INFO on BG', gui.INFO, gui.BG),
         ]
         for name, fg, bg in text_pairs:
             ratio = contrast(fg, bg)
