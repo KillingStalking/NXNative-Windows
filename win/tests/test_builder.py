@@ -1124,3 +1124,176 @@ class Builder(unittest.TestCase):
         self.assertIn('AltStore Classic', tutorial)
         self.assertIn('Documents/romfs.img', tutorial)
 
+    def test_doctor_checks_manual_flags(self):
+        import doctor
+        rows = doctor.checks()
+        by_name = {r['name']: r for r in rows}
+        manual_expected = {'iPhoneOS SDK 26+', 'Metal compiler (iphoneos)', 'Metal compiler (macosx)'}
+        for name in manual_expected:
+            self.assertIn(name, by_name)
+            self.assertTrue(by_name[name]['required'])
+            self.assertTrue(by_name[name]['manual'])
+        for name, row in by_name.items():
+            self.assertIsInstance(row['manual'], bool)
+            if name not in manual_expected:
+                self.assertFalse(row['manual'], f'{name} should not be marked manual')
+        # doctor.main() must still exit 1 when only manual required items are missing
+        only_manual_missing = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.12', 'how': '', 'required': True, 'manual': False},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'extract_xip.py', 'required': True, 'manual': True},
+        ]
+        with mock.patch.object(doctor, 'checks', return_value=only_manual_missing), \
+             mock.patch.object(sys, 'argv', ['doctor.py', '--json']), \
+             mock.patch('builtins.print'):
+            self.assertEqual(doctor.main(), 1)
+
+    def test_setup_windows_exit_codes(self):
+        def run_setup(post_stdout, post_rc=0, plan_cmds=(), cmd_rc=0, prepare_rc=0, has_dotnet=True):
+            calls = []
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if len(cmd) >= 3 and str(cmd[1]).endswith('doctor.py') and '--json' in cmd:
+                    return subprocess.CompletedProcess(cmd, post_rc, stdout=post_stdout, stderr='')
+                if len(cmd) >= 3 and '--prepare-tools' in cmd:
+                    return subprocess.CompletedProcess(cmd, prepare_rc)
+                return subprocess.CompletedProcess(cmd, cmd_rc)
+            out = []
+            with mock.patch.object(os, 'name', 'nt'), \
+                 mock.patch.object(sys, 'argv', ['setup_windows.py', '--apply']), \
+                 mock.patch.object(setup_windows.doctor, 'checks', return_value=[]), \
+                 mock.patch.object(setup_windows, 'plan', return_value=iter(plan_cmds)), \
+                 mock.patch.object(setup_windows.shutil, 'which', return_value='dotnet' if has_dotnet else None), \
+                 mock.patch.object(setup_windows.subprocess, 'run', side_effect=fake_run), \
+                 mock.patch('builtins.print', side_effect=lambda *a, **kw: out.append(' '.join(str(x) for x in a))):
+                rc = setup_windows.main()
+            return rc, '\n'.join(out), calls
+
+        # Exit 0: everything ready
+        all_ok = json.dumps([
+            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': ''},
+            {'name': 'iPhoneOS SDK 26+', 'ok': True, 'required': True, 'manual': True, 'how': 'extract_xip'},
+        ])
+        rc, _, calls = run_setup(all_ok, post_rc=0)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any('--json' in c for c in calls))
+
+        # Exit 2: automated tools ready, only manual Apple downloads missing
+        manual_only = json.dumps([
+            {'name': 'LLVM clang (20+)', 'ok': True, 'required': True, 'manual': False, 'how': ''},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip'},
+            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'required': True, 'manual': True, 'how': 'install Metal tools'},
+        ])
+        rc, text, _ = run_setup(manual_only, post_rc=1)
+        self.assertEqual(rc, 2)
+        self.assertIn('extract Xcode.xip', text)
+        self.assertIn('install Metal tools', text)
+
+        # Exit 1: automated required item still missing
+        auto_missing = json.dumps([
+            {'name': 'LLVM clang (20+)', 'ok': False, 'required': True, 'manual': False, 'how': 'install LLVM'},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'required': True, 'manual': True, 'how': 'extract Xcode.xip'},
+        ])
+        rc, _, _ = run_setup(auto_missing, post_rc=1)
+        self.assertEqual(rc, 1)
+
+        # Exit 1: automated install command failed even if only manual items remain
+        rc, text, _ = run_setup(manual_only, post_rc=1, plan_cmds=[['pip', 'install', 'lz4']], cmd_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn('lz4', text)
+
+        # Exit 1: --prepare-tools failed even if only manual items remain
+        rc, text, _ = run_setup(manual_only, post_rc=1, prepare_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn('native .NET tools', text)
+
+        # Exit 1: malformed / non-JSON output from doctor.py --json
+        rc, text, _ = run_setup('not json output', post_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid JSON', text)
+
+    def test_batch_launchers_python_312_and_error_handling(self):
+        repo = WIN.parent
+        setup_bat = (repo / 'Setup-Windows.bat').read_text(encoding='utf-8')
+        gui_bat = (repo / 'Build-IPA-GUI.bat').read_text(encoding='utf-8')
+
+        for name, content in (('Setup-Windows.bat', setup_bat), ('Build-IPA-GUI.bat', gui_bat)):
+            self.assertIn('sys.version_info >= (3,12)', content, f'{name} must accept Python 3.12+')
+            self.assertIn('tkinter', content, f'{name} must check tkinter')
+            self.assertIn('3.14 3.13 3.12', content, f'{name} must probe 3.14, 3.13, and 3.12')
+
+        # Setup-Windows.bat must check errorlevel 2 before errorlevel 1 and exit 0 on manual-only
+        idx2 = setup_bat.index('if errorlevel 2 goto manual')
+        idx1 = setup_bat.index('if errorlevel 1 goto fail', idx2)
+        self.assertLess(idx2, idx1)
+        manual_section = setup_bat.split(':manual', 1)[1].split(':fail', 1)[0]
+        self.assertIn('pause', manual_section)
+        self.assertIn('exit /b 0', manual_section)
+
+        # Build-IPA-GUI.bat must report missing Python/tkinter, point to Setup-Windows.bat, pause, and exit 1
+        self.assertIn('Setup-Windows.bat', gui_bat)
+        self.assertIn('pause', gui_bat)
+        self.assertIn('exit /b 1', gui_bat)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_maintenance_exit_codes_and_manual_doctor_labels(self):
+        gui, app = self._make_gui_app()
+        # 1. Maintenance exit code 2 prints non-red informational message
+        app.maintenance = True
+        with mock.patch.object(app, '_recheck_doctor'):
+            app.q.put(('maintenance', 2))
+            app.update()
+            time.sleep(.1)
+            app.update()
+        log_text = app.log.get('1.0', 'end')
+        self.assertIn('Automated setup complete', log_text)
+        self.assertEqual(app.log.tag_ranges('red'), ())
+        self.assertTrue(app.log.tag_ranges('pink'))
+
+        # 2. _doctor_done and _render_doctor_dialog distinguish manual Apple downloads
+        results = [
+            {'name': 'LLVM clang (20+)', 'ok': True, 'detail': '20.1', 'how': '', 'required': True, 'manual': False},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'extract Xcode.xip', 'required': True, 'manual': True},
+            {'name': 'Metal compiler (iphoneos)', 'ok': False, 'detail': 'not found', 'how': 'Metal tools', 'required': True, 'manual': True},
+        ]
+        app._clear_log()
+        app._doctor_done(results)
+        self.assertEqual(app._pill_state, ('2 Apple downloads', gui.PINK_HI))
+        self.assertEqual(app.log.tag_ranges('red'), ())
+        self.assertIn('Manual Apple downloads required', app.log.get('1.0', 'end'))
+
+        app._open_doctor()
+        self.addCleanup(lambda: app._doctor_win and app._doctor_win.winfo_exists() and app._doctor_win.destroy())
+        dialog_text = app._doctor_box.get('1.0', 'end')
+        self.assertIn('[APPLE]', dialog_text)
+        self.assertIn('(manual Apple download)', dialog_text)
+        self.assertNotIn('[MISS]', dialog_text)
+
+    def test_gui_startup_crash_dialog_and_logging(self):
+        spec = importlib.util.spec_from_loader('gui_crash_test', SourceFileLoader('gui_crash_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        gui.STATE = self.root
+
+        # With ctypes.windll present: logs traceback and invokes MessageBoxW
+        fake_windll = mock.Mock()
+        import ctypes
+        with mock.patch.object(gui, 'App', side_effect=RuntimeError('startup boom')), \
+             mock.patch.object(ctypes, 'windll', fake_windll, create=True), \
+             mock.patch.object(sys, 'stderr', None):
+            rc = gui.main()
+        self.assertEqual(rc, 1)
+        crash_log = self.root / 'gui_crash.log'
+        self.assertTrue(crash_log.is_file())
+        self.assertIn('startup boom', crash_log.read_text(encoding='utf-8'))
+        fake_windll.user32.MessageBoxW.assert_called_once()
+        args = fake_windll.user32.MessageBoxW.call_args[0]
+        self.assertIn('startup boom', args[1])
+
+        # Without ctypes.windll (non-Windows): does not crash while reporting
+        with mock.patch.object(gui, 'App', side_effect=RuntimeError('linux boom')), \
+             mock.patch.object(ctypes, 'windll', None, create=True), \
+             mock.patch.object(sys, 'stderr', None):
+            rc = gui.main()
+        self.assertEqual(rc, 1)
+        self.assertIn('linux boom', crash_log.read_text(encoding='utf-8'))
+
