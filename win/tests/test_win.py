@@ -1047,6 +1047,38 @@ class DoctorAndGui(unittest.TestCase):
         self.assertEqual(len(uni), 1)
         self.assertFalse(uni[0]['required'])
 
+    def test_doctor_manual_metadata_and_standalone_exit(self):
+        import io, doctor
+        rows = doctor.checks()
+        for r in rows:
+            self.assertIn('manual', r)
+            self.assertIsInstance(r['manual'], bool)
+        manual_names = {r['name'] for r in rows if r['manual']}
+        self.assertEqual(manual_names, {'iPhoneOS SDK 26+', 'Metal compiler (iphoneos)', 'Metal compiler (macosx)'})
+        for r in rows:
+            if r['manual']:
+                self.assertTrue(r['required'], f"{r['name']} must remain required=True")
+
+        only_apple_missing = [
+            {'name': 'Python 3.12+', 'ok': True, 'detail': '3.14.0', 'how': '', 'required': True, 'manual': False},
+            {'name': 'iPhoneOS SDK 26+', 'ok': False, 'detail': 'not found', 'how': 'extract xip', 'required': True, 'manual': True},
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(doctor, 'checks', return_value=only_apple_missing), \
+             mock.patch.object(sys, 'argv', ['doctor.py']), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = doctor.main()
+        self.assertEqual(rc, 1)
+        self.assertIn('[MISSING] iPhoneOS SDK 26+', buf.getvalue())
+
+        all_ok = [dict(r, ok=True) for r in only_apple_missing]
+        buf = io.StringIO()
+        with mock.patch.object(doctor, 'checks', return_value=all_ok), \
+             mock.patch.object(sys, 'argv', ['doctor.py']), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = doctor.main()
+        self.assertEqual(rc, 0)
+
     def test_gui_build_cli_args(self):
         import importlib.util
         from importlib.machinery import SourceFileLoader

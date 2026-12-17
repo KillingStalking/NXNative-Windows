@@ -11,7 +11,7 @@ An IPA is an app package for iPhone or iPad. NXNative Windows builds it on your 
 3. Right-click the ZIP, choose **Extract All** and open the extracted folder. Keep your games in a separate location such as `C:\Games`.
 4. Double-click **Setup-Windows.bat**. Review the WinGet prompt and press **Y** to install missing dependencies. If Windows requests a restart, run setup again afterward.
 
-**Setup stopped at the Apple downloads?** That’s expected on a new PC. Complete the next section. If a different tool failed, read the first error in the setup window.
+When automated setup finishes on a new PC, **Setup-Windows.bat** reports that automated setup is complete and reminds you to install the two Apple downloads before opening **Build-IPA-GUI.bat**. Complete the next section. If setup reports an error for another tool, read the failed step in the setup window.
 
 ## Apple tools
 
