@@ -1,0 +1,54 @@
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: f368fb366ff7f2f808dd324b83a6d32267799e19  # v0.17.2
+    hooks:
+      - id: ruff-check
+        name: ruff check (win/)
+        files: ^win/
+        args: [--config, pyproject.toml]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # v1.7.12
+    hooks:
+      - id: actionlint
+        files: ^\.github/workflows/.*\.yml$
+
+  - repo: local
+    hooks:
+      - id: win-tests
+        name: Windows builder unit tests
+        entry: python -m unittest discover -s win/tests -v
+        language: system
+        files: ^win/
+        pass_filenames: false
+
+      - id: lint-python
+        name: Python lint and type ratchet (dm/tools/lint_python.py)
+        entry: >-
+          python -c "import os, pathlib, subprocess, sys;
+          cands = [p for p in [os.environ.get('LINT_PYTHON'), sys.executable] if p] +
+          [str(p) for sub in ('*/lint-venv/bin/python3', '*/lint-venv/bin/python', '*/venv/bin/python3', '*/venv/bin/python') for p in pathlib.Path('/Volumes').glob(sub) if p.is_file()];
+          py = next((c for c in cands if subprocess.run([c, '-c', 'import ruff, pyright'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0), None);
+          sys.exit('[RED] lint-python: pinned lint venv not found. Install .github/requirements/lint.txt into a venv and set LINT_PYTHON (or use /Volumes/<drive>/lint-venv).' if not py else subprocess.run([py, 'dm/tools/lint_python.py']).returncode)"
+        language: system
+        files: ^(?:(?:scripts|dm)/.*\.py|pyproject\.toml)$
+        pass_filenames: false
+
+      - id: check-ci
+        name: Local CI checks (scripts/check_ci.py)
+        entry: python scripts/check_ci.py --committed --base origin/main
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

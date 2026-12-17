@@ -16,6 +16,7 @@ WORKFLOW = REPO / '.github/workflows/tests.yml'
 ALL_FALSE = {
     'run_c': 'false',
     'run_ios': 'false',
+    'run_gui': 'false',
     'run_tool_linux': 'false',
     'run_tool_mac': 'false',
     'run_coverage': 'false',

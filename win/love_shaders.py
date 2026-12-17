@@ -7,7 +7,7 @@
 #   one shader per resources/shaders/*.fs file (Balatro's game.lua: love.graphics.newShader("resources/shaders/" .. file) for each .fs), vertex and pixel from the same code
 # Every candidate is written; with a capture table (the profile's gl_capture.tsv) it reports which listed keys it made, so a match proves the reconstruction byte for byte.
 # Usage: love_shaders.py <ExeFS main (NSO)> <RomFS> <out folder> [gl_capture.tsv]
-import hashlib, re, struct, sys
+import hashlib, re, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'dm/tools'))
 import nso            # canonical NSO/NRO loader: handles uncompressed, LZ4, and ZBIC (flag bit 7, SDK 22+)
@@ -45,7 +45,7 @@ def blocks(lua):
             out['VERSION'] = {t: {False: n, True: es} for t, n, es in re.findall(r'(\w+)\s*=\s*\{\s*\[false\]\s*=\s*"([^"]*)"\s*,\s*\[true\]\s*=\s*"([^"]*)"', body)}
             continue
         while True:   # the table's entries one by one: its long strings may hold lines starting with "}"
-            ws = re.compile(r'(?:\s|,|--[^\n]*)*').match(lua, pos); pos = ws.end()
+            ws = re.compile(r'(?:\s|,|--[^\n]*)*').match(lua, pos); assert ws is not None; pos = ws.end()
             if lua.startswith('}', pos): break
             e = LONG.match(lua, pos)
             if not e: raise ValueError(f'unexpected Lua in table {name} at {lua[pos:pos + 40]!r}')

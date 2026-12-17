@@ -38,6 +38,10 @@ def guest(parent, name):
 
 
 def _stat_id(s):   # not st_dev: macOS numbers a volume when it mounts it, so a reboot moved the Data volume from 16777234 to 16777232 and a 24 GB image was packed again, 8 minutes over SMB
+    if os.name == 'nt':
+        # On Windows Python 3.12+, os.stat() sets st_ctime_ns to CreationTime while os.fstat() sets it to ChangeTime
+        # (which diverges on hardlinked files); st_birthtime_ns matches across both calls.
+        return (s.st_ino, s.st_size, s.st_mtime_ns, getattr(s, 'st_birthtime_ns', 0))
     return (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 

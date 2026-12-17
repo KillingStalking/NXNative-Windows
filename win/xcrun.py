@@ -6,7 +6,7 @@
 #   xcrun -sdk iphoneos clang [args]            LLVM clang -target arm64-apple-ios<IOS_DEPLOYMENT> -isysroot <iPhoneOS SDK> (compile_check.py); -o /dev/null becomes NUL
 #   xcrun [-sdk ...] --show-sdk-version | --show-sdk-build-version | --show-sdk-path
 # Anything else exits 127 with a message naming the call, so a missing mapping is visible in the build log instead of a silent wrong result.
-import os, subprocess, sys
+import subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import toolchain as tc
@@ -17,9 +17,9 @@ def metal_args(sdk, args):
     for a in args:
         if a.startswith('-mios-version-min='):
             out += ['-target', f'air64-apple-ios{a.split("=", 1)[1]}']; has_target = True; continue
-        if a.startswith('-mmacosx-version-min=') or a.startswith('-mmacos-version-min='):
+        if a.startswith(('-mmacosx-version-min=', '-mmacos-version-min=')):
             out += ['-target', f'air64-apple-macos{a.split("=", 1)[1]}']; has_target = True; continue
-        if a in ('-target', '--target') or a.startswith('-target=') or a.startswith('--target='): has_target = True
+        if a in ('-target', '--target') or a.startswith(('-target=', '--target=')): has_target = True
         out.append(a)
     if not has_target and not any(a in ('--version', '-v', '--help') for a in args):
         tgt = f'air64-apple-ios{tc.setting("metal_ios_target", "18.0")}' if sdk.startswith('iphone') else f'air64-apple-macos{tc.setting("metal_macos_target", tc.METAL_MACOS_TARGET)}'
