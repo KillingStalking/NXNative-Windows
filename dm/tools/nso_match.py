@@ -40,6 +40,22 @@ def _signed(n, bits):
     return n - (1 << bits) if n & (1 << (bits - 1)) else n
 
 
+def adrp_add_target(img, at):
+    """Decode `adrp xR, page; add xR, xR, #imm` at module offset `at`, or return None."""
+    w0, w1 = struct.unpack_from('<II', img, at)
+    if (w0 & 0x9f000000) != 0x90000000 or (w1 & 0xff800000) != 0x91000000:
+        return None
+    rd = w0 & 0x1f
+    if (w1 & 0x1f) != rd or ((w1 >> 5) & 0x1f) != rd:
+        return None
+    imm = ((w0 >> 5) & 0x7ffff) << 2 | ((w0 >> 29) & 3)
+    page = (at & ~0xfff) + (_signed(imm, 21) << 12)
+    off = (w1 >> 10) & 0xfff
+    if (w1 >> 22) & 1:
+        off <<= 12
+    return page + off
+
+
 def _relative(w):
     """(immediate-bit mask, signed byte displacement) for direct branches."""
     if w & 0x7c000000 == 0x14000000: return 0x03ffffff, _signed(w & 0x3ffffff, 26) * 4
@@ -75,6 +91,16 @@ class Image:
         self._sorted_starts = sorted(self.functions)
         self.imports = None
         self._plt_by_name = None
+        self._text = None
+
+    @property
+    def text(self):
+        """Lazily cached read-only uint32 view of the module's executable text words."""
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(self.image[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _body(self, start):
         if start in self.bodies: return self.bodies[start]
@@ -181,7 +207,7 @@ class Image:
         limit = (min(self.text_end, len(self.image)) // 4) * 4
         # Scan top bytes (0x94..0x97 = BL) via C-speed regex on strided top-byte slice
         tops = bytes(memoryview(self.image)[3:limit:4])
-        words = memoryview(self.image)[:limit].cast('I')
+        words = self.text
         starts = self._sorted_starts
         funcs = self.functions
         out = {}
@@ -265,14 +291,15 @@ class Image:
             raise MatchError(f'callee at {start:#x} does not match')
         return start
 
-    def _apply_cuts(self, start, raw_cuts, *, fps_60=False):
-        targets = Function(self, start, []).branch_targets() if fps_60 and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set()
+    def _apply_cuts(self, start, raw_cuts, *, fps_60=False, check_interior=False):
+        targets = (Function(self, start, []).branch_targets()
+                   if (fps_60 or check_interior) and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set())
         cuts = []
         for delta, old, new, reason in raw_cuts:
             off = start + delta
             ob = bytes.fromhex(old)
             if targets & set(range(off + 4, off + len(ob), 4)):
-                raise MatchError(f'branch targets interior of fps_60 cut at {off:#x}')
+                raise MatchError(f'branch targets interior of {"fps_60 " if fps_60 else ""}cut at {off:#x}')
             if self.image[off:off + len(ob)] != ob: raise MatchError(f'original bytes differ at {off:#x}')
             cuts.append((off, old, new, reason + ' [function match]'))
         return cuts
@@ -299,7 +326,7 @@ class Image:
                     _validate_cuts(raw_cuts, self.functions[start] - start, position_independent=fps_60)
                 except ValueError as e:
                     raise MatchError(str(e)) from e
-                cuts.extend(self._apply_cuts(start, raw_cuts, fps_60=fps_60))
+                cuts.extend(self._apply_cuts(start, raw_cuts, fps_60=fps_60, check_interior=True))
             return cuts
         elif 'calls' in rule:
             start, calls = _locate_callers(self, rule['calls'])
@@ -314,7 +341,7 @@ class Image:
             if 'check' in rule:
                 rule['check'](self, start)
             raw_cuts = rule['cuts']
-        return self._apply_cuts(start, raw_cuts, fps_60=fps_60)
+        return self._apply_cuts(start, raw_cuts, fps_60=fps_60, check_interior='calls' in rule)
 
     def match_patch(self, rule):
         """The cuts of a rule of one or several functions: every function must match exactly once, at distinct places, or there are none.
@@ -488,6 +515,10 @@ def _locate_stub_rule(module, rule):
     return start, {label: others[label] for label in want}, got
 
 
+def _as_image(image, text_end):
+    return image if isinstance(image, Image) else Image(image, text_end)
+
+
 def locate_stub(image, text_end, rules, report=print):
     """(rule, function start, others, found) of the one frame-step rule that matches, or None with a red line. Rules are one patch's reviewed implementations (one name): exactly one
     must match. others maps each of the rule's other functions to its start, or to None with a red line when not exactly one matches: the stub leaves that part out, the rest still
@@ -497,7 +528,7 @@ def locate_stub(image, text_end, rules, report=print):
     names = {rule['name'] for rule in rules}
     if len(names) != 1: raise ValueError(f'a module has one frame step: rules named {sorted(names)}')
     name, = names
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         report(f'[RED] frame step {name!r} skipped: {e}'); return None
     found, misses = [], []
@@ -533,7 +564,7 @@ def locate_stubs(image, text_end, rules, report=print, red=True):
     for rule in rules:
         validate_stub(rule)
         groups.setdefault(rule['name'], []).append(rule)
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         for name in groups: report(f'{"[RED] " if red else ""}stub {name!r} skipped: {e}')
         return []
@@ -571,7 +602,18 @@ class Function:
     def __init__(self, module, start, calls):
         self.module, self.start, self.end, self.calls = module, start, module.functions[start], calls
         self.words = list(struct.unpack_from('<' + 'I' * ((self.end - start) // 4), module.image, start))
-        self.text = memoryview(bytes(module.image[:module.text_end // 4 * 4])).cast('I')
+
+    @property
+    def text(self):
+        """Read-only uint32 view of the module's text words, shared via Image when available."""
+        view = getattr(self.module, 'text', None)
+        if view is not None:
+            return view
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(self.module.image[:min(self.module.text_end, len(self.module.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _decoded(self):
         code = struct.pack('<' + 'I' * len(self.words), *(BRK if w == TRAP_WORD else w for w in self.words))
@@ -689,7 +731,7 @@ def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias
     def missed(name, why):
         report(f'{"[RED] " if red else ""}function patch {name!r} skipped: {why}')
         if outcomes is not None: outcomes.append((name, None, why))
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         for name in groups: missed(name, str(e))
         return []
