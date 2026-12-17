@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
@@ -3457,3 +3458,363 @@ class Builder(unittest.TestCase):
         saved = json.loads(gui.SETTINGS.read_text(encoding='utf-8'))
         self.assertFalse(saved['check_updates'])
         win.destroy()
+
+
+class PersistentToolchainAndUpdater(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def _make_sdk(self, parent, name='iPhoneOS26.1.sdk', ver='26.1'):
+        sdk = parent / name
+        sdk.mkdir(parents=True, exist_ok=True)
+        (sdk / 'SDKSettings.json').write_text(json.dumps({'Version': ver}), encoding='utf-8')
+        return sdk
+
+    def _make_release_zip(self, path, tag, extra_files=None, version_override=None, top_folder=None):
+        stem = top_folder if top_folder is not None else f'NXNative-{tag}'
+        prefix = (stem + '/') if stem else ''
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(prefix + 'Build-IPA-GUI.bat', '@echo off\n')
+            zf.writestr(prefix + 'win/gui.pyw', '# gui\n')
+            if version_override is not False:
+                zf.writestr(prefix + 'win/VERSION', (version_override if version_override is not None else tag) + '\n')
+            for rel, data in (extra_files or {}).items():
+                zf.writestr(prefix + rel, data)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_persistent_config_and_sdk_fallback(self):
+        import doctor
+        import toolchain as tc
+
+        local_app = self.root / 'localappdata'
+        fake_win = self.root / 'repo/win'
+        legacy_cfg = fake_win / 'toolchain.json'
+        legacy_sdk = self._make_sdk(fake_win / 'sdk/out', 'iPhoneOS26.0.sdk', '26.0')
+        legacy_cfg.parent.mkdir(parents=True, exist_ok=True)
+        legacy_cfg.write_text(json.dumps({'llvm': str(self.root / 'legacy_llvm'), 'zstd_dir': str(self.root / 'legacy_zstd')}), encoding='utf-8')
+
+        env = {'LOCALAPPDATA': str(local_app)}
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(tc, 'WIN', fake_win), \
+             mock.patch.object(tc, 'CONFIG', legacy_cfg):
+            os.environ.pop('NXW_IOS_SDK', None)
+            tc.clear_caches()
+            # Falls back to legacy win/toolchain.json and win/sdk/out
+            self.assertEqual(tc.setting('llvm'), str(self.root / 'legacy_llvm'))
+            self.assertEqual(tc.ios_sdk(), legacy_sdk)
+            # doctor detects the legacy SDK without manual migration
+            rows = {r['name']: r for r in doctor.checks()}
+            self.assertTrue(rows['iPhoneOS SDK 26+']['ok'])
+
+            # Persistent %LOCALAPPDATA%\NXNative\sdk takes precedence over legacy win/sdk/out
+            persistent_sdk = self._make_sdk(local_app / 'NXNative/sdk', 'iPhoneOS27.0.sdk', '27.0')
+            tc.clear_caches()
+            self.assertEqual(tc.ios_sdk(), persistent_sdk)
+
+            # Persistent %LOCALAPPDATA%\NXNative\toolchain.json overrides legacy key while keeping unoverridden legacy keys
+            saved = tc.save_user_config({'llvm': str(self.root / 'new_llvm')})
+            self.assertEqual(saved, local_app / 'NXNative/toolchain.json')
+            self.assertEqual(tc.setting('llvm'), str(self.root / 'new_llvm'))
+            self.assertEqual(tc.setting('zstd_dir'), str(self.root / 'legacy_zstd'))
+
+    def test_extract_xip_defaults_to_localappdata_and_toolchain_resolves_it(self):
+        import lzma, struct, zlib
+        sys.path.insert(0, str(WIN / 'sdk'))
+        import extract_xip
+        import toolchain as tc
+
+        def odc(name, mode, data=b'', ino=1):
+            n = name.encode() + b'\0'
+            h = (b'070707' + b'%06o' % 0 + b'%06o' % ino + b'%06o' % mode + b'%06o' % 0 * 2 +
+                 b'%06o' % 1 + b'%06o' % 0 + b'%011o' % 0 + b'%06o' % len(n) + b'%011o' % len(data))
+            return h + n + data
+
+        sdk_prefix = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
+        cpio = (odc(sdk_prefix + 'iPhoneOS.sdk', 0o040755) +
+                odc(sdk_prefix + 'iPhoneOS.sdk/SDKSettings.json', 0o100644, b'{"Version": "26.2"}', ino=2) +
+                odc('TRAILER!!!', 0))
+        c = lzma.compress(cpio, format=lzma.FORMAT_XZ)
+        body = b'pbzx' + struct.pack('>Q', 1 << 24) + struct.pack('>QQ', 1 << 24, len(c)) + c
+        toc = (f'<?xml version="1.0"?><xar><toc><file id="1"><name>Content</name><data><offset>0</offset>'
+               f'<length>{len(body)}</length><encoding style="application/octet-stream"/></data></file></toc></xar>').encode()
+        tc_z = zlib.compress(toc)
+        xip = self.root / 'Xcode_26.xip'
+        xip.write_bytes(b'xar!' + struct.pack('>HHQQI', 28, 1, len(tc_z), len(toc), 0) + tc_z + body)
+
+        local_app = self.root / 'localappdata'
+        fake_win = self.root / 'empty_repo/win'
+        with mock.patch.dict(os.environ, {'LOCALAPPDATA': str(local_app)}, clear=False), \
+             mock.patch.object(sys, 'argv', ['extract_xip.py', str(xip)]), \
+             mock.patch.object(tc, 'WIN', fake_win), \
+             mock.patch.object(tc, 'CONFIG', fake_win / 'toolchain.json'):
+            os.environ.pop('NXW_IOS_SDK', None)
+            extract_xip.main()
+            tc.clear_caches()
+            expected = local_app / 'NXNative/sdk/iPhoneOS.sdk'
+            self.assertTrue((expected / 'SDKSettings.json').is_file())
+            self.assertEqual(tc.ios_sdk(), expected)
+
+    def test_release_resolution_https_enforcement_and_git_readonly_fallback(self):
+        # 1. Packaged writable install resolves ZIP and .sha256 assets over HTTPS
+        install = self.root / 'packaged'
+        (install / 'win').mkdir(parents=True)
+        (install / 'win/VERSION').write_text('win-v2.9.0\n', encoding='ascii')
+        releases = [{
+            'tag_name': 'win-v2.10.0',
+            'assets': [
+                {'name': 'NXNative-win-v2.10.0.zip', 'size': 1234,
+                 'browser_download_url': 'https://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.10.0/NXNative-win-v2.10.0.zip'},
+                {'name': 'NXNative-win-v2.10.0.zip.sha256', 'size': 80,
+                 'browser_download_url': 'https://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.10.0/NXNative-win-v2.10.0.zip.sha256'},
+            ],
+        }]
+        with mock.patch.object(updates, 'fetch', return_value=releases):
+            info = updates.check_detailed(install)
+        self.assertTrue(info.update_available)
+        self.assertTrue(info.can_self_update)
+        self.assertTrue(info.zip_url.startswith('https://'))
+        self.assertTrue(info.sha256_url.startswith('https://'))
+
+        # 2. HTTP or untrusted host is rejected
+        self.assertFalse(updates.is_allowed_url('http://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.10.0/a.zip'))
+        self.assertFalse(updates.is_allowed_url('https://evil.example.com/a.zip'))
+        with self.assertRaises(updates.UpdateError):
+            updates.validate_https_url('http://api.github.com/repos/chillsam0/NXNative-Windows/releases')
+
+        # 3. Git checkout falls back to browser URL
+        git_install = self.root / 'git_checkout'
+        (git_install / '.git').mkdir(parents=True)
+        ok, reason = updates.can_replace_in_place(git_install)
+        self.assertFalse(ok)
+        self.assertIn('Git checkout', reason)
+        with mock.patch.object(updates, 'installed', return_value='a' * 40), \
+             mock.patch.object(updates, 'fetch', return_value={'ahead_by': 3}):
+            ginfo = updates.check_detailed(git_install)
+        self.assertTrue(ginfo.update_available)
+        self.assertFalse(ginfo.can_self_update)
+        self.assertIn('/compare/', ginfo.web_url)
+
+        # 4. Read-only folder falls back to browser URL
+        with mock.patch.object(updates, '_dir_writable', return_value=False), \
+             mock.patch.object(updates, 'fetch', return_value=releases):
+            rinfo = updates.check_detailed(install)
+        self.assertTrue(rinfo.update_available)
+        self.assertFalse(rinfo.can_self_update)
+        self.assertIn('not writable', rinfo.self_update_reason)
+
+    def test_download_and_verify_sha256_success_and_failure_cleanup(self):
+        tag = 'win-v2.10.0'
+        src_zip = self.root / f'src-NXNative-{tag}.zip'
+        good_digest = self._make_release_zip(src_zip, tag)
+        work = self.root / 'work'
+        info = updates.UpdateInfo(
+            kind='release', installed='win-v2.9.0', latest=tag, update_available=True,
+            message='update', web_url='https://github.com/chillsam0/NXNative-Windows/releases/tag/' + tag,
+            zip_url=f'https://github.com/chillsam0/NXNative-Windows/releases/download/{tag}/NXNative-{tag}.zip',
+            zip_name=f'NXNative-{tag}.zip', zip_size=src_zip.stat().st_size,
+            sha256_url=f'https://github.com/chillsam0/NXNative-Windows/releases/download/{tag}/NXNative-{tag}.zip.sha256',
+            sha256_name=f'NXNative-{tag}.zip.sha256', can_self_update=True,
+        )
+
+        # Mismatched SHA-256 deletes temporary archive and raises UpdateError
+        def fake_dl_bad(url, dest, progress=None, timeout=60, expected_size=None):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if url.endswith('.sha256'):
+                dest.write_text(f'{"0" * 64}  NXNative-{tag}.zip\n', encoding='ascii')
+            else:
+                shutil.copy2(src_zip, dest)
+                if progress: progress(src_zip.stat().st_size, src_zip.stat().st_size)
+            return dest
+
+        with mock.patch.object(updates, 'download_file', side_effect=fake_dl_bad):
+            with self.assertRaises(updates.UpdateError) as ctx:
+                updates.download_and_verify(info, work)
+        self.assertIn('checksum mismatch', str(ctx.exception).lower())
+        self.assertFalse((work / f'NXNative-{tag}.zip').exists())
+        self.assertFalse((work / f'NXNative-{tag}.zip.sha256').exists())
+
+        # Matching SHA-256 succeeds and reports progress
+        seen_progress = []
+        def fake_dl_good(url, dest, progress=None, timeout=60, expected_size=None):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if url.endswith('.sha256'):
+                dest.write_text(f'{good_digest}  NXNative-{tag}.zip\n', encoding='ascii')
+            else:
+                shutil.copy2(src_zip, dest)
+                if progress: progress(src_zip.stat().st_size, src_zip.stat().st_size)
+            return dest
+
+        with mock.patch.object(updates, 'download_file', side_effect=fake_dl_good):
+            verified = updates.download_and_verify(info, work, progress=lambda d, t: seen_progress.append((d, t)))
+        self.assertTrue(verified.is_file())
+        self.assertTrue(seen_progress)
+
+    def test_stage_archive_validation_and_zip_slip_rejection(self):
+        install = self.root / 'install'
+        install.mkdir()
+        # 1. Valid archive stages cleanly
+        good_zip = self.root / 'good.zip'
+        self._make_release_zip(good_zip, 'win-v2.10.0')
+        staged = updates.stage_archive(good_zip, 'win-v2.10.0', install_root=install)
+        self.assertEqual(staged.parent, install.parent)
+        self.assertEqual((staged / 'win/VERSION').read_text(encoding='ascii').strip(), 'win-v2.10.0')
+        shutil.rmtree(staged)
+
+        # 2. Mismatched win/VERSION is rejected and staging dir cleaned up
+        bad_ver_zip = self.root / 'badver.zip'
+        self._make_release_zip(bad_ver_zip, 'win-v2.10.0', version_override='win-v2.9.9')
+        before = set(self.root.iterdir())
+        with self.assertRaises(updates.UpdateError):
+            updates.stage_archive(bad_ver_zip, 'win-v2.10.0', install_root=install)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+        # 3. Path traversal member is rejected
+        slip_zip = self.root / 'slip.zip'
+        self._make_release_zip(slip_zip, 'win-v2.10.0', extra_files={'../../escaped.txt': 'nope'})
+        with self.assertRaises(updates.UpdateError):
+            updates.stage_archive(slip_zip, 'win-v2.10.0', install_root=install)
+
+    def test_migrate_user_files_and_apply_swap_and_rollback(self):
+        install = self.root / 'NXNative'
+        (install / 'win').mkdir(parents=True)
+        (install / 'win/VERSION').write_text('win-v2.9.0\n', encoding='ascii')
+        (install / 'Build-IPA-GUI.bat').write_text('@echo old\n', encoding='ascii')
+        legacy_sdk = self._make_sdk(install / 'win/sdk/out', 'iPhoneOS26.1.sdk', '26.1')
+        (install / 'win/toolchain.json').write_text(json.dumps({'ios_sdk': str(legacy_sdk), 'llvm': 'C:\\LLVM'}), encoding='utf-8')
+        (install / 'win/gui_settings.json').write_text(json.dumps({'keys': 'k'}), encoding='utf-8')
+
+        state = self.root / 'localappdata/NXNative'
+        updates.migrate_user_files(install, state_dir=state)
+        migrated_sdk = state / 'sdk/iPhoneOS26.1.sdk'
+        self.assertTrue((migrated_sdk / 'SDKSettings.json').is_file())
+        cfg = json.loads((state / 'toolchain.json').read_text(encoding='utf-8'))
+        self.assertEqual(cfg['ios_sdk'], str(migrated_sdk.resolve()))
+        self.assertEqual(cfg['llvm'], 'C:\\LLVM')
+        self.assertTrue((state / 'settings.json').is_file())
+
+        # Successful swap replaces install with staged release
+        new_zip = self.root / 'new.zip'
+        self._make_release_zip(new_zip, 'win-v2.10.0')
+        staged = updates.stage_archive(new_zip, 'win-v2.10.0', install_root=install)
+        updates.apply_swap(target=install, staged=staged, relaunch=False, retry_timeout=0.05)
+        self.assertEqual((install / 'win/VERSION').read_text(encoding='ascii').strip(), 'win-v2.10.0')
+        self.assertFalse(staged.exists())
+
+        # Rollback on failure when moving staged -> target (e.g. locked file) restores backup and logs error
+        staged2 = updates.stage_archive(new_zip, 'win-v2.10.0', install_root=install)
+        (install / 'win/VERSION').write_text('win-v2.10.0\n', encoding='ascii')
+        (staged2 / 'win/VERSION').write_text('win-v2.11.0\n', encoding='ascii')
+        err_log = self.root / 'swap-error.log'
+        real_rename = os.rename
+        calls = [0]
+        def flaky_rename(src, dst):
+            calls[0] += 1
+            if calls[0] == 2:  # fail moving staged -> target
+                raise PermissionError('file is locked')
+            return real_rename(src, dst)
+        with mock.patch.object(os, 'rename', side_effect=flaky_rename):
+            with self.assertRaises(updates.UpdateError) as ctx:
+                updates.apply_swap(target=install, staged=staged2, relaunch=False, retry_timeout=0.0, error_log=err_log)
+        self.assertIn('restored', str(ctx.exception))
+        self.assertEqual((install / 'win/VERSION').read_text(encoding='ascii').strip(), 'win-v2.10.0')
+        self.assertTrue(err_log.is_file())
+        self.assertIn('file is locked', err_log.read_text(encoding='utf-8'))
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_toolchain_path_picker_and_update_guards(self):
+        import doctor
+        import toolchain as tc
+
+        spec = importlib.util.spec_from_loader('gui_upd_test', SourceFileLoader('gui_upd_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        gui.STATE, gui.SETTINGS = self.root / 'state', self.root / 'state/settings.json'
+        library.save(gui.SETTINGS, {'check_updates': False})
+        gui.App._doctor = lambda app: None
+        gui.enable_file_drop = lambda *a: None
+        app = gui.App()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.withdraw()
+
+        # 1. Toolchain dialog saves ios_sdk to %LOCALAPPDATA%\NXNative\toolchain.json and doctor detects it
+        local_app = self.root / 'localappdata'
+        custom_sdk = self._make_sdk(self.root / 'custom_sdks', 'iPhoneOS26.4.sdk', '26.4')
+        with mock.patch.dict(os.environ, {'LOCALAPPDATA': str(local_app)}, clear=False):
+            os.environ.pop('NXW_IOS_SDK', None)
+            tc.clear_caches()
+            app._open_doctor()
+            app._doctor_path_vars['ios_sdk'].set(str(custom_sdk))
+            app._doctor_save_paths()
+            app.update()
+            self.assertEqual(tc.ios_sdk(), custom_sdk)
+            rows = {r['name']: r for r in doctor.checks()}
+            self.assertTrue(rows['iPhoneOS SDK 26+']['ok'])
+            self.assertIn(str(custom_sdk), rows['iPhoneOS SDK 26+']['detail'])
+            if app._doctor_win and app._doctor_win.winfo_exists():
+                app._doctor_win.destroy()
+
+        # 2. Update blocks when a build/queue/maintenance task is active
+        self_upd_info = updates.UpdateInfo(
+            kind='release', installed='win-v2.9.0', latest='win-v2.10.0', update_available=True,
+            message='win-v2.10.0 is available. You have win-v2.9.0.',
+            web_url='https://github.com/chillsam0/NXNative-Windows/releases/tag/win-v2.10.0',
+            zip_url='https://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.10.0/NXNative-win-v2.10.0.zip',
+            zip_name='NXNative-win-v2.10.0.zip',
+            sha256_url='https://github.com/chillsam0/NXNative-Windows/releases/download/win-v2.10.0/NXNative-win-v2.10.0.zip.sha256',
+            sha256_name='NXNative-win-v2.10.0.zip.sha256',
+            can_self_update=True,
+        )
+        app.maintenance = True
+        with mock.patch.object(gui.messagebox, 'showinfo') as showinfo, \
+             mock.patch.object(gui.messagebox, 'askyesno') as askyesno:
+            app._update_result(False, self_upd_info)
+            showinfo.assert_called_once()
+            self.assertIn('Wait until', showinfo.call_args[0][1])
+            askyesno.assert_not_called()
+        app.maintenance = False
+
+        # 3. Git checkout falls back to opening the browser URL
+        git_info = updates.UpdateInfo(
+            kind='git', installed='a' * 40, latest='main', update_available=True,
+            message='The fork has 2 new commit(s).',
+            web_url='https://github.com/chillsam0/NXNative-Windows/compare/' + 'a' * 40 + '...main',
+            can_self_update=False,
+            self_update_reason='This installation is a Git checkout.',
+        )
+        with mock.patch.object(gui.messagebox, 'askyesno', return_value=True) as askyesno, \
+             mock.patch('webbrowser.open') as wb_open:
+            app._update_result(False, git_info)
+            self.assertIn('Git checkout', askyesno.call_args[0][1])
+            wb_open.assert_called_once_with(git_info.web_url)
+
+    def test_launch_swap_helper_subprocess_replaces_install_and_cleans_up(self):
+        install = self.root / 'NXNative-app'
+        (install / 'win').mkdir(parents=True)
+        (install / 'win/VERSION').write_text('win-v2.9.0\n', encoding='ascii')
+        (install / 'Build-IPA-GUI.bat').write_text('@echo old\n', encoding='ascii')
+
+        work = self.root / 'dl-work'
+        work.mkdir()
+        zip_path = work / 'NXNative-win-v2.10.0.zip'
+        self._make_release_zip(zip_path, 'win-v2.10.0')
+        staged = updates.stage_archive(zip_path, 'win-v2.10.0', install_root=install)
+
+        proc = updates.launch_swap_helper(
+            target=install,
+            staged=staged,
+            pid=0,
+            relaunch=False,
+            cleanup_paths=[work],
+        )
+        self.assertEqual(proc.wait(timeout=15), 0)
+        self.assertEqual((install / 'win/VERSION').read_text(encoding='ascii').strip(), 'win-v2.10.0')
+        self.assertFalse(staged.exists())
+        self.assertFalse(work.exists())
+        self.assertEqual(list(self.root.glob('.nxnative-swap-*.py')), [])
+
+
+

@@ -948,10 +948,10 @@ class App(tk.Tk):
         self._scanning = False
         self._scan_status = ''
         self._scan_folders_open = False
-        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cleaning = self.cancelled = self.stop_queue_on_cancel = self.maint_cancelled = False
+        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cleaning = self.cancelled = self.stop_queue_on_cancel = self.maint_cancelled = self.updating = False
         self.maint_proc = None
         self.maint_kind = ''
-        self.current = self.browser = self._loaded_id = None
+        self.current = self.browser = self._loaded_id = self._last_update = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
         self.keys = self.s.get('keys', '') if Path(self.s.get('keys', '') or '.').is_file() else ''
@@ -1560,7 +1560,7 @@ class App(tk.Tk):
             self.after_idle(self._fit_all)
 
     def _is_busy(self):
-        return bool(self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning)
+        return bool(self.proc or self.staging or self.maintenance or self.running_queue or self.cleaning or self.updating)
 
     def _sync_controls(self, keep_done=False):
         busy = self._is_busy()
@@ -3159,7 +3159,7 @@ class App(tk.Tk):
     def _updates(self, automatic=False):
         if not automatic:
             self._open_updates()
-        if self.checking:
+        if self.checking or self.updating:
             self._render_updates_dialog()
             return self._updates_win if not automatic else None
         self.checking = True
@@ -3208,6 +3208,7 @@ class App(tk.Tk):
         actions = tk.Frame(win, bg=BG); actions.pack(fill='x', padx=18, pady=(0, 12))
         check_btn = Ghost(actions, 'Check now', lambda: self._updates(False), bg=BG, height=32)
         check_btn.pack(side='left')
+        install_btn = Ghost(actions, 'Install update', self._prompt_self_update, bg=BG, height=32)
         open_btn = Ghost(actions, 'Open releases', self._open_update_url, bg=BG, height=32)
         Ghost(actions, 'Close', win.destroy, bg=BG, height=32).pack(side='right')
 
@@ -3223,7 +3224,7 @@ class App(tk.Tk):
         win.bind('<Escape>', lambda e: win.destroy())
         self._updates_ui = dict(
             card=card, status=status_lbl, build=build_lbl, message=msg_lbl,
-            check_btn=check_btn, open_btn=open_btn, auto_var=automatic, auto_chk=chk,
+            check_btn=check_btn, install_btn=install_btn, open_btn=open_btn, auto_var=automatic, auto_chk=chk,
         )
         self._render_updates_dialog()
         return win
@@ -3255,7 +3256,15 @@ class App(tk.Tk):
         else:
             msg_text, msg_color = 'Click Check now to check the Windows fork for updates.', MUTED
         ui['message'].configure(text=msg_text, fg=msg_color)
-        ui['check_btn'].set_enabled(not self.checking)
+        ui['check_btn'].set_enabled(not self.checking and not self.updating)
+        info = self._last_update or (getattr(res, 'info', None) if res else None)
+        can_install = bool(info and info.update_available and info.can_self_update and not self.checking)
+        if can_install:
+            if not ui['install_btn'].winfo_manager():
+                ui['install_btn'].pack(side='left', padx=(10, 0))
+            ui['install_btn'].set_enabled(not self._is_busy())
+        elif ui['install_btn'].winfo_manager():
+            ui['install_btn'].pack_forget()
         url = res.url if res else ''
         if url:
             if not ui['open_btn'].winfo_manager():
@@ -3271,9 +3280,65 @@ class App(tk.Tk):
         if url:
             self._open_url(url)
 
+    def _prompt_self_update(self):
+        info = self._last_update or (getattr(self.update_result, 'info', None) if self.update_result else None)
+        if not info or not info.can_self_update:
+            return
+        if self._is_busy():
+            messagebox.showinfo('Busy', 'Wait until the current build, queue, or setup task finishes before installing an update.')
+            return
+        prompt = (
+            f'{info.message}\n\n'
+            'Download, verify SHA-256, replace this packaged install after exit, and relaunch NXNative Windows?\n\n'
+            'Your SDK and settings in %LOCALAPPDATA%\\NXNative will be preserved.'
+        )
+        if messagebox.askyesno('Install Windows update', prompt):
+            self._start_self_update(info)
+
     def _update_result(self, automatic, result):
+        import updates
         self.checking = False
+        if isinstance(result, updates.UpdateInfo):
+            info = result
+            self._last_update = info
+            st = 'available' if info.update_available else ('error' if info.kind == 'error' else ('unknown' if info.kind == 'unknown' else 'current'))
+            self.update_result = updates.UpdateResult(st, info.message, info.web_url, updates.describe_local(info.installed), info=info)
+            if info.update_available:
+                self.update_link.configure(text='Update available')
+                self.update_link.set_color(PINK_HI)
+            else:
+                self.update_link.configure(text='Updates')
+                self.update_link.set_color(MUTED)
+            self._render_updates_dialog()
+            if automatic:
+                return
+            has_action = bool(info.update_available or (info.kind == 'unknown' and info.web_url))
+            if not info.update_available:
+                if has_action and info.web_url and messagebox.askyesno('Windows updates', info.message + '\n\nOpen the fork in your browser?'):
+                    self._open_url(info.web_url)
+                else:
+                    messagebox.showinfo('Windows updates', info.message)
+                return
+            if info.can_self_update:
+                if self._is_busy():
+                    messagebox.showinfo('Busy', 'Wait until the current build, queue, or setup task finishes before installing an update.')
+                    return
+                prompt = (
+                    f'{info.message}\n\n'
+                    'Download, verify SHA-256, replace this packaged install after exit, and relaunch NXNative Windows?\n\n'
+                    'Your SDK and settings in %LOCALAPPDATA%\\NXNative will be preserved.'
+                )
+                if messagebox.askyesno('Install Windows update', prompt):
+                    self._start_self_update(info)
+                return
+            reason = f'\n\n{info.self_update_reason}' if info.self_update_reason else ''
+            if info.web_url and messagebox.askyesno('Windows updates', info.message + reason + '\n\nOpen the fork in your browser?'):
+                self._open_url(info.web_url)
+            elif not info.web_url:
+                messagebox.showinfo('Windows updates', info.message + reason)
+            return
         self.update_result = result
+        self._last_update = getattr(result, 'info', None)
         if result.status == 'available':
             self.update_link.configure(text='Update available')
             self.update_link.set_color(PINK_HI)
@@ -3281,6 +3346,77 @@ class App(tk.Tk):
             self.update_link.configure(text='Updates')
             self.update_link.set_color(MUTED)
         self._render_updates_dialog()
+
+    def _start_self_update(self, info):
+        if self._is_busy():
+            messagebox.showinfo('Busy', 'Wait until the current build, queue, or setup task finishes before installing an update.')
+            return
+        self.updating = True
+        self._sync_controls()
+        self._pill(f'Updating to {info.latest}…', MUTED)
+        if not self.details: self._toggle_details()
+        self._write(f'\nStarting verified update to {info.latest}…\n', 'pink')
+        self.after_idle(lambda: self._canvas.yview_moveto(1))
+
+        def worker():
+            import tempfile, updates
+            work_dir = Path(tempfile.mkdtemp(prefix='.nxnative-dl-', dir=REPO.parent))
+            staged_dir = None
+            try:
+                last_pct = [-1]
+                def on_progress(done, total):
+                    if total and total > 0:
+                        pct = int(done * 100 / total)
+                        if pct != last_pct[0] and (pct == 100 or pct - last_pct[0] >= 5):
+                            last_pct[0] = pct
+                            self.q.put(('update_progress', f'Downloading {info.zip_name} ({pct}%)…'))
+                self.q.put(('update_progress', f'Downloading {info.zip_name} and SHA-256 checksum…'))
+                zip_path = updates.download_and_verify(info, work_dir, progress=on_progress)
+                self.q.put(('line', f'SHA-256 verified for {zip_path.name}.'))
+                self.q.put(('update_progress', f'Staging {info.latest}…'))
+                staged_dir = updates.stage_archive(zip_path, info.latest, install_root=REPO)
+                self.q.put(('update_progress', 'Preserving user toolchain and SDK settings…'))
+                migrated = updates.migrate_user_files(REPO)
+                if migrated:
+                    self.q.put(('line', f'Migrated {len(migrated)} user item(s) to persistent %LOCALAPPDATA%\\NXNative.'))
+                self.q.put(('update_staged', (info, staged_dir, work_dir)))
+            except Exception as exc:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                if staged_dir is not None:
+                    shutil.rmtree(staged_dir, ignore_errors=True)
+                self.q.put(('update_error', str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_self_update(self, info, staged_dir, work_dir):
+        import updates
+        error_log = STATE / 'update-error.log'
+        try:
+            updates.launch_swap_helper(
+                target=REPO,
+                staged=staged_dir,
+                pid=os.getpid(),
+                relaunch=True,
+                cleanup_paths=[work_dir],
+                python_exe=console_python(),
+                error_log=error_log,
+            )
+        except Exception as exc:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            shutil.rmtree(staged_dir, ignore_errors=True)
+            self._update_error(f'Could not launch the update swap helper: {exc}')
+            return
+        self._write(f'Update {info.latest} staged. Closing to apply update and relaunch…\n', 'ok')
+        self._save_prefs()
+        self.updating = False
+        self.destroy()
+
+    def _update_error(self, msg):
+        self.updating = False
+        self._sync_controls()
+        self._write(f'[RED] Update failed: {msg}\n', 'red')
+        self._recheck_doctor()
+        messagebox.showerror('Update failed', msg)
 
     def _open_url(self, url):
         webbrowser.open(url)
@@ -3410,6 +3546,7 @@ class App(tk.Tk):
             if self._doctor_canvas and self._doctor_canvas.winfo_exists():
                 self._doctor_win.set_initial_focus(self._doctor_canvas)
             return self._doctor_win
+        import toolchain as tc
         def _clear_doctor():
             self._doctor_win = None
             self._doctor_box = None
@@ -3417,7 +3554,7 @@ class App(tk.Tk):
             self._doctor_list = None
             self._doctor_summary = None
         win = AccessibleDialog(
-            self, title='NXNative Toolchain Check', geometry='840x560', minsize=(700, 400), bg=BG,
+            self, title='NXNative Toolchain Check', geometry='840x680', minsize=(720, 520), bg=BG,
             on_close=_clear_doctor,
         )
         self._doctor_win = win
@@ -3437,6 +3574,72 @@ class App(tk.Tk):
         self._doctor_xip_btn = Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG)
         self._doctor_xip_btn.pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG).pack(side='left')
+
+        # Persistent tool path overrides (saved to %LOCALAPPDATA%\NXNative\toolchain.json)
+        paths_card = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        paths_card.pack(fill='x', padx=18, pady=(0, 12))
+        paths_hdr = tk.Frame(paths_card, bg=CARD); paths_hdr.pack(fill='x', padx=14, pady=(10, 6))
+        tk.Label(paths_hdr, text='Tool paths', bg=CARD, fg=TEXT, font=(FONT, 10, 'bold')).pack(side='left')
+        cfg_path = tc.user_config_path()
+        tk.Label(paths_hdr, text=f'Saved to {cfg_path}', bg=CARD, fg=MUTED, font=(FONT, 8)).pack(side='right')
+
+        try:
+            current_cfg = tc._cfg()
+        except tc.ToolchainConfigError:
+            current_cfg = {}
+        path_specs = (
+            ('ios_sdk', 'iPhoneOS SDK', 'Choose iPhoneOS*.sdk folder'),
+            ('metal_tools', 'Metal Developer Tools', 'Choose Metal Developer Tools folder'),
+            ('llvm', 'LLVM folder', 'Choose LLVM install folder'),
+            ('spirv_cross_dir', 'SPIRV-Cross folder', 'Choose folder containing spirv-cross'),
+            ('zstd_dir', 'Zstandard folder', 'Choose folder containing zstd'),
+        )
+        path_vars = {}
+        self._doctor_path_vars = path_vars
+        for key, label, dialog_title in path_specs:
+            row = tk.Frame(paths_card, bg=CARD); row.pack(fill='x', padx=14, pady=3)
+            tk.Label(row, text=label, width=20, anchor='w', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+            var = tk.StringVar(win, value=str(current_cfg.get(key) or ''))
+            path_vars[key] = var
+            ent = tk.Entry(row, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
+                           font=(MONO, 9), **focus_style(BORDER))
+            ent.pack(side='left', fill='x', expand=True, padx=(4, 8), ipady=3)
+            def _browse(v=var, title=dialog_title):
+                initial = v.get().strip() or str(tc.default_sdk_dir())
+                if not Path(initial).exists():
+                    initial = str(Path.home())
+                picked = filedialog.askdirectory(title=title, initialdir=initial, parent=win)
+                if picked:
+                    v.set(picked)
+            Ghost(row, 'Browse…', _browse, bg=CARD, height=26).pack(side='left', padx=(0, 4))
+            Ghost(row, 'Clear', lambda v=var: v.set(''), bg=CARD, height=26).pack(side='left')
+
+        paths_foot = tk.Frame(paths_card, bg=CARD); paths_foot.pack(fill='x', padx=14, pady=(6, 10))
+        paths_status = tk.Label(paths_foot, text='Leave blank to auto-detect from %LOCALAPPDATA%\\NXNative\\sdk and standard install locations.',
+                                bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w')
+        paths_status.pack(side='left', fill='x', expand=True)
+        def _save_paths():
+            try:
+                data = tc.load_user_config()
+            except tc.ToolchainConfigError:
+                data = {}
+            for key, var in path_vars.items():
+                val = var.get().strip()
+                if val:
+                    data[key] = val
+                else:
+                    data.pop(key, None)
+            try:
+                saved = tc.save_user_config(data)
+            except OSError as exc:
+                messagebox.showerror('Save paths', str(exc), parent=win)
+                return
+            paths_status.configure(text=f'Saved to {saved}', fg=OK)
+            self._recheck_doctor()
+        self._doctor_save_paths = _save_paths
+        tk.Button(paths_foot, text='Save paths', command=_save_paths, bg=PINK_LO, activebackground=PINK_ACT,
+                  activeforeground=TEXT, fg=TEXT, font=(FONT, 9, 'bold'), relief='flat', borderwidth=0,
+                  padx=14, pady=4, cursor='hand2', **focus_style(CARD)).pack(side='right')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 12))
         canvas = tk.Canvas(box_f, bg=BG, highlightthickness=0, bd=0, takefocus=1)
@@ -3663,7 +3866,7 @@ class App(tk.Tk):
         save_settings(self.s)
 
     def _start(self, queued=False):
-        if self.maintenance or self.proc or self.staging or self.cleaning or (self.running_queue and not queued): return
+        if self.maintenance or self.updating or self.proc or self.staging or self.cleaning or (self.running_queue and not queued): return
         missing = self._missing_required_tools()
         if missing:
             n = len(missing)
@@ -3952,6 +4155,11 @@ class App(tk.Tk):
                 elif kind == 'updates': self._update_result(*v)
                 elif kind == 'scan': self._scan_done(*v)
                 elif kind == 'folder_pick': self._handle_folder_pick(*v)
+                elif kind == 'update_progress':
+                    self._pill(v, MUTED)
+                    self._write(v + '\n', 'dim')
+                elif kind == 'update_staged': self._finish_self_update(*v)
+                elif kind == 'update_error': self._update_error(v)
                 elif kind == 'maintenance':
                     self.maintenance = False
                     self.maint_proc = None
@@ -3977,9 +4185,7 @@ class App(tk.Tk):
                         self.status.configure(text=f'Setup needs attention (exit {v}).', fg=BAD)
                     import importlib, toolchain
                     importlib.invalidate_caches()
-                    toolchain._TOOL_CACHE.clear()
-                    toolchain._SDK_CACHE.clear()
-                    toolchain._VULKAN_CACHE = None
+                    toolchain.clear_caches()
                     self._sync_controls()
                     self._recheck_doctor()
             else:
@@ -4349,6 +4555,8 @@ class App(tk.Tk):
             self.log.configure(state='disabled')
 
     def _close(self):
+        if self.updating:
+            messagebox.showinfo('Update in progress', 'Let the update finish before closing the builder.'); return
         if self.cleaning:
             messagebox.showinfo('Task running', 'Let the current task finish before closing the builder.'); return
         if self.maintenance:

@@ -104,9 +104,9 @@ def checks():
     version = re.search(r'clang version (\d+)', txt_cl)
     add('LLVM clang (20+)', clang and rc_cl == 0 and version and int(version[1]) >= 20,
         (txt_cl.splitlines() or [''])[0],
-        'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json',
+        'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in the Toolchain dialog / %LOCALAPPDATA%\\NXNative\\toolchain.json',
         label='LLVM Clang 20+',
-        gui_how='Click "Install missing" to install LLVM, or configure a custom LLVM path in win/toolchain.json.',
+        gui_how='Click "Install missing" to install LLVM, or set the LLVM folder in the Tool paths panel above.',
         action_kind='setup', url='https://github.com/llvm/llvm-project/releases')
     lld = tc.llvm_tool('ld64.lld')
     add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''),
@@ -119,10 +119,10 @@ def checks():
     ver, build = tc.sdk_settings(sdk) if sdk else ('', '')
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26,
         f'{sdk} {ver} {build}' if sdk else 'not found',
-        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from https://developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"',
+        'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from https://developer.apple.com/download, extracts to %LOCALAPPDATA%\\NXNative\\sdk on Windows), or browse for iPhoneOS.sdk in the Toolchain dialog',
         manual=True,
         label='iPhoneOS SDK 26+ (from Xcode)',
-        gui_how='Download Xcode 26 or 27 (.xip) from https://developer.apple.com/download/all/ and click "Extract Xcode.xip…".',
+        gui_how='Download Xcode 26 or 27 (.xip) from https://developer.apple.com/download/all/ and click "Extract Xcode.xip…", or browse for iPhoneOS.sdk in the Tool paths panel above.',
         action_kind='extract_xip', url='https://developer.apple.com/download/all/')
 
     ios_ok = bool(m_ios and ml_ios and rc_ios == 0)

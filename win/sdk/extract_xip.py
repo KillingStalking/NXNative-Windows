@@ -3,7 +3,7 @@
 # A .xip is a xar archive whose "Content" file is a pbzx stream (a series of xz-compressed chunks) of a cpio archive of Xcode.app. This streams it once, decompressing the
 # chunks in parallel, and writes only the entries under Platforms/iPhoneOS.platform/Developer/SDKs/ (about 2 GB of the 40 GB app); everything else is skipped while reading.
 # Symlinks inside the SDK are written as copies of their targets (Windows symlinks need extra rights); the SDK-name alias (iPhoneOS<ver>.sdk → iPhoneOS.sdk) is skipped.
-# Usage: extract_xip.py <Xcode.xip> [output folder (default win/sdk/out)]
+# Usage: extract_xip.py <Xcode.xip> [output folder (default %LOCALAPPDATA%\NXNative\sdk on Windows, else win/sdk/out)]
 # Get Xcode from https://developer.apple.com/download/all/ (a free Apple ID); the Xcode and Apple SDKs Agreement applies to what you extract.
 import argparse, concurrent.futures as cf, json, lzma, os, shutil, struct, sys, time, zlib
 import xml.etree.ElementTree as ET
@@ -191,14 +191,22 @@ def _emit(ev):
     print(json.dumps(ev), flush=True)
 
 
+def default_out_dir():
+    """Return persistent %LOCALAPPDATA%\\NXNative\\sdk when LOCALAPPDATA is set, else win/sdk/out."""
+    base = os.environ.get('LOCALAPPDATA')
+    if base:
+        return Path(base) / 'NXNative' / 'sdk'
+    return Path(__file__).resolve().parent / 'out'
+
+
 def main():
     parser = argparse.ArgumentParser(description='Extract iPhoneOS.sdk from Xcode_*.xip')
     parser.add_argument('xip', help='Path to Xcode_*.xip')
-    parser.add_argument('out', nargs='?', default=None, help='Output folder (default: win/sdk/out)')
+    parser.add_argument('out', nargs='?', default=None, help='Output folder (default: %LOCALAPPDATA%\\NXNative\\sdk or win/sdk/out)')
     parser.add_argument('--progress', choices=('plain', 'json'), default='plain', help='Progress output format')
     args = parser.parse_args()
     xip = Path(args.xip)
-    out = Path(args.out) if args.out else Path(__file__).resolve().parent / 'out'
+    out = Path(args.out) if args.out else default_out_dir()
     json_mode = args.progress == 'json'
     out.mkdir(parents=True, exist_ok=True)
     out_root = out.resolve()
@@ -298,7 +306,7 @@ def main():
     if json_mode: _emit({'ev': 'say', 'msg': done_msg})
     else: print(done_msg)
     if sdks:
-        set_msg = f'set it with: NXW_IOS_SDK={sdks[-1]}  (or "ios_sdk" in win/toolchain.json)'
+        set_msg = f'detected automatically from {out} (or set NXW_IOS_SDK={sdks[-1]} / "ios_sdk" in toolchain.json)'
         if json_mode: _emit({'ev': 'say', 'msg': set_msg})
         else: print(set_msg)
 
