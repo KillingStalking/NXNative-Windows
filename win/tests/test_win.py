@@ -480,6 +480,76 @@ class BuildAppUpstreamMirrors(unittest.TestCase):
             self.assertFalse((td / 'shader_map.tsv').exists())
             self.assertIn(root / 'p1', seen['py_args'])
 
+    def test_copy_program_tables_copies_optional_exefs_tsv(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            gd = root / 'profile'; gd.mkdir()
+            patched = root / 'patched'; patched.mkdir()
+            for name in ('main.fixups.tsv', 'main.gates.tsv', 'main.cuts.tsv', 'main.obs.tsv', 'main.exefs.tsv', 'subsdk0.exefs.tsv'):
+                (patched / name).write_text(f'# {name}\n', encoding='utf-8')
+            vnacp = root / 'control.nacp'; vnacp.write_bytes(b'nacp')
+            td = root / 'out'
+            prof = type('Prof', (), {'dir': gd})()
+            with mock.patch.object(build_app, 'py', return_value='ok'):
+                build_app.copy_program_tables('0100', prof, patched, vnacp, 'none', td, {})
+            self.assertEqual((td / 'main.exefs.tsv').read_text(encoding='utf-8'), '# main.exefs.tsv\n')
+            self.assertEqual((td / 'subsdk0.exefs.tsv').read_text(encoding='utf-8'), '# subsdk0.exefs.tsv\n')
+
+    def _run_check_program(self, root, modules_spec, prof_arch=''):
+        gd = root / 'profile'; gd.mkdir(exist_ok=True)
+        (gd / 'game.tsv').write_text('title_id\t0100\n', encoding='utf-8')
+        patched = root / 'patched'; patched.mkdir(exist_ok=True)
+        romfs = root / 'romfs'; romfs.mkdir(exist_ok=True)
+        (romfs / 'marker.bin').write_bytes(b'ok')
+        msl = root / 'msl'; msl.mkdir(exist_ok=True)
+        for name, fixups_bytes, extra_exts in modules_spec:
+            if fixups_bytes is not None:
+                (patched / f'{name}.fixups.tsv').write_bytes(fixups_bytes)
+            for ext in extra_exts:
+                (patched / f'{name}.{ext}').write_bytes(b'x')
+        prof = type('Prof', (), {
+            'dir': gd,
+            'get': lambda self, k, default='': {'romfs_marker': 'marker.bin', 'arch': prof_arch}.get(k, default),
+        })()
+        gm = type('GM', (), {'load': lambda self, gid: prof})()
+        mod_names = ' '.join(name for name, _, _ in modules_spec)
+        with mock.patch.object(build_app, 'py', return_value=mod_names):
+            return build_app.check_program(gm, 'v1', '0100', patched, romfs, msl, 'none')
+
+    def test_check_program_uses_per_module_arm32_headers_and_64bit_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # Mixed modules: space/tab # ARCH 32, hex # ARCH 0x32 with non-UTF-8 comment, and 64-bit fallback (even with prof arch='32')
+            _, mods, gfx, _ = self._run_check_program(
+                root,
+                [
+                    ('main', b'# ARCH 32\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('subsdk0', b'# ARCH\t32 # comment\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('subsdk1', b'# note \xff\xfe\n# ARCH 0x32\n', ('bin', 'tr.bin', 'tr.idx')),
+                    ('sdk', b'# ARCH 64\n', ('patched.bin',)),
+                    ('rtld', b'# ARCH 320\n', ('patched.bin',)),
+                ],
+                prof_arch='32',
+            )
+            self.assertEqual(mods, ['main', 'subsdk0', 'subsdk1', 'sdk', 'rtld'])
+            self.assertEqual(gfx, 'none')
+
+    def test_check_program_fails_on_missing_module_files(self):
+        cases = [
+            # Missing <module>.fixups.tsv
+            [('main', b'# TEXT_END 4000\n', ('patched.bin',)), ('sdk', None, ('patched.bin',))],
+            # Missing ARM32 tr.idx when # ARCH 32 is present
+            [('main', b'# ARCH 32\n', ('bin', 'tr.bin'))],
+            # Missing ARM32 bin when # ARCH 0x32 is present
+            [('main', b'# ARCH\t0x32\n', ('tr.bin', 'tr.idx'))],
+            # Missing 64-bit patched.bin when no ARM32 header is present
+            [('main', b'# TEXT_END 4000\n', ())],
+        ]
+        for idx, spec in enumerate(cases):
+            with self.subTest(case=idx), tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(SystemExit):
+                    self._run_check_program(Path(d), spec)
+
     def test_region_skip_accepts_mac_only_kwarg(self):
         import ast
         src = (WIN / 'build_ipa_windows.py').read_text(encoding='utf-8')
