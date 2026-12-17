@@ -167,7 +167,12 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
 
     def check_prereqs(env, xlate, mac=False):
         if mac: raise BuildError('the Mac platforms need a Mac')
-        bad = [r for r in doctor.checks() if r['required'] and not r['ok']]
+        import toolchain as tc
+        try:
+            rows = doctor.checks()
+        except tc.ToolchainConfigError as e:
+            raise BuildError(str(e)) from e
+        bad = [r for r in rows if r['required'] and not r['ok']]
         if bad: raise BuildError('missing on this PC: ' + '; '.join(f'{r["name"]} ({r["how"]})' for r in bad) + ' (python win/doctor.py lists them)')
     up.check_prereqs = check_prereqs
 
@@ -392,52 +397,56 @@ def main():
     sys.path.insert(0, str(WIN))
     import toolchain as tc
 
-    # Put LLVM, VulkanSDK (spirv-cross, glslang), zstd, dotnet and Python Scripts (nsz) on PATH
-    extra = [str(p) for p in (tc.llvm_bin(),) if p]
-    for tname in ('spirv-cross', 'zstd', 'glslang', 'glslangValidator'):
-        tp = tc.tool_on_path(tname)
-        if tp and str(tp.parent) not in extra: extra.append(str(tp.parent))
-    if tc.WINDOWS:
-        zig = WIN / 'build/tools/zig/ziglang'
-        if (zig / 'zig.exe').is_file(): extra.append(str(zig))
-        py_scripts = Path(sys.executable).parent / 'Scripts'
-        user_scripts = Path(os.environ.get('APPDATA', '')) / f'Python/Python{sys.version_info.major}{sys.version_info.minor}/Scripts'
-        for sd in (py_scripts, user_scripts, Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet'):
-            if sd.is_dir() and str(sd) not in extra: extra.append(str(sd))
-    os.environ['PATH'] = os.pathsep.join(extra + [os.environ.get('PATH', '')])
+    try:
+        # Put LLVM, VulkanSDK (spirv-cross, glslang), zstd, dotnet and Python Scripts (nsz) on PATH
+        extra = [str(p) for p in (tc.llvm_bin(),) if p]
+        for tname in ('spirv-cross', 'zstd', 'glslang', 'glslangValidator'):
+            tp = tc.tool_on_path(tname)
+            if tp and str(tp.parent) not in extra: extra.append(str(tp.parent))
+        if tc.WINDOWS:
+            zig = WIN / 'build/tools/zig/ziglang'
+            if (zig / 'zig.exe').is_file(): extra.append(str(zig))
+            py_scripts = Path(sys.executable).parent / 'Scripts'
+            user_scripts = Path(os.environ.get('APPDATA', '')) / f'Python/Python{sys.version_info.major}{sys.version_info.minor}/Scripts'
+            for sd in (py_scripts, user_scripts, Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet'):
+                if sd.is_dir() and str(sd) not in extra: extra.append(str(sd))
+        os.environ['PATH'] = os.pathsep.join(extra + [os.environ.get('PATH', '')])
 
-    sc = tc.tool_on_path('spirv-cross')
-    if sc: os.environ.setdefault('SPIRV_CROSS', str(sc))
+        sc = tc.tool_on_path('spirv-cross')
+        if sc: os.environ.setdefault('SPIRV_CROSS', str(sc))
 
-    # Ensure native Windows dmsh_xlate.exe and nx_extract.exe match in-repo sources
-    sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
-    import dmsh_chain
-    xl_sha = dmsh_chain.xlate_source_sha()
-    xl_exe = _ensure_dotnet_tool('dmsh_xlate', xl_sha)
-    os.environ['XLATE'] = str(xl_exe)
+        # Ensure native Windows dmsh_xlate.exe and nx_extract.exe match in-repo sources
+        sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
+        import dmsh_chain
+        xl_sha = dmsh_chain.xlate_source_sha()
+        xl_exe = _ensure_dotnet_tool('dmsh_xlate', xl_sha)
+        os.environ['XLATE'] = str(xl_exe)
 
-    spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
-    up = importlib.util.module_from_spec(spec)
-    sys.modules['build_ipa_from_nsp'] = up
-    spec.loader.exec_module(up)
+        spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        up = importlib.util.module_from_spec(spec)
+        sys.modules['build_ipa_from_nsp'] = up
+        spec.loader.exec_module(up)
 
-    nx_sha = up.nx_extract_source_sha(REPO)
-    nx_exe = _ensure_dotnet_tool('nx_extract', nx_sha)
-    if rest == ['--prepare-tools']:
-        for exe, sha in ((xl_exe, xl_sha), (nx_exe, nx_sha)):
-            if dotnet_tools.cached_tool_sha(exe) != sha: sys.exit(f'[RED] native source hash mismatch for {exe.name}')
-            print(f'{exe.name} verified')
-        return 0
-    mods_dir = _discover_mods_dir(rest)
-    if mods_dir:
-        import mods as mods_mod
-        pfs, rds, mnames = mods_mod.summarize(mods_dir)
-        if pfs or rds:
-            up.say(f'mods: found {", ".join(mnames)} ({len(pfs)} code patch file(s), {len(rds)} RomFS folder(s)) in {mods_dir}')
-    install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir)
+        nx_sha = up.nx_extract_source_sha(REPO)
+        nx_exe = _ensure_dotnet_tool('nx_extract', nx_sha)
+        if rest == ['--prepare-tools']:
+            for exe, sha in ((xl_exe, xl_sha), (nx_exe, nx_sha)):
+                if dotnet_tools.cached_tool_sha(exe) != sha: sys.exit(f'[RED] native source hash mismatch for {exe.name}')
+                print(f'{exe.name} verified')
+            return 0
+        mods_dir = _discover_mods_dir(rest)
+        if mods_dir:
+            import mods as mods_mod
+            pfs, rds, mnames = mods_mod.summarize(mods_dir)
+            if pfs or rds:
+                up.say(f'mods: found {", ".join(mnames)} ({len(pfs)} code patch file(s), {len(rds)} RomFS folder(s)) in {mods_dir}')
+        install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir)
 
-    sys.argv[0] = str(REPO / 'scripts/build_ipa_from_nsp.py')
-    return up.cli(sys.argv[1:])
+        sys.argv[0] = str(REPO / 'scripts/build_ipa_from_nsp.py')
+        return up.cli(sys.argv[1:])
+    except tc.ToolchainConfigError as e:
+        print(f'[RED] {e}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':

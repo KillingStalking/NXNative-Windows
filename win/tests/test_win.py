@@ -28,6 +28,31 @@ class Toolchain(unittest.TestCase):
                 else: os.environ['NXW_METAL_TOOLS'] = old
             self.assertEqual(got, root / 'metal/32023/bin/metal.exe')
 
+    def test_cfg_raises_typed_error_on_invalid_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"ios_sdk": "C:\\Users\\me\\iPhoneOS.sdk"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                with self.assertRaises(toolchain.ToolchainConfigError) as ctx:
+                    toolchain._cfg()
+                self.assertIsInstance(ctx.exception, ValueError)
+                msg = str(ctx.exception)
+                self.assertIn(str(cfg), msg)
+                self.assertIn('line 1', msg)
+                self.assertIn('column', msg)
+                self.assertIn('backslash', msg.lower())
+
+                cfg.write_text('["not", "an", "object"]\n', encoding='utf-8')
+                toolchain._CFG_CACHE = (None, None, None, {})
+                with self.assertRaises(toolchain.ToolchainConfigError):
+                    toolchain._cfg()
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
 
 class Xcrun(unittest.TestCase):
     def test_ios_min_becomes_target(self):
@@ -1054,7 +1079,7 @@ class DoctorAndGui(unittest.TestCase):
             self.assertIn('manual', r)
             self.assertIsInstance(r['manual'], bool)
         manual_names = {r['name'] for r in rows if r['manual']}
-        self.assertEqual(manual_names, {'iPhoneOS SDK 26+', 'Metal compiler (iphoneos)', 'Metal compiler (macosx)'})
+        self.assertEqual(manual_names, {'iPhoneOS SDK 26+', 'Metal compiler'})
         for r in rows:
             if r['manual']:
                 self.assertTrue(r['required'], f"{r['name']} must remain required=True")
@@ -1078,6 +1103,226 @@ class DoctorAndGui(unittest.TestCase):
              mock.patch.object(sys, 'stdout', buf):
             rc = doctor.main()
         self.assertEqual(rc, 0)
+
+    def test_doctor_unified_metal_check_and_missing_count(self):
+        import doctor
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            xl = root / 'dmsh_xlate'; xl.write_bytes(b'')
+            nx = root / 'nx_extract'; nx.write_bytes(b'')
+            font = root / 'font.ttf'; font.write_bytes(b'')
+            fake_tool = root / 'tool'; fake_tool.write_bytes(b'')
+            ios_m = root / 'ios_metal.exe'; ios_m.write_bytes(b'')
+            ios_ml = root / 'ios_metallib.exe'; ios_ml.write_bytes(b'')
+            mac_m = root / 'mac_metal.exe'; mac_m.write_bytes(b'')
+            mac_ml = root / 'mac_metallib.exe'; mac_ml.write_bytes(b'')
+
+            def fake_run(cmd):
+                if '--list-sdks' in cmd: return 0, '10.0.100 [C:\\dotnet\\sdk]'
+                if str(cmd[0]).endswith('clang') or 'clang' in str(cmd[0]): return 0, 'clang version 20.1.0'
+                return 0, 'Apple metal version 32023.850'
+
+            base_patches = [
+                mock.patch.object(doctor.tc, 'WINDOWS', True),
+                mock.patch.object(doctor, '_spec_ok', return_value=True),
+                mock.patch.object(doctor.tc, 'dotnet', return_value=fake_tool),
+                mock.patch.object(doctor.tc, 'llvm_tool', side_effect=lambda n: root / n),
+                mock.patch.object(doctor.tc, 'xlate_exe', return_value=xl),
+                mock.patch.object(doctor.tc, 'nx_extract_exe', return_value=nx),
+                mock.patch.object(doctor.tc, 'tool_on_path', return_value=fake_tool),
+                mock.patch.object(doctor.tc, 'std_font', return_value=font),
+                mock.patch.object(doctor.tc, 'ios_sdk', return_value=None),
+                mock.patch.object(doctor, 'run', side_effect=fake_run),
+            ]
+            with mock.patch.object(doctor.tc, 'metal_tool', return_value=None):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            metal_rows = [r for r in rows if 'Metal compiler' in r['name']]
+            self.assertEqual(len(metal_rows), 1)
+            self.assertEqual(metal_rows[0]['name'], 'Metal compiler')
+            self.assertTrue(metal_rows[0]['required'])
+            self.assertFalse(metal_rows[0]['ok'])
+            bad = [r for r in rows if r['required'] and not r['ok']]
+            self.assertEqual([r['name'] for r in bad], ['iPhoneOS SDK 26+', 'Metal compiler'])
+
+            # Partial failure: only iphoneos present -> macosx missing in detail
+            def only_ios(sdk, name):
+                if sdk == 'iphoneos': return ios_m if name == 'metal' else ios_ml
+                return None
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=only_ios):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertFalse(m_row['ok'])
+            self.assertIn('macosx', m_row['detail'])
+
+            # Partial failure: only macosx present -> iphoneos missing in detail
+            def only_mac(sdk, name):
+                if sdk == 'macosx': return mac_m if name == 'metal' else mac_ml
+                return None
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=only_mac):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertFalse(m_row['ok'])
+            self.assertIn('iphoneos', m_row['detail'])
+
+            # Both present -> passes
+            def both_metal(sdk, name):
+                if sdk == 'iphoneos': return ios_m if name == 'metal' else ios_ml
+                return mac_m if name == 'metal' else mac_ml
+            with mock.patch.object(doctor.tc, 'metal_tool', side_effect=both_metal):
+                for p in base_patches: p.start()
+                try:
+                    rows = doctor.checks()
+                finally:
+                    for p in reversed(base_patches): p.stop()
+            m_row = next(r for r in rows if r['name'] == 'Metal compiler')
+            self.assertTrue(m_row['ok'])
+
+    def test_doctor_gui_guidance_is_plain_language(self):
+        import doctor
+        rows = doctor.checks()
+        by_name = {r['name']: r for r in rows}
+        for r in rows:
+            self.assertIn('label', r)
+            self.assertIn('gui_how', r)
+            gui_how = r['gui_how']
+            for forbidden in ('pip install', 'dotnet build', 'extract_xip.py', 'ios_sdk', 'metal_tools', 'spirv_cross_dir', 'zstd_dir', 'STD_FONT'):
+                self.assertNotIn(forbidden, gui_how, f'{r["name"]} leaked CLI/config token {forbidden!r} in gui_how: {gui_how!r}')
+        self.assertIn('Install missing', by_name['python module lz4.block']['gui_how'])
+        self.assertIn('Install missing', by_name['.NET SDK 10']['gui_how'])
+        self.assertIn('Extract Xcode.xip…', by_name['iPhoneOS SDK 26+']['gui_how'])
+        self.assertIn('automatically', by_name['shader translator (dmsh_xlate)']['gui_how'])
+        self.assertIn('automatically', by_name['package extractor (nx_extract)']['gui_how'])
+
+    def test_doctor_cli_handles_toolchain_config_error(self):
+        import io, json, doctor
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"metal_tools": "C:\\Program Files\\Metal"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, 'argv', ['doctor.py', '--json']), \
+                     mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+                    rc = doctor.main()
+                self.assertEqual(rc, 1)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual(len(parsed), 1)
+                self.assertFalse(parsed[0]['ok'])
+                self.assertTrue(parsed[0]['required'])
+                self.assertIn('line 1', parsed[0]['detail'])
+                self.assertIn('backslash', parsed[0]['detail'].lower())
+
+                out2, err2 = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, 'argv', ['doctor.py']), \
+                     mock.patch.object(sys, 'stdout', out2), mock.patch.object(sys, 'stderr', err2):
+                    rc2 = doctor.main()
+                self.assertEqual(rc2, 1)
+                self.assertIn('[RED]', err2.getvalue())
+                self.assertIn('line 1', err2.getvalue())
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
+    def test_gui_doctor_handles_config_error_and_base_exception_without_hanging(self):
+        import importlib.util, queue
+        from importlib.machinery import SourceFileLoader
+        import doctor
+        loader = SourceFileLoader('_nxw_gui_doc_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_doc_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+
+        class FakeText:
+            def __init__(self): self.chunks = []
+            def winfo_exists(self): return True
+            def configure(self, **_kw): pass
+            def delete(self, *_a): self.chunks.clear()
+            def insert(self, _idx, text, _tag=None): self.chunks.append(text)
+            def text(self): return ''.join(self.chunks)
+
+        class FakeApp:
+            def __init__(self):
+                self.q = queue.Queue()
+                self.doctor_results = None
+                self._doctor_box = FakeText()
+                self.details = False
+                self.pills = []
+                self.logs = []
+            def _pill(self, text, color): self.pills.append((text, color))
+            def _write(self, text, tag=None): self.logs.append(text)
+            def _toggle_details(self): self.details = not self.details
+            _doctor = gui.App._doctor
+            _doctor_done = gui.App._doctor_done
+            _render_doctor_dialog = gui.App._render_doctor_dialog
+
+        # 1. Invalid win/toolchain.json posts actionable error instead of hanging
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'toolchain.json'
+            cfg.write_text('{"ios_sdk": "C:\\Users\\bad\\iPhoneOS.sdk"}\n', encoding='utf-8')
+            old_cfg, old_cache = toolchain.CONFIG, toolchain._CFG_CACHE
+            try:
+                toolchain.CONFIG = cfg
+                toolchain._CFG_CACHE = (None, None, None, {})
+                app = FakeApp()
+                app._doctor()
+                kind, rows = app.q.get(timeout=2)
+                self.assertEqual(kind, 'doctor')
+                app._doctor_done(rows)
+                self.assertEqual(app.pills[-1][0], 'Toolchain config error')
+                dialog_text = app._doctor_box.text()
+                self.assertIn('win/toolchain.json', dialog_text)
+                self.assertIn('line 1', dialog_text)
+                self.assertIn('column', dialog_text)
+                self.assertIn('backslash', dialog_text.lower())
+                log_text = ''.join(app.logs)
+                self.assertNotIn('python win\\doctor.py', log_text)
+                self.assertIn('line 1', log_text)
+            finally:
+                toolchain.CONFIG = old_cfg
+                toolchain._CFG_CACHE = old_cache
+
+        # 2. Even a SystemExit inside doctor.checks() still posts a doctor result
+        app2 = FakeApp()
+        with mock.patch.object(doctor, 'checks', side_effect=SystemExit('unexpected exit')):
+            app2._doctor()
+        kind2, rows2 = app2.q.get(timeout=2)
+        self.assertEqual(kind2, 'doctor')
+        self.assertEqual(len(rows2), 1)
+        self.assertFalse(rows2[0]['ok'])
+        self.assertIn('unexpected exit', rows2[0]['detail'])
+
+        # 3. Missing Apple tools render label and gui_how cleanly
+        app3 = FakeApp()
+        app3._doctor_done([
+            {'name': 'iPhoneOS SDK 26+', 'label': 'iPhoneOS SDK 26+ (from Xcode)', 'ok': False,
+             'detail': 'not found', 'how': 'python win/sdk/extract_xip.py <Xcode.xip>',
+             'gui_how': 'Download Xcode 26 or 27 (.xip) and click "Extract Xcode.xip…".', 'required': True},
+            {'name': 'Metal compiler', 'label': 'Metal Developer Tools for Windows', 'ok': False,
+             'detail': 'not found', 'how': 'raw cli',
+             'gui_how': 'Install Metal Developer Tools for Windows, then click "Re-check".', 'required': True},
+        ])
+        self.assertEqual(app3.pills[-1][0], '2 tools missing')
+        dialog3 = app3._doctor_box.text()
+        log3 = ''.join(app3.logs)
+        self.assertIn('iPhoneOS SDK 26+ (from Xcode)', dialog3)
+        self.assertIn('Extract Xcode.xip…', dialog3)
+        self.assertNotIn('extract_xip.py', dialog3)
+        self.assertNotIn('extract_xip.py', log3)
+        self.assertNotIn('python win\\doctor.py', log3)
 
     def test_gui_build_cli_args(self):
         import importlib.util

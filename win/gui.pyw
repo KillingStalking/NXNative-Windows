@@ -1408,11 +1408,45 @@ class App(tk.Tk):
 
     # ---- toolchain ----
     def _doctor(self):
+        result = None
         try:
-            import doctor
-            self.q.put(('doctor', doctor.checks()))
-        except Exception as e:
-            self.q.put(('doctor', [{'name': f'doctor.py: {e}', 'ok': False, 'detail': '', 'how': '', 'required': True}]))
+            import doctor, toolchain as tc
+            try:
+                result = doctor.checks()
+            except tc.ToolchainConfigError as e:
+                result = [{
+                    'name': 'toolchain.json',
+                    'label': 'Toolchain configuration (win/toolchain.json)',
+                    'ok': False,
+                    'detail': str(e),
+                    'how': str(e),
+                    'gui_how': 'Fix the syntax error in win/toolchain.json (escape backslashes as \\\\ or use forward slashes /), then click "Re-check".',
+                    'required': True,
+                }]
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            result = [{
+                'name': 'Toolchain check',
+                'label': 'Toolchain check',
+                'ok': False,
+                'detail': str(e) or type(e).__name__,
+                'how': '',
+                'gui_how': 'Click "Re-check" to try again.',
+                'required': True,
+            }]
+        finally:
+            if result is None:
+                result = [{
+                    'name': 'Toolchain check',
+                    'label': 'Toolchain check',
+                    'ok': False,
+                    'detail': 'Toolchain check stopped unexpectedly.',
+                    'how': '',
+                    'gui_how': 'Click "Re-check" to try again.',
+                    'required': True,
+                }]
+            self.q.put(('doctor', result))
 
     def _recheck_doctor(self):
         self._pill('Checking tools…', FAINT)
@@ -1469,11 +1503,12 @@ class App(tk.Tk):
                 req = r.get('required', True)
                 mark, tag = ('[ok ]', 'ok') if ok else (('[MISS]', 'bad') if req else ('[opt ]', 'opt'))
                 t.insert('end', f'{mark} ', tag)
-                t.insert('end', r.get('name', ''), 'head')
+                t.insert('end', r.get('label') or r.get('name', ''), 'head')
                 if r.get('detail'): t.insert('end', f': {r["detail"]}', 'dim')
                 t.insert('end', '\n')
-                if not ok and r.get('how'):
-                    t.insert('end', f'       → {r["how"]}\n', 'dim')
+                guidance = r.get('gui_how') or r.get('how', '')
+                if not ok and guidance:
+                    t.insert('end', f'       → {guidance}\n', 'dim')
         t.configure(state='disabled')
 
     def _extract_xip(self):
@@ -1787,9 +1822,23 @@ class App(tk.Tk):
         self._render_doctor_dialog()
         bad = [r for r in results if r.get('required', True) and not r.get('ok')]
         if not bad: self._pill('All tools ready', OK); return
-        self._pill(f'{len(bad)} tool{"s" if len(bad) != 1 else ""} missing', BAD)
-        self._write('Missing tools (click the status pill or run python win\\doctor.py):\n', 'red')
-        for r in bad: self._write(f'  • {r["name"]}' + (f' — {r["how"]}' if r.get('how') else '') + '\n', 'red')
+        is_cfg_err = len(bad) == 1 and bad[0].get('name') == 'toolchain.json'
+        if is_cfg_err:
+            self._pill('Toolchain config error', BAD)
+            self._write('Toolchain configuration error (click the status pill for details):\n', 'red')
+        else:
+            self._pill(f'{len(bad)} tool{"s" if len(bad) != 1 else ""} missing', BAD)
+            self._write('Missing tools (click the status pill for setup options):\n', 'red')
+        for r in bad:
+            label = r.get('label') or r.get('name', '')
+            guidance = r.get('gui_how') or r.get('how', '')
+            detail = r.get('detail', '')
+            line = f'  • {label}'
+            if is_cfg_err and detail:
+                line += f' — {detail}'
+            if guidance:
+                line += f' — {guidance}'
+            self._write(line + '\n', 'red')
         if not self.details: self._toggle_details()
 
     def _reveal_in_folder(self, path):
