@@ -58,6 +58,25 @@ struct GameDetailView: View {
         state.games.first(where: { $0.id == game.id }) ?? game
     }
 
+    @State private var isViewVisible = false
+
+    @State private var detailLoadTask: Task<Void, Never>?
+    @State private var detailLoadGeneration: UInt64 = 0
+    @State private var settingsTask: Task<Void, Never>?
+    @State private var settingsGeneration: UInt64 = 0
+    @State private var cheatsTask: Task<Void, Never>?
+    @State private var cheatsGeneration: UInt64 = 0
+    @State private var logTask: Task<Void, Never>?
+    @State private var logGeneration: UInt64 = 0
+    @State private var envSaveTask: Task<Void, Never>?
+    @State private var envSaveGeneration: UInt64 = 0
+    @State private var backupTask: Task<Void, Never>?
+    @State private var backupGeneration: UInt64 = 0
+
+    @State private var isSavingEnv = false
+    @State private var isBackingUpSaves = false
+    @State private var isLoadingLog = false
+
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
     }
@@ -99,8 +118,15 @@ struct GameDetailView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear { reloadAll() }
+        .onAppear {
+            isViewVisible = true
+            reloadAll()
+        }
         .onChange(of: game.id) { _, _ in reloadAll() }
+        .onDisappear {
+            isViewVisible = false
+            cancelInFlightReads()
+        }
         .alert("Saved source not found", isPresented: Binding(
             get: { missingSourcePath != nil },
             set: { if !$0 { missingSourcePath = nil } }
@@ -142,6 +168,11 @@ struct GameDetailView: View {
         .onChange(of: selectedTab) { _, newTab in
             if newTab == .logs {
                 reloadLog()
+            } else {
+                logTask?.cancel()
+                logTask = nil
+                logGeneration &+= 1
+                isLoadingLog = false
             }
         }
         .onChange(of: showingPreviousLog) { _, _ in
@@ -149,6 +180,10 @@ struct GameDetailView: View {
             if selectedTab == .logs {
                 reloadLog()
             } else {
+                logTask?.cancel()
+                logTask = nil
+                logGeneration &+= 1
+                isLoadingLog = false
                 logSnapshot = nil
             }
         }
@@ -399,7 +434,7 @@ struct GameDetailView: View {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
                             Picker("Preselected User", selection: $selectedUserSlot) {
-                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
@@ -494,10 +529,15 @@ struct GameDetailView: View {
                                     .foregroundStyle(envSaveFeedback.isError ? .red : .green)
                             }
                             Spacer()
+                            if isSavingEnv {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
                             Button("Save env.txt") {
                                 savePlayerEnvFile()
                             }
                             .controlSize(.small)
+                            .disabled(isSavingEnv)
                         }
                     }
                     .padding(8)
@@ -630,8 +670,7 @@ struct GameDetailView: View {
                     Toggle("Cheats Enabled (Master Switch)", isOn: Binding(
                         get: { !overview.masterSwitchOff },
                         set: { enabled in
-                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: overview.folderURL, titleID: game.titleID)
-                            reloadCheats()
+                            setCheatsMasterSwitch(enabled: enabled, folderURL: overview.folderURL)
                         }
                     ))
                     .toggleStyle(.switch)
@@ -828,10 +867,15 @@ struct GameDetailView: View {
                             } label: {
                                 Label("Backup Saves…", systemImage: "archivebox")
                             }
-                            .disabled(saveSummary?.exists != true)
+                            .disabled(saveSummary?.exists != true || isBackingUpSaves)
+
+                            if isBackingUpSaves {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
 
                             Button {
-                                openOrCreateDirectory(SaveAndLogInspector.resolveSaveURL(for: game))
+                                openOrCreateDirectory(saveSummary?.saveURL ?? game.saveURL)
                             } label: {
                                 Label("Reveal Save Folder", systemImage: "folder")
                             }
@@ -900,11 +944,17 @@ struct GameDetailView: View {
 
                 Spacer()
 
+                if isLoadingLog {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
                 Button {
                     reloadLog()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .disabled(isLoadingLog)
 
                 Button {
                     copyLog()
@@ -977,9 +1027,9 @@ struct GameDetailView: View {
                                 Task.detached(priority: .userInitiated) {
                                     let result = PrewarmListUpdate.run(target)
                                     await MainActor.run {
+                                        updatingPrewarm = false
                                         guard activeGameID == target.id else { return }
                                         prewarmStatus = result.summary
-                                        updatingPrewarm = false
                                         let priority: NSAccessibilityPriorityLevel
                                         if case .failed = result {
                                             priority = .high
@@ -1015,68 +1065,264 @@ struct GameDetailView: View {
         }
     }
 
+    private struct SettingsSnapshot: Sendable {
+        let envOverrides: [String: String]
+        let settingsFile: LauncherSettingsFile?
+        let settingValues: [String: String]
+        let cloudSavesFolder: String
+        let prewarmUpload: Bool
+        let prewarmStatus: String?
+        let selectedUserSlot: Int
+        let lanPeers: String
+        let keyMap: String
+        let padMap: String
+        let playerEnvText: String
+    }
+
+    nonisolated private static func loadMergedEnvOverrides(
+        playerEnvText: String,
+        bundleEnvURL: URL
+    ) -> [String: String] {
+        var merged = PreferencesStore.parseEnvFile(at: bundleEnvURL)
+        for (key, value) in PreferencesStore.parseEnvText(playerEnvText) {
+            merged[key] = value
+        }
+        return merged
+    }
+
+    nonisolated private static func loadSettingsSnapshot(
+        for game: GameBundle,
+        playerEnvText: String,
+        envOverrides: [String: String],
+        includePrewarmStatus: Bool
+    ) -> SettingsSnapshot {
+        let file = game.loadSettingsFile()
+        let prefs = game.preferences
+        let values = file.map { prefs.loadValues(for: $0.settings, envOverrides: envOverrides) } ?? [:]
+        let prewarm = includePrewarmStatus
+            ? PrewarmListUpdate.installedSummary(for: game, envOverrides: envOverrides)
+            : nil
+        return SettingsSnapshot(
+            envOverrides: envOverrides,
+            settingsFile: file,
+            settingValues: values,
+            cloudSavesFolder: prefs.cloudSavesFolder,
+            prewarmUpload: prefs.prewarmUpload,
+            prewarmStatus: prewarm,
+            selectedUserSlot: prefs.selectedUserSlot,
+            lanPeers: prefs.lanPeers,
+            keyMap: prefs.keyMap,
+            padMap: prefs.padMap,
+            playerEnvText: playerEnvText
+        )
+    }
+
+    private func applySettingsSnapshot(_ snapshot: SettingsSnapshot, clearEnvFeedback: Bool) {
+        envOverrides = snapshot.envOverrides
+        settingsFile = snapshot.settingsFile
+        settingValues = snapshot.settingValues
+        cloudSavesFolder = snapshot.cloudSavesFolder
+        prewarmUpload = snapshot.prewarmUpload
+        if !updatingPrewarm {
+            prewarmStatus = snapshot.prewarmStatus
+        }
+        selectedUserSlot = snapshot.selectedUserSlot
+        lanPeers = snapshot.lanPeers
+        keyMap = snapshot.keyMap
+        padMap = snapshot.padMap
+        playerEnvText = snapshot.playerEnvText
+        if clearEnvFeedback {
+            envSaveFeedback = nil
+        }
+    }
+
+    private func cancelInFlightReads() {
+        detailLoadTask?.cancel()
+        detailLoadTask = nil
+        detailLoadGeneration &+= 1
+
+        settingsTask?.cancel()
+        settingsTask = nil
+        settingsGeneration &+= 1
+
+        cheatsTask?.cancel()
+        cheatsTask = nil
+        cheatsGeneration &+= 1
+
+        logTask?.cancel()
+        logTask = nil
+        logGeneration &+= 1
+        isLoadingLog = false
+
+        envSaveTask?.cancel()
+        envSaveTask = nil
+        envSaveGeneration &+= 1
+        isSavingEnv = false
+    }
+
     private func reloadAll() {
-        let gameChanged = activeGameID != game.id
+        let switchingGames = activeGameID != game.id
         activeGameID = game.id
-        if gameChanged {
+        cancelInFlightReads()
+        cheatImportError = nil
+        envSaveFeedback = nil
+        copiedLogToken = nil
+        if switchingGames {
             updatingPrewarm = false
             copiedBuildID = nil
+            settingsFile = nil
+            settingValues = [:]
+            envOverrides = [:]
+            playerEnvText = ""
+            cheatsOverview = nil
+            saveSummary = nil
+            backupMessage = nil
+            logSnapshot = nil
+            prewarmStatus = nil
         }
-        cheatImportError = nil
-        backupMessage = nil
-        copiedLogToken = nil
-        reloadSettings()
-        reloadCheats()
-        saveSummary = SaveAndLogInspector.inspectSaves(for: game)
+
         if selectedTab == .logs {
             reloadLog()
         } else {
             logSnapshot = nil
         }
+
+        let target = game
+        let targetGameID = game.id
+        let detailGen = detailLoadGeneration
+        let settingsGen = settingsGeneration
+        let cheatsGen = cheatsGeneration
+        let includePrewarm = !updatingPrewarm
+
+        detailLoadTask = Task.detached(priority: .userInitiated) {
+            let rawPlayerEnv = (try? String(contentsOf: target.playerEnvURL, encoding: .utf8)) ?? ""
+            let overrides = Self.loadMergedEnvOverrides(
+                playerEnvText: rawPlayerEnv,
+                bundleEnvURL: target.bundleEnvURL
+            )
+            guard !Task.isCancelled else { return }
+
+            let settings = Self.loadSettingsSnapshot(
+                for: target,
+                playerEnvText: rawPlayerEnv,
+                envOverrides: overrides,
+                includePrewarmStatus: includePrewarm
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      detailLoadGeneration == detailGen,
+                      settingsGeneration == settingsGen,
+                      activeGameID == targetGameID else { return }
+                applySettingsSnapshot(settings, clearEnvFeedback: true)
+            }
+
+            guard !Task.isCancelled else { return }
+            let cheatsFolder = CheatsStore.resolveCheatsFolder(for: target, envOverrides: overrides)
+            let overview = CheatsStore.loadOverview(cheatsFolder: cheatsFolder, titleID: target.titleID)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      detailLoadGeneration == detailGen,
+                      cheatsGeneration == cheatsGen,
+                      activeGameID == targetGameID else { return }
+                cheatsOverview = overview
+            }
+
+            guard !Task.isCancelled else { return }
+            let saveURL = SaveAndLogInspector.resolveSaveURL(for: target, envOverrides: overrides)
+            let summary = SaveAndLogInspector.inspectSaves(saveURL: saveURL)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      detailLoadGeneration == detailGen,
+                      activeGameID == targetGameID else { return }
+                saveSummary = summary
+            }
+        }
     }
 
     private func reloadSettings() {
-        let overrides = PreferencesStore.mergedEnvOverrides(
-            playerEnvURL: game.playerEnvURL,
-            bundleEnvURL: game.bundleEnvURL
-        )
-        envOverrides = overrides
-        settingsFile = game.loadSettingsFile()
-        if let file = settingsFile {
-            settingValues = game.preferences.loadValues(for: file.settings, envOverrides: overrides)
-        } else {
-            settingValues = [:]
-        }
+        settingsTask?.cancel()
+        settingsGeneration &+= 1
+        let generation = settingsGeneration
+        let target = game
+        let targetGameID = game.id
+        let includePrewarm = !updatingPrewarm
 
-        cloudSavesFolder = game.preferences.cloudSavesFolder
-        prewarmUpload = game.preferences.prewarmUpload
-        if !updatingPrewarm {
-            prewarmStatus = PrewarmListUpdate.installedSummary(for: game, envOverrides: overrides)
+        settingsTask = Task.detached(priority: .userInitiated) {
+            let rawPlayerEnv = (try? String(contentsOf: target.playerEnvURL, encoding: .utf8)) ?? ""
+            let overrides = Self.loadMergedEnvOverrides(
+                playerEnvText: rawPlayerEnv,
+                bundleEnvURL: target.bundleEnvURL
+            )
+            guard !Task.isCancelled else { return }
+            let settings = Self.loadSettingsSnapshot(
+                for: target,
+                playerEnvText: rawPlayerEnv,
+                envOverrides: overrides,
+                includePrewarmStatus: includePrewarm
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      settingsGeneration == generation,
+                      activeGameID == targetGameID else { return }
+                applySettingsSnapshot(settings, clearEnvFeedback: true)
+            }
         }
-        selectedUserSlot = game.preferences.selectedUserSlot
-        lanPeers = game.preferences.lanPeers
-        keyMap = game.preferences.keyMap
-        padMap = game.preferences.padMap
-        playerEnvText = (try? String(contentsOf: game.playerEnvURL, encoding: .utf8)) ?? ""
-        envSaveFeedback = nil
     }
 
     private var effectiveCheatsFolder: URL {
-        cheatsOverview?.folderURL ?? CheatsStore.resolveCheatsFolder(for: game)
-    }
-
-    private func reloadCheats() {
-        let folder = CheatsStore.resolveCheatsFolder(for: game)
-        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: folder, titleID: game.titleID)
+        cheatsOverview?.folderURL ?? game.cheatsURL
     }
 
     private func reloadLog() {
-        let target = showingPreviousLog ? game.prevLogURL : game.logURL
-        logSnapshot = SaveAndLogInspector.readLog(at: target)
+        logTask?.cancel()
+        logGeneration &+= 1
+        let generation = logGeneration
+        let targetGameID = game.id
+        let targetURL = showingPreviousLog ? game.prevLogURL : game.logURL
+        isLoadingLog = true
+
+        logTask = Task.detached(priority: .userInitiated) {
+            let snapshot = SaveAndLogInspector.readLog(at: targetURL)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      logGeneration == generation,
+                      activeGameID == targetGameID else { return }
+                logSnapshot = snapshot
+                isLoadingLog = false
+            }
+        }
     }
 
     private func filteredLogText(_ snap: LogSnapshot) -> String {
         snap.filteredText(redOnly: logRedOnly, search: logSearch)
+    }
+
+    private func setCheatsMasterSwitch(enabled: Bool, folderURL: URL) {
+        let previousTask = cheatsTask
+        previousTask?.cancel()
+        cheatsGeneration &+= 1
+        let generation = cheatsGeneration
+        let targetGameID = game.id
+        let titleID = game.titleID
+
+        cheatsTask = Task.detached(priority: .userInitiated) {
+            await previousTask?.value
+            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: folderURL, titleID: titleID)
+            guard !Task.isCancelled else { return }
+            let overview = CheatsStore.loadOverview(cheatsFolder: folderURL, titleID: titleID)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      cheatsGeneration == generation,
+                      activeGameID == targetGameID else { return }
+                cheatsOverview = overview
+            }
+        }
     }
 
     private func toggleCheat(buildFile: CheatBuildFile, entry: CheatEntry, enabled: Bool) {
@@ -1088,8 +1334,31 @@ struct GameDetailView: View {
         } else {
             enabledKeys.removeAll { $0 == entry.id }
         }
-        try? CheatsStore.writeEnabledKeys(enabledKeys, to: buildFile.enabledFileURL)
-        reloadCheats()
+
+        let previousTask = cheatsTask
+        previousTask?.cancel()
+        cheatsGeneration &+= 1
+        let generation = cheatsGeneration
+        let target = game
+        let targetGameID = game.id
+        let enabledFileURL = buildFile.enabledFileURL
+        let folderURL = cheatsOverview?.folderURL
+        let keysToWrite = enabledKeys
+
+        cheatsTask = Task.detached(priority: .userInitiated) {
+            await previousTask?.value
+            try? CheatsStore.writeEnabledKeys(keysToWrite, to: enabledFileURL)
+            guard !Task.isCancelled else { return }
+            let folder = folderURL ?? CheatsStore.resolveCheatsFolder(for: target)
+            let overview = CheatsStore.loadOverview(cheatsFolder: folder, titleID: target.titleID)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      cheatsGeneration == generation,
+                      activeGameID == targetGameID else { return }
+                cheatsOverview = overview
+            }
+        }
     }
 
     private func copyBuildID(_ buildID: String) {
@@ -1122,18 +1391,44 @@ struct GameDetailView: View {
     }
 
     private func importCheatFile() {
-        if let url = OpenPanelHelper.pickURL(
+        guard let url = OpenPanelHelper.pickURL(
             title: "Import Atmosphère Cheat File (.txt)",
             canChooseFiles: true,
             canChooseDirectories: false,
             allowedContentTypes: [.plainText]
-        ) {
+        ) else { return }
+
+        let previousTask = cheatsTask
+        previousTask?.cancel()
+        cheatsGeneration &+= 1
+        let generation = cheatsGeneration
+        let target = game
+        let targetGameID = game.id
+        let folderURL = cheatsOverview?.folderURL
+
+        cheatsTask = Task.detached(priority: .userInitiated) {
+            await previousTask?.value
+            let folder = folderURL ?? CheatsStore.resolveCheatsFolder(for: target)
             do {
-                _ = try CheatsStore.importCheatFile(from: url, into: effectiveCheatsFolder)
-                cheatImportError = nil
-                reloadCheats()
+                _ = try CheatsStore.importCheatFile(from: url, into: folder)
+                guard !Task.isCancelled else { return }
+                let overview = CheatsStore.loadOverview(cheatsFolder: folder, titleID: target.titleID)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard !Task.isCancelled,
+                          cheatsGeneration == generation,
+                          activeGameID == targetGameID else { return }
+                    cheatImportError = nil
+                    cheatsOverview = overview
+                }
             } catch {
-                cheatImportError = error.localizedDescription
+                let message = error.localizedDescription
+                await MainActor.run {
+                    guard !Task.isCancelled,
+                          cheatsGeneration == generation,
+                          activeGameID == targetGameID else { return }
+                    cheatImportError = message
+                }
             }
         }
     }
@@ -1150,46 +1445,156 @@ struct GameDetailView: View {
     }
 
     private func savePlayerEnvFile() {
-        do {
-            try FileManager.default.createDirectory(at: game.applicationSupportURL, withIntermediateDirectories: true)
-            let trimmed = playerEnvText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                if FileManager.default.fileExists(atPath: game.playerEnvURL.path) {
-                    try FileManager.default.removeItem(at: game.playerEnvURL)
+        guard !isSavingEnv else { return }
+
+        detailLoadTask?.cancel()
+        detailLoadTask = nil
+        detailLoadGeneration &+= 1
+        settingsTask?.cancel()
+        settingsTask = nil
+        settingsGeneration &+= 1
+        cheatsTask?.cancel()
+        cheatsTask = nil
+        cheatsGeneration &+= 1
+        envSaveTask?.cancel()
+        envSaveGeneration &+= 1
+
+        isSavingEnv = true
+        envSaveFeedback = nil
+
+        let target = game
+        let targetGameID = game.id
+        let textToSave = playerEnvText
+        let detailGen = detailLoadGeneration
+        let settingsGen = settingsGeneration
+        let cheatsGen = cheatsGeneration
+        let envGen = envSaveGeneration
+        let includePrewarm = !updatingPrewarm
+
+        envSaveTask = Task.detached(priority: .userInitiated) {
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: target.applicationSupportURL, withIntermediateDirectories: true)
+                let trimmed = textToSave.trimmingCharacters(in: .whitespacesAndNewlines)
+                let writtenText: String
+                if trimmed.isEmpty {
+                    if fm.fileExists(atPath: target.playerEnvURL.path) {
+                        try fm.removeItem(at: target.playerEnvURL)
+                    }
+                    writtenText = ""
+                } else {
+                    let normalized = textToSave.hasSuffix("\n") ? textToSave : textToSave + "\n"
+                    try normalized.write(to: target.playerEnvURL, atomically: true, encoding: .utf8)
+                    writtenText = normalized
                 }
-            } else {
-                try (playerEnvText.hasSuffix("\n") ? playerEnvText : playerEnvText + "\n")
-                    .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
+
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        if envSaveGeneration == envGen {
+                            isSavingEnv = false
+                        }
+                    }
+                    return
+                }
+
+                let overrides = Self.loadMergedEnvOverrides(
+                    playerEnvText: writtenText,
+                    bundleEnvURL: target.bundleEnvURL
+                )
+                let settings = Self.loadSettingsSnapshot(
+                    for: target,
+                    playerEnvText: writtenText,
+                    envOverrides: overrides,
+                    includePrewarmStatus: includePrewarm
+                )
+                let cheatsFolder = CheatsStore.resolveCheatsFolder(for: target, envOverrides: overrides)
+                let overview = CheatsStore.loadOverview(cheatsFolder: cheatsFolder, titleID: target.titleID)
+                let saveURL = SaveAndLogInspector.resolveSaveURL(for: target, envOverrides: overrides)
+                let summary = SaveAndLogInspector.inspectSaves(saveURL: saveURL)
+
+                await MainActor.run {
+                    if envSaveGeneration == envGen {
+                        isSavingEnv = false
+                    }
+                    guard !Task.isCancelled,
+                          envSaveGeneration == envGen,
+                          activeGameID == targetGameID else { return }
+                    if settingsGeneration == settingsGen {
+                        applySettingsSnapshot(settings, clearEnvFeedback: false)
+                    }
+                    if cheatsGeneration == cheatsGen {
+                        cheatsOverview = overview
+                    }
+                    if detailLoadGeneration == detailGen {
+                        saveSummary = summary
+                    }
+                    envSaveFeedback = ActionFeedback(message: "Saved", isError: false)
+                    AccessibilityAnnouncer.announce("Saved env.txt")
+                }
+            } catch {
+                let errorMessage = "Error: \(error.localizedDescription)"
+                await MainActor.run {
+                    if envSaveGeneration == envGen {
+                        isSavingEnv = false
+                    }
+                    guard !Task.isCancelled,
+                          envSaveGeneration == envGen,
+                          activeGameID == targetGameID else { return }
+                    envSaveFeedback = ActionFeedback(message: errorMessage, isError: true)
+                    AccessibilityAnnouncer.announce(errorMessage, priority: .high)
+                }
             }
-            reloadSettings()
-            reloadCheats()
-            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
-            envSaveFeedback = ActionFeedback(message: "Saved", isError: false)
-            AccessibilityAnnouncer.announce("Saved env.txt")
-        } catch {
-            let errorMessage = "Error: \(error.localizedDescription)"
-            envSaveFeedback = ActionFeedback(message: errorMessage, isError: true)
-            AccessibilityAnnouncer.announce(errorMessage, priority: .high)
         }
     }
 
     private func backupSaves() {
-        if let url = OpenPanelHelper.pickURL(
+        guard !isBackingUpSaves else { return }
+        guard let url = OpenPanelHelper.pickURL(
             title: "Choose Destination Folder for Save Backup",
             canChooseFiles: false,
             canChooseDirectories: true,
             canCreateDirectories: true
-        ) {
+        ) else { return }
+        guard !isBackingUpSaves else { return }
+
+        isBackingUpSaves = true
+        backupMessage = nil
+        backupGeneration &+= 1
+        let generation = backupGeneration
+        let target = game
+        let targetGameID = game.id
+        let resolvedSaveURL = saveSummary?.saveURL
+
+        backupTask = Task.detached(priority: .userInitiated) {
             do {
-                let dest = try SaveAndLogInspector.backupSaves(for: game, to: url)
+                let saveURL = resolvedSaveURL ?? SaveAndLogInspector.resolveSaveURL(for: target)
+                let dest = try SaveAndLogInspector.backupSaves(titleID: target.titleID, saveURL: saveURL, to: url)
                 let message = "Backup created at \(dest.lastPathComponent)"
-                backupMessage = ActionFeedback(message: message, isError: false)
-                AccessibilityAnnouncer.announce(message, priority: .medium)
-                NSWorkspace.shared.activateFileViewerSelecting([dest])
+                await MainActor.run {
+                    if backupGeneration == generation {
+                        isBackingUpSaves = false
+                        backupTask = nil
+                    }
+                    guard activeGameID == targetGameID,
+                          isViewVisible,
+                          backupGeneration == generation else { return }
+                    backupMessage = ActionFeedback(message: message, isError: false)
+                    AccessibilityAnnouncer.announce(message, priority: .medium)
+                    NSWorkspace.shared.activateFileViewerSelecting([dest])
+                }
             } catch {
                 let message = "Backup failed: \(error.localizedDescription)"
-                backupMessage = ActionFeedback(message: message, isError: true)
-                AccessibilityAnnouncer.announce(message, priority: .high)
+                await MainActor.run {
+                    if backupGeneration == generation {
+                        isBackingUpSaves = false
+                        backupTask = nil
+                    }
+                    guard activeGameID == targetGameID,
+                          isViewVisible,
+                          backupGeneration == generation else { return }
+                    backupMessage = ActionFeedback(message: message, isError: true)
+                    AccessibilityAnnouncer.announce(message, priority: .high)
+                }
             }
         }
     }

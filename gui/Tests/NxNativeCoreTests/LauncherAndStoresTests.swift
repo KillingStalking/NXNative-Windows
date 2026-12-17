@@ -673,6 +673,26 @@ final class LauncherAndStoresTests: XCTestCase {
             ),
             URL(fileURLWithPath: "/abs/cheats", isDirectory: true).standardizedFileURL
         )
+
+        // Pre-merged envOverrides overload matches DM_CHEATS > DM_ROOT/cheats > default precedence
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                envOverrides: ["DM_CHEATS": "rel/from_overrides"],
+                environment: ["DM_ROOT": "/custom/root"]
+            ),
+            appSupport.appendingPathComponent("rel/from_overrides", isDirectory: true).standardizedFileURL
+        )
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                envOverrides: ["DM_CHEATS": "", "DM_ROOT": "root_from_overrides"],
+                environment: [:]
+            ),
+            appSupport.appendingPathComponent("root_from_overrides/cheats", isDirectory: true).standardizedFileURL
+        )
     }
 
     func testCheatImportPreservesActiveAndBackupOnFailureAndSelfImport() throws {
