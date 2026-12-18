@@ -190,3 +190,13 @@ void dm_bc_upload(id<MTLCommandBuffer> cb, BCRegion src, MTLSize z, id<MTLTextur
         [be endEncoding];
     }
 }
+
+const void *host_msl_bytes(const char *name, size_t *len) {
+    if (!name) return NULL;
+    int i = 0, n = (int)(sizeof k_host_msl / sizeof *k_host_msl);
+    while (i < n && strcmp(k_host_msl[i].name, name)) i++;
+    if (i == n) return NULL;
+    if (k_host_msl[i].lib_len) { if (len) *len = k_host_msl[i].lib_len; return k_host_msl[i].lib; }
+    if (len) *len = strlen(k_host_msl[i].src);
+    return k_host_msl[i].src;
+}

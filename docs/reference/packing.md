@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP whose table of contents comes after the data stops at "unsupported NUP header"
+
+- **Symptom:** `pack_nup.py` refuses a NUP before survey or extraction with `unsupported NUP header`.
+- **Cause:** the archive's third-party producer wrote the table of contents after the data instead of at `header_size` (`0x80`, SPEC §2), and stored the file's length and the sum of its files' sizes at superblock offsets `0x38` and `0x40` instead of `blob_offset` and `file_size`. The reader required `toc_offset == header_size`.
+- **Fix:** `Nup._read()` keeps every SPEC v1 check when `toc_offset == header_size`, and when `toc_offset > header_size` requires the TOC to end the file exactly (`toc_offset + toc_size == len(mm)`) to catch truncated or extended copies, bounds file extents and package metadata blocks to `[header_size, toc_offset]` without reading `0x38`/`0x40`, and keeps the TOC and per-file SHA-256 checks unchanged.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md) (`040012F028BC2000`, content version 196608, LZ4B NUP; [PR #4166](https://github.com/seedds/nxnative/pull/4166)). All 5,682 files (79.54 GB) verified by size and SHA-256. `test_nsp_nup.py` (`TrailingToc`) covers reading, cut/extended copies, extents running into the TOC, and a TOC inside the header.
+
 ### A NUP with LZ4B files stops at codec 2
 
 - **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.
@@ -995,7 +1002,7 @@
 
 - **Symptom:** `decompress NSZ` stops immediately with `nsz: error: unrecognized arguments: --keys …`.
 - **Cause:** `nsz` 4.6.1 has no `--keys` argument. It loads `keys.txt` beside `sys.argv[0]`, or falls back to `~/.switch/prod.keys`, while importing its modules, before parsing arguments ([4.6.1 key loader](https://github.com/nicoboss/nsz/blob/4.6.1/nsz/nut/Keys.py)). Version 5.0 supports `--keys` ([argument parser](https://github.com/nicoboss/nsz/blob/5.0.0/nsz/ParseArguments.py)); staging `keys.txt` also supports 4.6.1.
-- **Fix:** `scripts/build_ipa_from_nsp.py` `decompress_nsz` prefers the current Python's module: it links the file selected by `-k` as `keys.txt` in the conversion's temporary folder and runs `nsz -D` there, with `sys.argv[0]` set to `nsz` before import. Without the module, `nsz_command` probes `nsz` and `nsz-cli-macos-arm64` on the build's PATH and passes `--keys` to the first whose successful help lists that option. An unsupported or failed candidate does not hide the next one; when none works, the error lists the reasons and installation options. Executable, input and output paths are absolute because conversion changes directories. The temporary folder and link are removed on success or failure; the user's default keys are untouched.
+- **Fix:** `scripts/build_ipa_from_nsp.py` `NszDecompressor` prefers the current Python's module: it links the file selected by `-k` as `keys.txt` in the conversion's temporary folder and runs `nsz -D` there, with `sys.argv[0]` set to `nsz` before import. Without the module, `nsz_command` probes `nsz` and `nsz-cli-macos-arm64` on the build's PATH and passes `--keys` to the first whose successful help lists that option. An unsupported or failed candidate does not hide the next one; when none works, the error lists the reasons and installation options. Executable, input and output paths are absolute because conversion changes directories. The temporary folder and link are removed on success or failure; the user's default keys are untouched.
 - **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md), converting its v0 NSZ. Applies to NSZ and XCZ inputs for every game. Synthetic tests during [PR #327](https://github.com/seedds/nxnative/pull/327) also reproduce an older console script hiding the release binary, a failed help probe containing `--keys`, and a relative PATH executable failing after the directory change; no game files are needed for those cases.
 
 ### ZBIC-compressed NSO segments
@@ -1209,3 +1216,11 @@
 - **Fix:** `uepak.py` tries 20-byte hashes first and switches to 8 only if the tables fail to parse with matching counts and consume the whole chunk. The version 2 archive stores each 8-byte hash with 12 zero bytes appended. Version 12 follows version 11's footer rules. For untagged Switch records, `raw_record` looks for a unique control section with matching code lengths and a `0x880`-byte control length. `shader_split.ue_shaders` takes the stage from the archive's frequency for those records.
 - **Check:** `test_uepak_iostore.py` covers both hash widths, a wrong-width parse that reaches the chunk's end, valid and legacy-position version 12 footers, and untagged records with code or control length mismatches or a copy of the control magic inside shader code. The [PR author](https://github.com/seedds/nxnative/pull/3022) built 6,878 Mac shaders for update 131072.
 - **Found on:** Godzilla: Destroy All Monsters Melee Remastered (`0100A00026D70000`).
+
+### Explicit graphics API for multi-backend binaries
+
+- **Symptom:** A game whose `main` imports `nvnBootstrapLoader` alongside Vulkan (`vkGetInstanceProcAddr` + `SDLGPU`) and ships both NVN (`shaders/nvn/*.bnsh`) and SPIR-V (`shaders/spirv/*`) shaders is packed as an NVN game, then fails at runtime with `[vk] [RED] cannot open .../vk/vk_shaders.tsv` because the game selects Vulkan at startup.
+- **Cause:** `profile_guess.py`'s `build_sources()` / `shader_sources()` gives `nvnBootstrapLoader` precedence over dynamic Vulkan and skips scanning SPIR-V files whenever `nvnBootstrapLoader` is imported. When a binary links multiple complete graphics backends and ships both shader directories, static file inspection cannot tell which backend game code requests at runtime.
+- **Fix:** An optional `graphics` key in `game.tsv` (`vulkan`, `nvn`, or `gl`; omitted = auto-detect) is passed through `build_ipa_from_nsp.py` `build_sources()` (included in the `RomFS.img.sources` memo key) into `profile_guess.py` `build_sources()` / `shader_sources()`. When `graphics vulkan` is set, `build_sources()` scans SPIR-V inputs even if `nvnBootstrapLoader` is imported, and `build_ipa_from_nsp.py` runs `vk_shaders.py`.
+- **Check:** `test_explicit_graphics_override` in `dm/tools/tests/test_profile_guess.py`.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game) (`v0` / `1.1.21220`, SDL3 linking both `SDL_GPU NVN2` and `SDL_GPU Vulkan` with both `shaders/nvn` and `shaders/spirv` in RomFS).

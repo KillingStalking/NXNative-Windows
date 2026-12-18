@@ -453,42 +453,6 @@ enum PrewarmManifestUpdate {
         return "Downloaded prewarm list active."
     }
 
-    /// Inflate a single- or multi-member gzip stream with a strict upper bound on uncompressed bytes.
-    static func gunzip(_ data: Data, maxBytes: Int = maxInflatedBytes) -> Data? {
-        guard data.count >= 2, data[data.startIndex] == 0x1f, data[data.index(after: data.startIndex)] == 0x8b,
-              data.count <= Int(UInt32.max) else { return nil }
-        return data.withUnsafeBytes { raw -> Data? in
-            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return nil }
-            var zs = z_stream()
-            guard inflateInit2_(&zs, 15 + 32, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
-            defer { inflateEnd(&zs) }
-            zs.next_in = UnsafeMutablePointer(mutating: base)
-            zs.avail_in = uInt(raw.count)
-            var out = Data()
-            out.reserveCapacity(min(maxBytes, data.count < (1 << 22) ? data.count * 4 : (1 << 24)))
-            var chunk = [UInt8](repeating: 0, count: 65536)
-            while true {
-                let rc: Int32 = chunk.withUnsafeMutableBytes { dst in
-                    zs.next_out = dst.bindMemory(to: Bytef.self).baseAddress
-                    zs.avail_out = uInt(dst.count)
-                    return inflate(&zs, Z_NO_FLUSH)
-                }
-                let have = chunk.count - Int(zs.avail_out)
-                if have > 0 {
-                    if out.count + have > maxBytes { return nil }
-                    out.append(contentsOf: chunk[0..<have])
-                }
-                if rc == Z_STREAM_END {
-                    if zs.avail_in == 0 { return out }
-                    guard zs.avail_in >= 2, zs.next_in[0] == 0x1f, zs.next_in[1] == 0x8b,
-                          inflateReset(&zs) == Z_OK else { return nil }
-                    continue
-                }
-                if rc != Z_OK { return nil }
-            }
-        }
-    }
-
     private static func isHex(_ b: UInt8) -> Bool {
         (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
     }

@@ -2858,7 +2858,7 @@ class WinSpawnShaderPool(unittest.TestCase):
             seen.add(name)
             if name in defs:
                 pending.update(dependencies(defs[name]) - seen)
-        local = {'STORE', 'MTL', 'ios_metal', 'OLD_IMAGE', 'PRE_STATS', 'VIN_STATS', 'PULL_STATS',
+        local = {'STORE', 'MTL', 'ios_metal', 'OLD_IMAGE', 'PRE_STATS', 'VIN_STATS', 'PULL_STATS', 'BC_STATS',
                  'SIDE_STATS', 'BF_STATS', 'COUNTERS', 'DONE', 'PROGRESS', '_prog', '_prog_step',
                  'keys', 'NMISS', 'packs', 'packs_lock', 'jobs', 'c1s', 'xerr'}
         self.assertEqual(seen - defined - local - set(pool._WORKER_GLOBALS) - set(dir(builtins)), set())

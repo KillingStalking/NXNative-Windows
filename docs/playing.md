@@ -69,6 +69,8 @@ A controller with player lights (a Switch Pro Controller, a DualSense) shows its
 
 On the Mac, if a single Switch Pro-compatible controller has a thumbstick that stays at zero in Apple's controller support while its raw HID report `0x30` moves, nxnative automatically switches that stick to the passive HID reader after a brief tilt while keeping buttons, vibration, motion and any working stick on GameController ([details](reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller)). Set `DM_PRO_STICKS=0` in `env.txt` to disable this fallback.
 
+If a single Switch Pro-compatible controller (`057e:2009`, USB or Bluetooth) is listed by Apple's controller support while that profile delivers no button or stick input at all (seen on macOS 27.3 with third-party pads), nxnative automatically switches it to report `0x30` on the first gameplay button press (buttons, calibrated sticks and motion; like two identical pads, it has no vibration, player lights or Home button to quit). The log says `raw report 0x30 button input while GameController was silent; switching to report 0x30` ([details](reference/services.md#a-physical-switch-pro-controllers-gamecontroller-profile-stays-silent)).
+
 With [Press a button to join](settings.md#press-a-button-to-join) on in the settings (`DM_PAD_PRESS_TO_JOIN=1` in `env.txt`), on the Mac and on iOS, a controller becomes a player only when one of its buttons is pressed, as the lowest player free: the players choose their order and how many play, over Bluetooth or USB, identical pads included, and a controller connected while the game runs joins at its first press. The log says `press a button to play`, then `a button pressed: player N`. The press that joins also reaches the game. When a game asks for more players than it sees, a prompt over the game says how many are wanted and joined and waits for the others: a controller that presses a button (or connects, with the setting off) joins, A finishes once enough are in, and B or Escape closes it, as on a Switch.
 
 On the Mac, **Controls › Reassign Players** (⌘⇧P, disabled under `DM_PAD_MERGE=1`) frees every controller's player slot (and any Separate or Per-keyboard slot) during play — even when **Press a button to join** is off — so controllers and separated keyboards join again in the order you press their buttons for the rest of the session.
@@ -77,7 +79,7 @@ To quit with a controller, hold its Home button (the logo button on an Xbox or P
 
 To take a screenshot, press **Capture** (**Share** on an Xbox or PlayStation controller, including Switch 2 controllers over Bluetooth) or ⌘⇧S (**Window › Take Screenshot**). It saves the next presented frame at the game's cropped picture resolution, before window scaling and properly tone-mapped when HDR output is on, in `~/Pictures/nxnative/<title ID>/` (overridable with `DM_ALBUM_DIR`; **Window › Show Screenshots** opens the folder).
 
-**Window › Keep on Top** keeps the game window above other apps' windows for the current session while still allowing fullscreen (`DM_WINDOW_TOP=1` starts with it on).
+**Window › Keep on Top** keeps the game window above other apps' windows for the current session while still allowing fullscreen ([Keep the game window on top](settings.md#keep-the-game-window-on-top), `DM_WINDOW_TOP=1`).
 
 ### Switch 2 controllers (Mac)
 

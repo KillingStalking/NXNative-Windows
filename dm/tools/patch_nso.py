@@ -384,6 +384,14 @@ MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.fi
 if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
 elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
 
+# ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (main: dm/tools/re_engine_region.py) ----
+# Observation gate OBS_RE_ENGINE_REGION replaces all three immediate loads without replaying them: the host keeps native 32 GB / 16 GB on Mac (128 GB),
+# scales to alias_room() on entitled iOS (16 GB probed alias -> ~8.34 GB VA + ~7.32 GB GPU cap), and uses 1.25 GB / 2.75 GB on unentitled 4.375 GB iOS or DM_KEEP_ALIAS_CUTS=1
+import re_engine_region
+RE_ENGINE_SITES, re_engine_why = re_engine_region.find(_match_image(), TEXT_END) if NAME == 'main' else (None, '')
+if RE_ENGINE_SITES is not None: print(f'{NAME}: {re_engine_why}')
+elif re_engine_why.startswith('[RED] '): print(f'[RED] {NAME}: {re_engine_why[6:]}: its 32 GB / 16 GB reservations stay and fail on iOS')
+
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
 # (dm/host/hle_svc.c "Unreal's engine region"), where the engine would ask for 62 GB (16 GB in Unreal Engine 4.18)
@@ -760,13 +768,40 @@ def emit_ue_malloc_publication():
 # ---- Exclusive windows ----
 EXCL_LD = ('ldxr', 'ldaxr', 'ldxp', 'ldaxp', 'ldxrb', 'ldaxrb', 'ldxrh', 'ldaxrh')
 EXCL_ST = ('stxr', 'stlxr', 'stxp', 'stlxp', 'stxrb', 'stlxrb', 'stxrh', 'stlxrh')
-def split_window(insl, i, by_addr):
-    """An exclusive load that reaches its store-exclusive through an unconditional branch over an unrelated block (Plants vs. Zombies: Battle for Neighborville main+0x4e9064:
-    ldxp x18,x17,[x12]; cmp; b.ne; cmp; b.ne; b 0x4e9094, separated from 0x4e9094: add; stxp; cbnz by a loop-exit block ending in ret). Returns (head, tail) or None."""
-    k = i + 1
+def _excl_kind(m):
+    return m.replace('ldax', 'ldx').replace('stlx', 'stx')[2:]
+def split_window(insl, i, by_addr, out_stores=()):
+    """An exclusive load that reaches a non-adjacent store-exclusive with no fall-through before the tail:
+    1) through an unconditional b over an unrelated block (Plants vs. Zombies: Battle for Neighborville main+0x4e9064:
+       ldxp x18,x17,[x12]; cmp; b.ne; cmp; b.ne; b 0x4e9094, separated from 0x4e9094: add; stxp; cbnz by a loop-exit block ending in ret);
+    2) store-first compare-exchange (Super Mario Party 1.0.0 main+0x36560c: stlxr; cbnz status,load; ...; ldaxr; cmp; b.eq store; b clrex),
+       where the unequal fall-through clears the reservation via clrex or b clrex.
+    Returns (head, head_ft, tail), False when the load is a backward retry of an earlier forward window's store (handled by retry_block), or None."""
+    load = insl[i]
+    k = i + 1; branched = False
     while k < len(insl) and k - i < 16:
         if insl[k].address != insl[k - 1].address + 4: return None
         m = insl[k].mnemonic
+        if m == 'b.eq' and not branched and k - i <= 8:
+            pos = by_addr.get(insl[k].operands[-1].imm)
+            if pos is not None and pos + 1 < i:
+                st, status = insl[pos], insl[pos + 1]
+                if (status.address == st.address + 4 and st.mnemonic in EXCL_ST
+                        and _excl_kind(load.mnemonic) == _excl_kind(st.mnemonic)
+                        and load.operands[-1].mem.base == st.operands[-1].mem.base
+                        and load.reg_name(load.operands[0].reg)[0] == st.reg_name(st.operands[1].reg)[0]
+                        and status.mnemonic == 'cbnz' and status.operands[0].reg == st.operands[0].reg
+                        and status.operands[-1].imm == load.address
+                        and k + 1 < len(insl) and insl[k + 1].address == insl[k].address + 4):
+                    end = insl[k + 1]
+                    if end.mnemonic == 'b':
+                        q = by_addr.get(end.operands[-1].imm)
+                        end = insl[q] if q is not None else None
+                    if end is not None and end.mnemonic == 'clrex':
+                        if st.address in out_stores: return False
+                        if pos > 0 and insl[pos - 1].address + 4 == st.address and insl[pos - 1].mnemonic in ('b', 'ret', 'br', 'udf', 'brk', 'hlt'):
+                            return insl[i:k + 1], insl[k].address + 4, [st, status]
+                        return None
         if m == 'b':
             tgt = insl[k].operands[-1].imm
             pos = by_addr.get(tgt)
@@ -779,21 +814,22 @@ def split_window(insl, i, by_addr):
                 if mj in EXCL_ST:
                     if j + 1 < len(insl) and insl[j + 1].address == insl[j].address + 4 and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
                     seg1, seg2 = insl[i:k + 1], insl[pos:j + 1]
-                    return None if {x.address for x in seg1} & {x.address for x in seg2} else (seg1, seg2)
-                if mj in EXCL_LD or mj in ('b', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+                    return None if {x.address for x in seg1} & {x.address for x in seg2} else (seg1, None, seg2)
+                if mj in EXCL_LD or mj in ('clrex', 'b', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
                 j += 1
             return None
         if m in EXCL_ST or m in EXCL_LD or m in ('clrex', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+        if m in ('cbz', 'cbnz', 'tbz', 'tbnz') or m.startswith('b.'): branched = True
         k += 1
     return None
 
 def find_windows(insl):
-    out, splits, by_addr = [], [], None
+    out, splits, by_addr, out_stores = [], [], None, set()
     for i, ins in enumerate(insl):
         if ins.mnemonic not in EXCL_LD: continue
         if by_addr is None: by_addr = {x.address: idx for idx, x in enumerate(insl)}
-        if (sp := split_window(insl, i, by_addr)) is not None:
-            if any(has18(x) for seg in sp for x in seg): splits.append(sp)
+        if (sp := split_window(insl, i, by_addr, out_stores)) is not None:
+            if sp is not False and any(has18(x) for seg in (sp[0], sp[2]) for x in seg): splits.append(sp)
             continue
         j = i
         while j < len(insl) and insl[j].mnemonic not in EXCL_ST: j += 1
@@ -801,9 +837,10 @@ def find_windows(insl):
         # Another exclusive load before the store: this one has no store of its own (a retry block, see retry_block); spanning both would merge two sequences
         # (Tears of the Kingdom main+0x5a4674: ldxr w18; cmp; b.eq <stxr of 0x5a427c>; ...; 0x5a469c: ldxr w13; and; stxr; cbnz, a loop other code branches to)
         if any(x.mnemonic in EXCL_LD for x in insl[i + 1:j]): continue
+        st_addr = insl[j].address
         if j + 1 < len(insl) and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
         seg = insl[i:j + 1]
-        if any(has18(x) for x in seg): out.append(seg)
+        if any(has18(x) for x in seg): out.append(seg); out_stores.add(st_addr)
     return out, splits
 
 def window_adrp(x, S, pc):
@@ -1552,12 +1589,12 @@ for fa, fb in funcs:
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
-    for seg1, seg2 in sps:
+    for seg1, ft1, seg2 in sps:
         both = seg1 + seg2
         assert not any(x.address in done for x in both), f'split window overlaps a window {seg1[0].address:x}'
         ws.append(both)
         split_windows.append((seg1, seg2))
-        retries.append([(seg1, None), (seg2, seg2[-1].address + 4)])
+        retries.append([(seg1, ft1), (seg2, seg2[-1].address + 4)])
         done |= {x.address for x in both}
         split_mid |= {x.address for x in both[1:]}
     for j, ins in enumerate(insl):
@@ -1621,6 +1658,8 @@ if far_into:   # functions analysed in pieces (pieces above): their far b / bl, 
     win_mid = {x.address for wseg in windows for x in wseg[1:]} | split_mid
     for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
     for at, tgt in tabjumps.items(): assert not any(t in win_mid or t in rmid_all for t in tgt), f'jump table target into a window or retry block {at:x}'
+elif split_mid:
+    for at, tgt in tabjumps.items(): assert not any(t in split_mid for t in tgt), f'jump table target into window {at:x}'
 
 # Direct branches from other functions were not part of the per-function entry check above.
 for w in windows:
@@ -1723,7 +1762,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_ACHIEVEMENT = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION, OBS_ACHIEVEMENT = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1900,10 +1939,22 @@ if MONOLITH_REGION is not None:
     check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
     assert MONOLITH_REGION not in kinds and not in_windows(MONOLITH_REGION), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
     region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
+# Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (above): gates replace all three mov loads without replaying them; param = reg | (is_gpu_cap << 5)
+if RE_ENGINE_SITES is not None:
+    for key, is_gpu, label in (
+        ('va', 0, 'RE Engine Switch 2 virtual allocator size (32 GiB)'),
+        ('qmi_pre', 1, 'RE Engine Switch 2 startup GPU budget cap (16 GiB)'),
+        ('qmi_ret', 1, 'RE Engine Switch 2 GPU pool sizer cap (16 GiB)'),
+    ):
+        off, reg = RE_ENGINE_SITES[key]
+        why = f'{label}: x{reg} (hle_svc.c)'
+        check_exefs_conflict(off, 4, f'RE Engine allocator gate ({why})')
+        assert off not in kinds and not in_windows(off), f'RE Engine allocator gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, OBS_RE_ENGINE_REGION | ((reg | (is_gpu << 5)) << 8), f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION): replay = lambda: None   # callbacks write x0/xB, w5, x0, or xR directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
@@ -2511,9 +2562,10 @@ def movie_native_color_keys():
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
     for src_ in (os.path.abspath(__file__), exefs_patch.__file__, mod_layout.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 if EXEFS_BAKED:
+    _ex_dirs = exefs_patch.split_dirs(os.environ.get('DM_EXEFS_PATCHES'))
     with open(P('exefs.tsv'), 'w') as f:
         f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')
-        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{os.path.basename(p_)}\t{p_}\n')
+        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{exefs_patch.display_name(p_, _ex_dirs)}\t{p_}\n')
 elif os.path.exists(P('exefs.tsv')):
     os.unlink(P('exefs.tsv'))
 with open(P('fixups.tsv'), 'w') as f:

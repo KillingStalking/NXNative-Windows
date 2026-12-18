@@ -55,6 +55,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.BitwiseOr,                GenerateBitwiseOr);
             Add(Instruction.Call,                     GenerateCall);
             Add(Instruction.RayQueryTrace,            GenerateRayQueryTrace);
+            Add(Instruction.TtuStep,                  GenerateTtuStep);
             Add(Instruction.Ceiling,                  GenerateCeiling);
             Add(Instruction.Clamp,                    GenerateClamp);
             Add(Instruction.ClampU32,                 GenerateClampU32);
@@ -1464,9 +1465,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 SpvInstruction u32 = context.TypeU32();
                 SpvInstruction x = context.CompositeExtract(context.TypeS32(), pCoords, 0);
-                SpvInstruction y = context.CompositeExtract(context.TypeS32(), pCoords, 1);
-                SpvInstruction linear = context.BitwiseOr(u32, context.Bitcast(u32, x), context.ShiftLeftLogical(u32, context.Bitcast(u32, y), context.Constant(u32, 14)));
-                SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, context.Bitcast(context.TypeS32(), linear)));
+                SpvInstruction linear = context.Bitcast(u32, x);
+                SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, x));
                 if (BufferBias(context, texOp, true) is SpvInstruction width)
                 {
                     SpvInstruction valid = context.LogicalOr(context.TypeBool(), context.IEqual(context.TypeBool(), width, context.Constant(u32, 0)), context.ULessThan(context.TypeBool(), linear, width));

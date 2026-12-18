@@ -205,12 +205,12 @@ def _win_worker_init(init_pkl_path):
     ns['jobs'] = {}
     ns['c1s'] = {}
     ns['xerr'] = {}
-    for counter in ('PRE_STATS', 'VIN_STATS', 'PULL_STATS', 'SIDE_STATS', 'BF_STATS'):
+    for counter in ('PRE_STATS', 'VIN_STATS', 'PULL_STATS', 'BC_STATS', 'SIDE_STATS', 'BF_STATS'):
         ns[counter] = collections.Counter()
     ns['DONE'] = collections.Counter()
     ns['COUNTERS'] = (
         ns['PRE_STATS'], ns['VIN_STATS'], ns['PULL_STATS'],
-        ns['SIDE_STATS'], ns['BF_STATS'], ns['MTL'].stats,
+        ns['BC_STATS'], ns['SIDE_STATS'], ns['BF_STATS'], ns['MTL'].stats,
     )
     _WORKER_NS = ns
 

@@ -490,8 +490,8 @@ $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_present.c
 # Apple CAMetalLayer SDR <-> HDR color-space round trip (front_hdr_apple.h).
 run: $(B)/t_front_hdr
-$(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h | $(B)
-	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_front_hdr.m -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreFoundation
+$(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h ../front_mac_prefs.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_front_hdr.m -framework Foundation -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreFoundation
 # Shared Apple PNG encoding, collision-free publishing, and capture timeout helper (shot_apple.h).
 run: $(B)/t_shot_apple
 $(B)/t_shot_apple: t_shot_apple.m ../shot_apple.h | $(B)
