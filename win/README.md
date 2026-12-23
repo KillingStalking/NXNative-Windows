@@ -37,7 +37,7 @@ The advanced **External NVN shaders** option leaves the large translated shader 
 
 `<game>.ipa.external/msl/b-<chain>.img`
 
-Copy the generated `msl` folder into the app's Documents directory so it becomes `Documents/msl/b-<chain>.img`. On startup, the app detects that image and uses it in place of the bundled library; if it is absent, the bundled library remains the fallback. The image contains only files the app reads and retains the library stamp used by the existing compatibility checks. This reduces the IPA size, not the total storage required for the game. This option currently supports NVN games, not capture builds.
+Copy the generated `msl` folder into the app's Documents directory so it becomes `Documents/msl/b-<chain>.img`. On startup, the app detects that image and uses it in place of the bundled library; if it is absent, the bundled library remains the fallback. The image contains only files the app reads and retains the library stamp used by the existing compatibility checks. This reduces the IPA size, not the total storage required for the game. The external `.img` is a raw image and can take more device space than its compressed contribution to the IPA. This option currently supports NVN games, not capture builds.
 
 ### GUI, Mods, and Achievements
 
