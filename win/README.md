@@ -31,6 +31,14 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 
 These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the NSO rewriter (`patch_nso.py`), shader translation (`dmsh_xlate`), spirv-cross, reflection and tables (`dmsh_build.py`, `c1_guard.py`, `cb_extent.py`), LZHAM decompression (`dm/gfx/tools/lzham.py` compiled to a Windows DLL), and `pack_ipa.py`.
 
+### External NVN shader libraries
+
+The advanced **External NVN shaders** option leaves the large translated shader library out of the IPA and writes an app-ready image beside it:
+
+`<game>.ipa.external/msl/b-<chain>.img`
+
+Copy the generated `msl` folder into the app's Documents directory so it becomes `Documents/msl/b-<chain>.img`. On startup, the app detects that image and uses it in place of the bundled library; if it is absent, the bundled library remains the fallback. The image contains only files the app reads and retains the library stamp used by the existing compatibility checks. This reduces the IPA size, not the total storage required for the game. This option currently supports NVN games, not capture builds.
+
 ### GUI, Mods, and Achievements
 
 - **Desktop GUI (Windows)** — Double-click `Build-IPA-GUI.bat` in the repository root. The launcher supports Python 3.12+ with Tk while preferring 3.14. Use the library to save games and options, queue builds and inspect progress or stage logs. Open the tool status indicator to install dependencies or extract the SDK from `Xcode_*.xip`.
