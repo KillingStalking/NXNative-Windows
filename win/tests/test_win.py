@@ -397,7 +397,7 @@ class PackIpa(unittest.TestCase):
             source = root / 'b-test'; source.mkdir()
             (source / 'k_b.metallib').write_bytes(b'compiled shader')
             (source / 'k_b.json').write_text('{"chain":"test"}', encoding='utf-8')
-            (source / 'inputs.tsv').write_text('inputs\\tfixture\\n', encoding='utf-8')
+            (source / 'inputs.tsv').write_text('inputs\tfixture\n', encoding='utf-8')
             (source / 'shader.metal').write_text('not used by the app', encoding='utf-8')
             external = root / 'game.ipa.external'
             build_app.export_external_msl(external, [('b-test', source)])
