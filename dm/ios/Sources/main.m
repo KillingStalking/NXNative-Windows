@@ -305,10 +305,18 @@ static int boot_env(void) {
 // The host's profile is the program's (DM_PROGRAM, main.c dm_game_cur). oe::ExecuteProgram records the program and its parameters in Documents/program.bin (DM_EXEC_OUT, hle_oe.c), names it on screen, schedules a
 // notification that opens the app (front_ios.m front_program_handoff) and ends; this start reads the record and takes it away, so a later start, after the player quit the game, is at the launcher as on the Switch.
 // Started from the record, the settings screen stays away (DM_LAUNCHER=0): the player is on the way into a game. Returns the program's dm folder (the host's modules folder), nil when its game files are missing
+static BOOL msl_has_library(NSFileManager *fm, NSString *root, NSString *program, NSString *library) {
+    if (!library.length) return NO;
+    NSString *base = program.length ? [root stringByAppendingPathComponent:program] : root;
+    NSString *folder = [base stringByAppendingPathComponent:library];
+    return [fm fileExistsAtPath:folder] || [fm fileExistsAtPath:[folder stringByAppendingString:@".img"]];
+}
 static NSString *program_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0], *res = NSBundle.mainBundle.resourcePath;
-    NSString *dmdir = [res stringByAppendingPathComponent:@"dm"], *msl = [res stringByAppendingPathComponent:@"msl"], *prog = nil;
+    NSString *dmdir = [res stringByAppendingPathComponent:@"dm"], *bundleMSL = [res stringByAppendingPathComponent:@"msl"], *externalMSL = [doc stringByAppendingPathComponent:@"msl"], *msl = bundleMSL, *prog = nil;
+    NSString *chain = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMChain"];
+    NSString *library = chain.length ? [@"b-" stringByAppendingString:chain] : nil;
     NSString *plist = [NSString stringWithContentsOfFile:[dmdir stringByAppendingPathComponent:@"programs.txt"] encoding:NSUTF8StringEncoding error:nil];
     if (plist) {
         NSArray *have = [plist componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -322,6 +330,11 @@ static NSString *program_env(void) {
         setenv("DM_PROGRAM", [NSString stringWithFormat:@"%d", n].UTF8String, 1);
         setenv("DM_EMBED_TAG", prog.UTF8String, 1);
         setenv("DM_EXEC_OUT", rec.fileSystemRepresentation, 0);
+        // A Documents/msl/p<N>/b-<chain>.img supplied beside RomFS takes precedence over the bundled library.
+        if (msl_has_library(fm, externalMSL, prog, library)) {
+            msl = externalMSL;
+            fprintf(stderr, "boot: external shader library for %s in Documents/msl\\n", prog.UTF8String);
+        }
         dmdir = [dmdir stringByAppendingPathComponent:prog]; msl = [msl stringByAppendingPathComponent:prog];
         setenv("DM_APP_DM", dmdir.fileSystemRepresentation, 1);   // the launcher's settings (Launcher.swift)
         // Expose every bundled program's RomFS and NVN shader library in the same DM_PROGRAMS table the Mac uses (hle_fs.c cross-program MountRom, nvn_mtl.m sibling shaders)
@@ -336,7 +349,9 @@ static NSString *program_env(void) {
             NSString *pfold = [pdir stringByAppendingPathComponent:@"romfs"];
             BOOL isDir = NO;
             NSString *prom = [fm fileExistsAtPath:pimg] ? pimg : ([fm fileExistsAtPath:pfold isDirectory:&isDir] && isDir ? pfold : nil);
-            NSString *pmsl = [[res stringByAppendingPathComponent:@"msl"] stringByAppendingPathComponent:pk];
+            NSString *pmsl = msl_has_library(fm, externalMSL, pk, library)
+                ? [externalMSL stringByAppendingPathComponent:pk]
+                : [bundleMSL stringByAppendingPathComponent:pk];
             NSString *pshmap = [[[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:pk] stringByAppendingPathComponent:@"shader_map.tsv"];
             [rows appendFormat:@"%ld", idx];
             if (prom) [rows appendFormat:@"\tDM_ROMFS=%@", prom];
@@ -348,6 +363,11 @@ static NSString *program_env(void) {
         if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
     } else {
+        // A single-program app may keep its large NVN library outside the IPA in Documents/msl.
+        if (msl_has_library(fm, externalMSL, nil, library)) {
+            msl = externalMSL;
+            fprintf(stderr, "boot: external shader library in Documents/msl\\n");
+        }
         // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
         NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];
         NSString *param = [doc stringByAppendingPathComponent:@"launch_param.bin"];
