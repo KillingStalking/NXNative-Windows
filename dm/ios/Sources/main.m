@@ -333,7 +333,7 @@ static NSString *program_env(void) {
         // A Documents/msl/p<N>/b-<chain>.img supplied beside RomFS takes precedence over the bundled library.
         if (msl_has_library(fm, externalMSL, prog, library)) {
             msl = externalMSL;
-            fprintf(stderr, "boot: external shader library for %s in Documents/msl\\n", prog.UTF8String);
+            fprintf(stderr, "boot: external shader library for %s in Documents/msl\n", prog.UTF8String);
         }
         dmdir = [dmdir stringByAppendingPathComponent:prog]; msl = [msl stringByAppendingPathComponent:prog];
         setenv("DM_APP_DM", dmdir.fileSystemRepresentation, 1);   // the launcher's settings (Launcher.swift)
@@ -366,7 +366,7 @@ static NSString *program_env(void) {
         // A single-program app may keep its large NVN library outside the IPA in Documents/msl.
         if (msl_has_library(fm, externalMSL, nil, library)) {
             msl = externalMSL;
-            fprintf(stderr, "boot: external shader library in Documents/msl\\n");
+            fprintf(stderr, "boot: external shader library in Documents/msl\n");
         }
         // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
         NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];
