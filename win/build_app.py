@@ -537,6 +537,21 @@ def lib_has(lib_dir):
     return v.exists() and any(v.glob('*_b.metallib'))
 
 
+def export_external_msl(root, libraries, skip_suffix=()):
+    """Write app-ready NVN shader images outside the IPA, under root/msl/."""
+    stage = Path(str(root) + '.partial')
+    if stage.exists(): shutil.rmtree(stage)
+    msl_root = stage / 'msl'
+    for relative, source in libraries:
+        target = msl_root / (relative + '.img')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        count = shader_lib.subset(source, str(target), skip_suffix)
+        if not count: die(f'no app shader files to export from {source}')
+        t(f'external MSL: {relative}.img ({count} files)')
+    if root.exists(): shutil.rmtree(root)
+    stage.replace(root)
+
+
 def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     prof = gm.load(game_id)
     gd = prof.dir
@@ -748,7 +763,10 @@ def main():
     hdr = (DM / 'gfx/nvn/dmsh_chain.h').read_text(encoding='utf-8')
     v = (re.search(r'^#define DMSH_CHAIN "(.*)"', hdr, re.M) or die('no DMSH_CHAIN in dmsh_chain.h')).group(1)
     capture = env.get('NXW_CAPTURE_IPA') == '1'
-
+    external_msl = env.get('DM_MSL_EXTERNAL') == '1'
+    if external_msl and capture:
+        die('DM_MSL_EXTERNAL cannot be used for a capture IPA')
+    
     if capture:
         gfx0 = env.get('GFXAPI') or 'nvn'
         msldir0 = {'vulkan': 'vk', 'gl': 'gl'}.get(gfx0, f'b-{v}')
@@ -931,6 +949,13 @@ def main():
     if has_aoc and aoc is not None: t('add-on content: ' + ' '.join(sorted(p.name for p in aoc.iterdir())))
 
     maps = []
+    if external_msl:
+        if programs:
+            if any(p_msldir == 'none' or not p_msldir.startswith('b-') for _, _, _, _, _, _, _, _, p_msldir in programs):
+                die('DM_MSL_EXTERNAL currently supports NVN shader libraries only')
+        elif msldir0 == 'none' or not msldir0.startswith('b-'):
+            die('DM_MSL_EXTERNAL currently supports NVN shader libraries only')
+
     if programs:
         if env.get('DM_COPY_ROMFS', 'YES') == 'NO':
             die('DM_COPY_ROMFS=NO: a game of several programs keeps its programs\' files in the app')
@@ -939,7 +964,7 @@ def main():
         for pn, _, p_prof, _, _, p_romfs, p_msl, p_gfx, p_msldir in programs:
             skip.append(f'{P}/p{pn}')
             maps.append(f'{P}/p{pn}/romfs.img={p_romfs}' if rfs.is_image(p_romfs) else f'{P}/p{pn}/romfs={p_romfs}')
-            if p_msldir != 'none': maps.append(f'{P}/msl/p{pn}/{p_msldir}={p_msl / p_msldir}')
+            if p_msldir != 'none' and not external_msl: maps.append(f'{P}/msl/p{pn}/{p_msldir}={p_msl / p_msldir}')
             if not capture and p_gfx == 'nvn' and (p_prof.dir / 'gl_capture.tsv').is_file() and (p_prof.dir / 'gl_capture.tsv').stat().st_size > 0:
                 maps.append(f'{P}/msl/p{pn}/gl={p_msl / "gl"}')
             for extra in ('html', 'jit', 'romfs_programs'):
@@ -961,7 +986,7 @@ def main():
             maps.append(f'{P}/romfs={romfs0}')
         if has_aoc: maps.append(f'{P}/aoc={aoc}')
         if pso: maps.append(f'{P}/pso={pso}')
-        if msldir0 != 'none': maps.append(f'{P}/msl/{msldir0}={msl_ios0 / msldir0}')
+        if msldir0 != 'none' and not external_msl: maps.append(f'{P}/msl/{msldir0}={msl_ios0 / msldir0}')
         maps.append(f'{P}={app}')
         if not capture and gfx0 == 'nvn' and (prof0.dir / 'gl_capture.tsv').is_file() and (prof0.dir / 'gl_capture.tsv').stat().st_size > 0:
             maps.append(f'{P}/msl/gl={msl_ios0 / "gl"}')
@@ -982,6 +1007,17 @@ def main():
 
     r = subprocess.run([sys.executable, str(IOS / 'tools/pack_ipa.py'), str(out_ipa), *pack_opts, *maps], env=shim_env())
     if r.returncode: die('pack_ipa')
+    if external_msl:
+        libraries = []
+        if programs:
+            for pn, _, _, _, _, _, p_msl, _, p_msldir in programs:
+                libraries.append((f'p{pn}/{p_msldir}', p_msl / p_msldir))
+        else:
+            libraries.append((msldir0, msl_ios0 / msldir0))
+        skip_msl = ('_bp.metallib',) if not pso and env.get('IOS_PULL', '1') != '1' else ()
+        external = Path(str(out_ipa) + '.external')
+        export_external_msl(external, libraries, skip_msl)
+        t(f'copy {external / "msl"} to the app container as Documents/msl')
     sz = out_ipa.stat().st_size
     t(f'done: {out_ipa} ({sz / 2**30:.1f} GB)' if sz >= 2**30 else f'done: {out_ipa} ({sz / 2**20:.1f} MB)')
 
