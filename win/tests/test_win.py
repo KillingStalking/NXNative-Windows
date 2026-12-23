@@ -391,6 +391,26 @@ class PackIpa(unittest.TestCase):
                     self.assertEqual(z.read('Payload/DmIOS.app/Info.plist'), content)
 
 
+    def test_external_msl_export_writes_app_ready_image_outside_ipa(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / 'b-test'; source.mkdir()
+            (source / 'k_b.metallib').write_bytes(b'compiled shader')
+            (source / 'k_b.json').write_text('{"chain":"test"}', encoding='utf-8')
+            (source / 'inputs.tsv').write_text('inputs\\tfixture\\n', encoding='utf-8')
+            (source / 'shader.metal').write_text('not used by the app', encoding='utf-8')
+            external = root / 'game.ipa.external'
+            build_app.export_external_msl(external, [('b-test', source)])
+            image = external / 'msl/b-test.img'
+            self.assertTrue(image.is_file())
+            view = build_app.shader_lib.view(image)
+            self.assertTrue((view / 'k_b.metallib').is_file())
+            self.assertTrue((view / 'k_b.json').is_file())
+            self.assertTrue((view / 'inputs.tsv').is_file())
+            self.assertFalse((view / 'shader.metal').exists())
+            self.assertTrue((source / 'shader.metal').is_file())
+
+
 class ProbeMetalTT(unittest.TestCase):
     def test_probe_reports_unsupported_target_and_accepts_supported(self):
         orig_tool = build_app.tc.metal_tool
