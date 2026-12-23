@@ -1530,7 +1530,7 @@ class App(tk.Tk):
         ck = tk.Checkbutton(external_row, text='External NVN shaders (separate from IPA)', variable=self.msl_external_var, bg=CARD, fg=TEXT, disabledforeground=DISABLED_FG,
                             selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD))
         ck.pack(side='left', padx=(0, 10)); self._adv_checks.append(ck)
-        tk.Label(external_row, text='Creates .ipa.external\\\\msl; copy msl to Documents',
+        tk.Label(external_row, text='Creates .ipa.external; copy its msl folder to Documents',
                  bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', fill='x', expand=True)
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
