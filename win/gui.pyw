@@ -1081,6 +1081,7 @@ class App(tk.Tk):
         self.build_root_var = tk.StringVar(value=self.s.get('build_root', ''))
         self.work_dir_var = tk.StringVar(value=self.s.get('work_dir', ''))
         self.shader_files_var = tk.BooleanVar(value=bool(self.s.get('shader_files', False)))
+        self.msl_external_var = tk.BooleanVar(value=bool(self.s.get('msl_external', False)))
         self.aoc_dir_var = tk.StringVar(value=self.s.get('aoc_dir', ''))
         self.program_var = tk.StringVar(value=str(self.s.get('program', '')))
         self.package_var = tk.StringVar(value=self.s.get('package', ''))
@@ -1523,6 +1524,13 @@ class App(tk.Tk):
                             **focus_style(CARD))
         ck.pack(side='left', padx=(0, 10)); self._adv_checks.append(ck)
         tk.Label(shader_row, text='AltStore 2 GiB limit: also choose App + RomFS.img',
+                 bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', fill='x', expand=True)
+
+        external_row = tk.Frame(parent, bg=CARD); external_row.pack(fill='x', pady=(2, 2))
+        ck = tk.Checkbutton(external_row, text='External NVN shaders (separate from IPA)', variable=self.msl_external_var, bg=CARD, fg=TEXT, disabledforeground=DISABLED_FG,
+                            selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD))
+        ck.pack(side='left', padx=(0, 10)); self._adv_checks.append(ck)
+        tk.Label(external_row, text='Creates .ipa.external\\\\msl; copy msl to Documents',
                  bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(side='left', fill='x', expand=True)
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
@@ -2384,7 +2392,7 @@ class App(tk.Tk):
                 self.out = value or ''
             else:
                 var = getattr(self, {'pso_ios_min': 'pso_min'}.get(k, k) + '_var')
-                var.set(bool(value) if k in ('show_fps', 'achievements', 'mods_enabled', 'shader_files', 'delete_extracted') else value)
+                var.set(bool(value) if k in ('show_fps', 'achievements', 'mods_enabled', 'shader_files', 'msl_external', 'delete_extracted') else value)
         self.clean_obj_var.set(False)
 
     def _load_game(self, game, from_queue=False):
@@ -3995,6 +4003,7 @@ class App(tk.Tk):
             build_root=self.build_root_var.get().strip(),
             work_dir=self.work_dir_var.get().strip(),
             shader_files=bool(self.shader_files_var.get()),
+            msl_external=bool(self.msl_external_var.get()),
             aoc_dir=self.aoc_dir_var.get().strip(),
             program=self.program_var.get().strip(),
             package=self.package_var.get().strip(),
@@ -4074,6 +4083,7 @@ class App(tk.Tk):
             build_root=self.build_root_var.get(),
             work_dir=self.work_dir_var.get(),
             shader_files=bool(self.shader_files_var.get()),
+            msl_external=bool(self.msl_external_var.get()),
             aoc_dir=self.aoc_dir_var.get(),
             program=self.program_var.get(),
             package=self.package_var.get(),
@@ -4128,6 +4138,7 @@ class App(tk.Tk):
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         env['NXW_MODS_ENABLED'] = '1' if snap['mods_enabled'] else '0'
         env['NXW_ACHIEVEMENTS'] = '1' if snap['achievements'] else '0'
+        env['DM_MSL_EXTERNAL'] = '1' if snap['msl_external'] else '0'
         if mods:
             env['NXW_MODS_DIR'] = str(mods)
             if mods_selected is not None:
